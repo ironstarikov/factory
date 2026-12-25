@@ -34,6 +34,17 @@ class FactoryRequestImmutabilityTest extends TestCase
         $request->save();
     }
 
+    public function test_the_submission_id_cannot_be_changed(): void
+    {
+        $request = FactoryRequest::factory()->create(['submission_id' => 'submission-abc']);
+
+        $request->submission_id = 'submission-def';
+
+        $this->expectException(ImmutablePayloadException::class);
+
+        $request->save();
+    }
+
     public function test_qualification_metadata_can_be_written(): void
     {
         $request = FactoryRequest::factory()->create();

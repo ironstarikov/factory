@@ -18,17 +18,17 @@ use Throwable;
  * A request submitted to the Factory.
  *
  * One entity holds both the immutable original submission (`payload`,
- * `external_id`) and the mutable qualification metadata (`status`,
- * `strategy`, `qualification_result`).
+ * `external_id`, `submission_id`) and the mutable qualification metadata
+ * (`status`, `strategy`, `qualification_result`).
  */
-#[Fillable(['external_id', 'payload', 'payload_hash', 'status', 'strategy', 'qualification_result'])]
+#[Fillable(['external_id', 'submission_id', 'payload', 'payload_hash', 'status', 'strategy', 'qualification_result'])]
 class FactoryRequest extends Model
 {
     /** @use HasFactory<FactoryRequestFactory> */
     use HasFactory, HasUlids;
 
     /** Attributes that may never change once the request has been recorded. */
-    public const IMMUTABLE_ATTRIBUTES = ['id', 'external_id', 'payload', 'payload_hash'];
+    public const IMMUTABLE_ATTRIBUTES = ['id', 'external_id', 'submission_id', 'payload', 'payload_hash'];
 
     protected function casts(): array
     {

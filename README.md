@@ -136,6 +136,7 @@ A single entity holds both the submission and everything Step 0 learns about it.
 | --- | --- | --- |
 | `id` | immutable | Internal request ID (ULID). |
 | `external_id` | immutable | Optional caller-supplied submission ID, unique. |
+| `submission_id` | immutable | Internal identity of the queued submission, unique; null for HTTP. |
 | `payload` | immutable | The original submission, stored verbatim. |
 | `payload_hash` | immutable | Canonical content hash, used for conflict detection. |
 | `status` | mutable | Lifecycle status (see below). |
@@ -207,6 +208,8 @@ The job payload is one associative array using exactly the envelope above. Ackno
 - A malformed envelope or a conflicting submission fails the job permanently — redelivery cannot change the outcome.
 - Any other error propagates, so the queue redelivers the message (`$tries = 5`).
 
+Acknowledging after the write is what makes redelivery possible in the first place, so every queued submission carries its own identity; see [Submission identity and idempotence](#submission-identity-and-idempotence).
+
 ### Deduplication
 
 If `external_id` is supplied, uniqueness is enforced by a database unique index, not only in application code:
@@ -217,6 +220,31 @@ If `external_id` is supplied, uniqueness is enforced by a database unique index,
 Callers that omit `external_id` cannot deduplicate: two deliveries of identical content become two distinct requests, because the Factory has no way to tell a retry from a genuine repeat of the same work.
 
 **ID namespace assumption.** The application has no caller identity model yet, so `external_id` is unique across the whole installation, not per caller. Every producer therefore shares one ID namespace. When caller identity is introduced, the unique index should become a composite of caller and external ID.
+
+### Submission identity and idempotence
+
+A submission can be identified two ways, and the difference matters:
+
+| Identifier | Who assigns it | Scope | Null when |
+| --- | --- | --- | --- |
+| `external_id` | the caller | shared across HTTP and queue intake | the caller supplies none |
+| `submission_id` | the queued job, in its constructor | internal; never leaves the application | the submission did not come from the queue |
+
+`RecordIncomingFactoryRequest` assigns itself a `submission_id` (a ULID) when it is **constructed**, not when it runs, and the value is serialised with the job. One dispatch therefore means one submission ID, no matter how many times that message is delivered, retried or moved between workers. Generating it in `handle()` would defeat the point entirely: each delivery would invent a new identity and record a new request.
+
+Why it is needed: the job is acknowledged only after the request is committed, so the ordinary failure of a worker killed between the commit and the acknowledgement makes the queue deliver the same message again. Without a stable identity, a submission that carries no `external_id` would become a second, independent unit of work on every redelivery.
+
+What the guarantee is, precisely:
+
+- **Redelivery of the same queued job records one request.** The second delivery finds the request already recorded under its submission ID and returns it untouched; nothing is rewritten and no second request appears.
+- **Uniqueness is the database's.** `submission_id` carries a unique index, exactly as `external_id` does. Two workers racing on the same message are resolved by that index, not by a read-then-write in PHP: the loser's insert raises a unique-constraint violation, which intake catches, re-reads the winner's row and returns it.
+- **An external ID still wins.** When the caller supplies one, it is the identity used, so two separately dispatched jobs sharing an `external_id` still resolve to a single request even though each carries its own submission ID — and a request recorded over HTTP is recognised by a queued submission with the same `external_id`, as before.
+- **Identity is not content.** Two jobs built separately from identical envelopes are two submissions and stay two requests. Nothing deduplicates by payload or payload hash; the hash only ever answers "is this the same content under an identity I already know?".
+- **A reused identifier with different content is a conflict, not an overwrite.** This holds for `submission_id` as it does for `external_id`: the existing request stands, the job fails permanently, and the conflicting content is neither stored nor qualified.
+- **HTTP is unchanged.** An HTTP submission with no `external_id` has no submission identity at all and is always a new request — each HTTP call is a deliberate act by a caller, not a redelivery.
+- **The payload is untouched.** `submission_id` is a column beside the submission, never a field inside it; the stored `payload` contains exactly `request` and `context` as submitted, and the model's immutability guard covers the new column too.
+
+There is no idempotency framework, no dedupe cache and no extra service: one nullable unique column, one ULID assigned in a constructor, and the intake path that already existed.
 
 ### Access control
 
