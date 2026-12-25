@@ -1,0 +1,223 @@
+<?php
+
+namespace Tests\Feature\Pipeline;
+
+use App\Enums\FactoryRequestStatus;
+use App\Enums\QualificationStrategy;
+use App\Jobs\QualifyFactoryRequest;
+use App\Jobs\RecordIncomingFactoryRequest;
+use App\Models\FactoryRequest;
+use App\Qualification\RequestQualificationAgent;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Tests\Concerns\InspectsTheDatabaseQueue;
+use Tests\TestCase;
+
+/**
+ * Step 0 end to end, over the real database queue.
+ *
+ * A submission arrives, is recorded, is qualified on a worker, is handed to the
+ * execution entry point, and the status endpoint reports what happened — with
+ * the provider faked and nothing but Laravel's own queue in between.
+ */
+class PipelineTest extends TestCase
+{
+    use InspectsTheDatabaseQueue, RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        config()->set('factory.intake.token', 'test-token');
+    }
+
+    public function test_an_http_submission_is_recorded_and_its_qualification_queued(): void
+    {
+        RequestQualificationAgent::fake([$this->acceptance()]);
+
+        $response = $this->submit([
+            'request' => 'Fix the session expiration bug',
+            'context' => ['repository' => 'my-application'],
+        ])->assertCreated();
+
+        // Qualification happens on a worker, never inside the HTTP request: the
+        // caller is answered with a recorded request and no decision.
+        $response->assertJsonPath('status', FactoryRequestStatus::Received->value);
+        RequestQualificationAgent::assertNeverPrompted();
+
+        $recorded = FactoryRequest::sole();
+        $this->assertSame(FactoryRequestStatus::Received, $recorded->status);
+        $this->assertNull($recorded->execution_received_at);
+
+        $row = $this->assertQueuedOnce(QualifyFactoryRequest::class, 'default');
+
+        $job = $this->restoreQueuedJob($row);
+        $this->assertInstanceOf(QualifyFactoryRequest::class, $job);
+        $this->assertSame($recorded->id, $job->factoryRequestId);
+
+        // The identifier is all it carries: no payload, no context, no strategy.
+        $this->assertStringNotContainsString('session expiration', (string) $row->payload);
+        $this->assertStringNotContainsString('my-application', (string) $row->payload);
+    }
+
+    public function test_the_whole_pipeline_runs_on_workers_and_is_reported_by_the_status_api(): void
+    {
+        RequestQualificationAgent::fake([$this->acceptance()]);
+
+        $id = $this->submit(['request' => 'Fix the session expiration bug'])->assertCreated()->json('id');
+
+        $this->workTheQueue();
+
+        $request = FactoryRequest::sole();
+
+        $this->assertSame(FactoryRequestStatus::Qualified, $request->status);
+        $this->assertSame(QualificationStrategy::FixBug->value, $request->strategy);
+        $this->assertNotNull($request->execution_received_at);
+        RequestQualificationAgent::assertPromptedTimes(1);
+
+        // Both handovers were consumed and nothing is left behind them.
+        $this->assertSame(0, DB::table('jobs')->count());
+        $this->assertSame(0, DB::table('failed_jobs')->count());
+
+        $this->read($id)->assertOk()->assertJson([
+            'id' => $id,
+            'status' => 'qualified',
+            'strategy' => 'FixBug',
+            'qualification_result' => ['accepted' => true, 'strategy' => 'FixBug'],
+            'execution_received_at' => $request->execution_received_at->toIso8601String(),
+        ]);
+    }
+
+    public function test_a_queued_submission_follows_the_same_pipeline(): void
+    {
+        RequestQualificationAgent::fake([$this->acceptance()]);
+
+        RecordIncomingFactoryRequest::dispatch(['request' => 'Fix the session expiration bug']);
+
+        $this->assertQueuedOnce(RecordIncomingFactoryRequest::class);
+
+        $this->workTheQueue();
+
+        $request = FactoryRequest::sole();
+
+        $this->assertSame(FactoryRequestStatus::Qualified, $request->status);
+        $this->assertNotNull($request->execution_received_at);
+        $this->assertSame(0, DB::table('jobs')->count());
+    }
+
+    public function test_a_redelivered_queued_submission_creates_no_second_request_or_qualification(): void
+    {
+        $job = new RecordIncomingFactoryRequest(['request' => 'Fix the session expiration bug']);
+
+        app()->call([$job, 'handle']);
+
+        $this->assertSame(1, FactoryRequest::count());
+        $this->assertQueuedOnce(QualifyFactoryRequest::class);
+
+        // The queue hands the very same message to another worker.
+        app()->call([$job, 'handle']);
+        app()->call([$job, 'handle']);
+
+        $this->assertSame(1, FactoryRequest::count());
+        $this->assertQueuedOnce(QualifyFactoryRequest::class);
+    }
+
+    public function test_a_duplicate_http_submission_schedules_no_second_qualification(): void
+    {
+        $envelope = [
+            'request' => 'Fix the session expiration bug',
+            'external_id' => 'submission-123',
+        ];
+
+        $this->submit($envelope)->assertCreated();
+        $this->submit($envelope)->assertOk();
+
+        $this->assertSame(1, FactoryRequest::count());
+        $this->assertQueuedOnce(QualifyFactoryRequest::class);
+    }
+
+    public function test_a_conflicting_submission_schedules_nothing(): void
+    {
+        $this->submit(['request' => 'Fix the session expiration bug', 'external_id' => 'submission-123'])
+            ->assertCreated();
+
+        DB::table('jobs')->delete();
+
+        $this->submit(['request' => 'Delete the production database', 'external_id' => 'submission-123'])
+            ->assertStatus(409);
+
+        $this->assertNothingQueued(QualifyFactoryRequest::class);
+    }
+
+    public function test_a_malformed_submission_schedules_nothing(): void
+    {
+        $this->submit(['context' => ['repository' => 'my-application']])->assertStatus(422);
+
+        $this->assertSame(0, FactoryRequest::count());
+        $this->assertSame(0, DB::table('jobs')->count());
+    }
+
+    /**
+     * A resubmission is not a restart. Whatever has become of a recorded
+     * request, recognising it again returns it and schedules nothing: resuming
+     * it is an operator's decision.
+     */
+    public function test_a_duplicate_submission_never_restarts_a_request_that_has_moved_on(): void
+    {
+        foreach (FactoryRequestStatus::cases() as $index => $status) {
+            $envelope = ['request' => 'Fix the session expiration bug', 'external_id' => "submission-{$index}"];
+
+            $this->submit($envelope)->assertCreated();
+
+            FactoryRequest::where('external_id', $envelope['external_id'])->update(['status' => $status->value]);
+            DB::table('jobs')->delete();
+
+            $this->submit($envelope)->assertOk()->assertJsonPath('status', $status->value);
+
+            $this->assertSame(0, DB::table('jobs')->count(), "A {$status->value} request was rescheduled.");
+        }
+    }
+
+    /**
+     * Requests recorded before this milestone have no qualification job and do
+     * not acquire one by being read, resubmitted or waited on.
+     */
+    public function test_a_request_recorded_before_this_milestone_is_not_re_ingested(): void
+    {
+        $legacy = FactoryRequest::factory()->create([
+            'external_id' => 'submission-legacy',
+            'status' => FactoryRequestStatus::Received,
+        ]);
+
+        $this->read($legacy->id)->assertOk()->assertJson(['status' => 'received']);
+
+        $this->workTheQueue();
+
+        $this->assertSame(0, DB::table('jobs')->count());
+        $this->assertSame(FactoryRequestStatus::Received, $legacy->refresh()->status);
+    }
+
+    private function submit(array $envelope)
+    {
+        return $this->postJson('/api/factory-requests', $envelope, [
+            'Authorization' => 'Bearer test-token',
+        ]);
+    }
+
+    private function read(string $id)
+    {
+        return $this->getJson("/api/factory-requests/{$id}", [
+            'Authorization' => 'Bearer test-token',
+        ]);
+    }
+
+    /** @return array<string, mixed> */
+    private function acceptance(string $strategy = 'FixBug'): array
+    {
+        return [
+            'accepted' => true,
+            'strategy' => $strategy,
+            'reason' => 'The request falls within exactly one supported strategy.',
+        ];
+    }
+}

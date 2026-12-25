@@ -79,6 +79,45 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Execution
+    |--------------------------------------------------------------------------
+    |
+    | The execution entry point receives qualified work. It performs no work in
+    | this milestone: it validates eligibility against the persisted request and
+    | records that the handover was consumed.
+    |
+    */
+
+    'execution' => [
+        // Queue that the execution entry point is dispatched onto.
+        'queue' => env('FACTORY_EXECUTION_QUEUE', 'default'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Internal pipeline handovers
+    |--------------------------------------------------------------------------
+    |
+    | Intake scheduling qualification, and qualification scheduling execution,
+    | are internal handovers, and each is committed in the same database
+    | transaction as the record it belongs to. That requires the default queue
+    | connection ("queue.default") to use the "database" driver, to store its
+    | jobs on the same database connection as factory requests, and not to
+    | dispatch after commit.
+    |
+    | App\Queue\InternalQueue asserts all three before anything is written, so
+    | an incompatible configuration fails clearly instead of silently degrading
+    | to a non-atomic handover. The driver is not configurable here on purpose:
+    | the requirement is a property of the guarantee, not a preference.
+    |
+    | Incoming requests are a separate concern. An external broker may one day
+    | deliver them; it would not change how the Factory hands work between its
+    | own steps.
+    |
+    */
+
+    /*
+    |--------------------------------------------------------------------------
     | Timeout ordering
     |--------------------------------------------------------------------------
     |

@@ -48,6 +48,12 @@ class FactoryRequestStatusController extends Controller
             'strategy' => $request->strategy,
             'qualification_result' => $request->qualification_result,
 
+            // Null until the execution entry point has received the request.
+            // It says the handover was consumed — not that the requested work
+            // has started, progressed or finished. Execution is not
+            // implemented, and a received request stays `qualified`.
+            'execution_received_at' => $request->execution_received_at?->toIso8601String(),
+
             'created_at' => $request->created_at?->toIso8601String(),
             'updated_at' => $request->updated_at?->toIso8601String(),
         ]);

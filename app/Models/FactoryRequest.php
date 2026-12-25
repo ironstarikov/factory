@@ -37,6 +37,7 @@ class FactoryRequest extends Model
             'qualification_result' => 'array',
             'status' => FactoryRequestStatus::class,
             'qualification_started_at' => 'datetime',
+            'execution_received_at' => 'datetime',
         ];
     }
 
@@ -186,6 +187,33 @@ class FactoryRequest extends Model
         return $authoredHere
             ? $exception->getMessage()
             : sprintf('Qualification failed with a [%s].', class_basename($exception));
+    }
+
+    /**
+     * Record, once, that the execution entry point received this request.
+     *
+     * The guard is the WHERE clause: the request must still be `qualified` and
+     * must not already carry a receipt. A redelivered execution message
+     * therefore writes nothing and keeps the original timestamp, and a request
+     * an operator has since reset is not marked as handed over.
+     *
+     * Receipt is not progress. The status is deliberately left alone: the
+     * handover was consumed, the requested work has not been performed.
+     */
+    public function recordExecutionReceipt(): bool
+    {
+        $written = static::query()
+            ->whereKey($this->getKey())
+            ->where('status', FactoryRequestStatus::Qualified->value)
+            ->whereNull('execution_received_at')
+            ->update([
+                'execution_received_at' => now(),
+                'updated_at' => now(),
+            ]) === 1;
+
+        $this->refresh();
+
+        return $written;
     }
 
     /** @param  array<string, mixed>  $attributes */

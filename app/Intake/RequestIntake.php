@@ -3,8 +3,13 @@
 namespace App\Intake;
 
 use App\Enums\FactoryRequestStatus;
+use App\Jobs\QualifyFactoryRequest;
 use App\Models\FactoryRequest;
+use App\Queue\InternalQueue;
+use App\Queue\UnsupportedInternalQueueException;
+use Illuminate\Bus\Dispatcher;
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Durable intake: the one place a factory request becomes persistent.
@@ -12,7 +17,22 @@ use Illuminate\Database\UniqueConstraintViolationException;
  * Every entry point (HTTP, queue) funnels through here, so all of them record
  * equivalent envelopes identically. Intake performs no interpretation: the
  * request is stored in {@see FactoryRequestStatus::Received} and semantic
- * qualification happens later.
+ * qualification is scheduled to happen later, on a worker.
+ *
+ * Scheduling lives here rather than in the controller and the queued job,
+ * because it is part of becoming a recorded request: an entry point that forgot
+ * the dispatch would leave work the Factory never looks at again. Both entry
+ * points therefore get it by using intake at all.
+ *
+ * Recording and scheduling are one transaction — see {@see InternalQueue}. A
+ * request is never committed without the qualification job that carries it
+ * forward, and a qualification job is never published for a request that was
+ * not committed.
+ *
+ * Only a newly created request is scheduled. A repeat of a known submission
+ * returns the existing record and schedules nothing, whatever state that record
+ * is in: restarting a denied, failed, qualifying or already qualified request
+ * is an operator's decision, never a side effect of a caller resubmitting.
  */
 class RequestIntake
 {
@@ -35,26 +55,59 @@ class RequestIntake
     public function record(IntakePayload $payload, ?string $submissionId = null): IntakeResult
     {
         if ($payload->externalId === null && $submissionId === null) {
-            return new IntakeResult($this->create($payload, null), created: true);
+            return new IntakeResult($this->recordAndSchedule($payload, null), created: true);
         }
 
         if ($existing = $this->findBySubmissionIdentity($payload->externalId, $submissionId)) {
-            return new IntakeResult($this->reconcile($existing, $payload), created: false);
+            return new IntakeResult($this->recogniseDuplicate($existing, $payload), created: false);
         }
 
         try {
-            return new IntakeResult($this->create($payload, $submissionId), created: true);
+            return new IntakeResult($this->recordAndSchedule($payload, $submissionId), created: true);
         } catch (UniqueConstraintViolationException $exception) {
             // A concurrent delivery of the same submission won the race; the
-            // unique index on either identifier is what detected it.
+            // unique index on either identifier is what detected it. The losing
+            // insert took its own qualification job down with it, because both
+            // were in the transaction that just rolled back.
             $existing = $this->findBySubmissionIdentity($payload->externalId, $submissionId);
 
             if ($existing === null) {
                 throw $exception;
             }
 
-            return new IntakeResult($this->reconcile($existing, $payload), created: false);
+            return new IntakeResult($this->recogniseDuplicate($existing, $payload), created: false);
         }
+    }
+
+    /**
+     * Commit a new request and its initial qualification job together.
+     *
+     * @throws UnsupportedInternalQueueException when the configured
+     *                                           queue cannot make
+     *                                           this atomic.
+     */
+    private function recordAndSchedule(IntakePayload $payload, ?string $submissionId): FactoryRequest
+    {
+        $request = InternalQueue::transaction(
+            (new FactoryRequest)->getConnectionName(),
+            function () use ($payload, $submissionId): FactoryRequest {
+                $request = $this->create($payload, $submissionId);
+
+                // Dispatched through the bus rather than through a pending
+                // dispatch, so the insert happens here, inside the transaction,
+                // rather than whenever a pending object is destroyed.
+                app(Dispatcher::class)->dispatch(new QualifyFactoryRequest($request->id));
+
+                return $request;
+            },
+        );
+
+        Log::info('Recorded a factory request and scheduled its qualification.', [
+            'factory_request_id' => $request->id,
+            'queue' => config('factory.qualification.queue'),
+        ]);
+
+        return $request;
     }
 
     private function create(IntakePayload $payload, ?string $submissionId): FactoryRequest
@@ -66,6 +119,24 @@ class RequestIntake
             'payload_hash' => $payload->hash(),
             'status' => FactoryRequestStatus::Received,
         ]);
+    }
+
+    /**
+     * A known submission delivered again: the existing record, nothing else.
+     *
+     * No qualification is scheduled. The request already had its initial job,
+     * and whatever has become of it since is not a caller's to restart.
+     */
+    private function recogniseDuplicate(FactoryRequest $existing, IntakePayload $payload): FactoryRequest
+    {
+        $request = $this->reconcile($existing, $payload);
+
+        Log::info('Recognised a repeat submission of an already recorded factory request.', [
+            'factory_request_id' => $request->id,
+            'status' => $request->status->value,
+        ]);
+
+        return $request;
     }
 
     /**

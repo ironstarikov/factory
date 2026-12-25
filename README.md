@@ -12,6 +12,7 @@ This project is in the initial design and development stage. The first implement
 | --- | --- |
 | Request intake and persistence | **Implemented** |
 | AI-assisted qualification | **Implemented** |
+| Pipeline and execution handoff | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -72,7 +73,7 @@ flowchart TD
     V -->|Cannot proceed| F[Failed or human intervention]
 ```
 
-Transport validation sits before the lifecycle, not inside it. Only phase 0 and the intake that precedes it are being built now; phases 1 to 4 are unimplemented.
+Transport validation sits before the lifecycle, not inside it. Only phase 0 and the intake that precedes it are built; phases 1 to 4 are unimplemented. A qualified request is handed to an execution entry point that records receipt and stops — the arrow from `0. Qualify` to `1. Plan` is where the implemented pipeline ends.
 
 | Phase | Responsibility |
 | --- | --- |
@@ -92,6 +93,8 @@ Step 0 turns an incoming submission into a request the Factory recognises and ca
 
 1. **Intake (implemented).** Validate the transport envelope and durably record the submission. No interpretation, no AI call.
 2. **Qualification (implemented).** Interpret the recorded request with AI, select a supported strategy and decide whether the Factory accepts it.
+
+The two are connected: recording a request schedules its qualification, and an accepted qualification hands the request to the execution entry point. Both handovers are atomic — see [Pipeline handovers](#pipeline-handovers). What the execution entry point does with the work is where Step 0 stops: it records that the handover was consumed and performs no work at all.
 
 ### Transport validation is not semantic denial
 
@@ -198,6 +201,7 @@ A single entity holds both the submission and everything Step 0 learns about it.
 | `qualification_result` | mutable | Qualification output, null until qualification runs. |
 | `qualification_claim_id` | mutable | The qualification attempt currently holding the request. |
 | `qualification_started_at` | mutable | When that claim was taken. |
+| `execution_received_at` | mutable | When the execution entry point received the request; null until then. Written once. |
 | `created_at`, `updated_at` | — | Timestamps. |
 
 The immutable attributes are enforced at the model level: an attempt to change the recorded original raises `ImmutablePayloadException`. Qualification writes metadata alongside the original; it never rewrites it.
@@ -225,6 +229,75 @@ qualifying → qualified | denied | failed
 
 An AI provider error or invalid AI response is a processing failure (`failed`), not evidence that a request is unsupported (`denied`). Such a failure must never produce a qualified request.
 
+### Pipeline handovers
+
+The steps are connected by Laravel's queue, and each connection is a **handover**: the record that moves the request forward and the queue entry that carries it are written together, or neither is written.
+
+```mermaid
+flowchart LR
+    I[Intake] -->|one transaction| QJ[[QualifyFactoryRequest]]
+    QJ --> QW[Qualification worker]
+    QW -->|one transaction, accepted only| EJ[[ExecuteFactoryRequest]]
+    EJ --> EW[Execution entry point]
+    QW -->|denied| D[Denied]
+    QW -->|technical failure| F[Failed]
+```
+
+**Intake → qualification.** Every newly recorded request gets exactly one initial qualification job. The dispatch lives in `App\Intake\RequestIntake`, the single path both entry points already use, rather than being repeated in the controller and the queued job — an entry point that forgot it would leave work nothing ever looks at again. Qualification never runs inside the HTTP request: the caller is answered with a recorded request and no decision.
+
+A duplicate submission returns the existing record and schedules nothing. A conflict schedules nothing. A malformed envelope schedules nothing. And a resubmission never restarts a request that has moved on: a `denied`, `failed`, `qualifying` or already `qualified` request is returned as it stands, because resuming it is an operator's decision and not a side effect of a caller retrying. Requests recorded before this milestone are not re-ingested for the same reason.
+
+**Qualification → execution.** An accepted decision, and only an accepted decision, dispatches `App\Jobs\ExecuteFactoryRequest`. Denied and failed requests are never dispatched, and neither is a request whose qualification attempt lost its claim while the provider was answering.
+
+#### Why the handovers are atomic
+
+A committed request with no job to carry it forward is work the Factory has silently lost: nothing scans for it, so it is found only by hand. A `qualified` request with no execution job is worse — it looks exactly like a handover that succeeded.
+
+So each handover is one database transaction. Laravel's database queue is an ordinary table, which is the whole mechanism: the `factory_requests` row and the `jobs` row are inserted on the same connection, inside the same transaction, and commit or roll back together.
+
+- **Not dispatch-after-commit.** `after_commit` publishes the job *after* the transaction commits, which reopens exactly the interruption window this closes. It is explicitly refused.
+- **Not an outbox.** There is no outbox table, no relay, no broker and no event bus. The queue table *is* the transactional store.
+- **AI calls stay outside transactions.** The provider has answered and the response has been validated before the qualification transaction opens.
+- **The claim guard is inside the transaction.** Writing the decision is still the conditional `UPDATE` described under [Concurrency and recovery](#concurrency-and-recovery), so an attempt that no longer owns the request writes nothing and dispatches nothing.
+
+If the queue insert fails, the whole handover fails: the request is not recorded, or the decision is not persisted, and the error surfaces to Laravel's ordinary retry and failure handling.
+
+#### The internal queue requirement
+
+Internal handovers therefore depend on the queue being a table in the same database. `App\Queue\InternalQueue` asserts that before anything is written, and `App\Queue\UnsupportedInternalQueueException` is raised — with nothing half-committed behind it — when:
+
+- the default queue connection does not use the `database` driver (`sync`, `redis`, `sqs`, `null`, a misspelled connection);
+- it stores its jobs on a different database connection than factory requests, because two connections cannot share one transaction;
+- it is configured to dispatch after commit.
+
+There is **no silent fallback**: the Factory refuses to hand work over rather than hand it over without the guarantee. This is a hard requirement of the internal pipeline, not a preference, which is why it is asserted in code rather than configured.
+
+Incoming requests are a separate concern. An external broker may one day deliver submissions to intake; it would not change how the Factory hands work between its own steps, and no broker is used or assumed here.
+
+#### Queues and workers
+
+Each job has its own configurable queue name, all defaulting to `default`, and Laravel's `->onQueue()` still overrides any of them at the call site:
+
+| Job | Queue | Variable |
+| --- | --- | --- |
+| `RecordIncomingFactoryRequest` | queued intake | `FACTORY_INTAKE_QUEUE` |
+| `QualifyFactoryRequest` | qualification | `FACTORY_QUALIFICATION_QUEUE` |
+| `ExecuteFactoryRequest` | execution entry point | `FACTORY_EXECUTION_QUEUE` |
+
+With the defaults, one worker runs the whole pipeline:
+
+```sh
+php artisan queue:work
+```
+
+Separate queues are worth it when qualification's provider latency should not sit behind other work. Then name them and run a worker per queue, or one worker over several in priority order:
+
+```sh
+php artisan queue:work --queue=intake,qualification,execution
+```
+
+A queue with no worker is the quiet failure mode here: the handover is committed and nothing consumes it. Requests sit in `received` or `qualified` indefinitely, which is visible in the `jobs` table and over the status endpoint, and no recovery process will pick them up.
+
 ### Entry points
 
 Two entry points submit work, and both share one validation and one persistence path (`App\Intake\IntakePayload` and `App\Intake\RequestIntake`), so an envelope accepted by one is accepted by the other and persisted identically. A third, read-only endpoint reports what became of a submission.
@@ -240,7 +313,7 @@ Two entry points submit work, and both share one validation and one persistence 
 | `401 Unauthorized` | Missing or wrong bearer token. |
 | `503 Service Unavailable` | No intake token configured; the endpoint is closed. |
 
-The response acknowledges durable intake only. It does not wait for AI and carries no qualification outcome.
+The response acknowledges durable intake only. It does not wait for AI and carries no qualification outcome. A `201` does, however, mean the qualification job was committed with the record; a `200`, `409` or `422` schedules nothing.
 
 ```
 {"id": "01JX…", "external_id": "submission-123", "status": "received", "created_at": "…"}
@@ -258,7 +331,7 @@ RecordIncomingFactoryRequest::dispatch([
 
 The job payload is one associative array using exactly the envelope above. Acknowledgement semantics:
 
-- The message is acknowledged (deleted from the queue) only after the request is durably recorded.
+- The message is acknowledged (deleted from the queue) only after the request is durably recorded, together with its qualification job.
 - A malformed envelope or a conflicting submission fails the job permanently — redelivery cannot change the outcome.
 - Any other error propagates, so the queue redelivers the message (`$tries = 5`).
 
@@ -282,6 +355,7 @@ Acknowledging after the write is what makes redelivery possible in the first pla
 | `status` | Current lifecycle status. |
 | `strategy` | Selected strategy; null until qualified. |
 | `qualification_result` | Recorded qualification outcome; null until qualification reaches one. |
+| `execution_received_at` | When the execution entry point received the request; null until then. See [Execution receipt](#the-execution-entry-point). |
 | `created_at` | When the request was received. |
 | `updated_at` | When it last changed. |
 
@@ -294,6 +368,7 @@ A request still waiting to be qualified:
   "status": "received",
   "strategy": null,
   "qualification_result": null,
+  "execution_received_at": null,
   "created_at": "2026-12-26T09:14:02+00:00",
   "updated_at": "2026-12-26T09:14:02+00:00"
 }
@@ -312,6 +387,7 @@ Qualified:
     "strategy": "FixBug",
     "reason": "The request names one defect in one application and is within a single bounded unit of work."
   },
+  "execution_received_at": "2026-12-26T09:14:12+00:00",
   "created_at": "2026-12-26T09:14:02+00:00",
   "updated_at": "2026-12-26T09:14:11+00:00"
 }
@@ -330,6 +406,7 @@ Denied — the reason the Factory recorded is the answer the caller needs, so it
     "strategy": null,
     "reason": "The request contains multiple independent objectives."
   },
+  "execution_received_at": null,
   "created_at": "2026-12-26T09:20:44+00:00",
   "updated_at": "2026-12-26T09:20:51+00:00"
 }
@@ -352,12 +429,13 @@ Failed — a technical failure, which says nothing about whether the request is 
       "attempts": 3
     }
   },
+  "execution_received_at": null,
   "created_at": "2026-12-26T09:31:02+00:00",
   "updated_at": "2026-12-26T09:33:40+00:00"
 }
 ```
 
-The endpoint is **read-only in the strict sense**: it reads one row and returns it. Polling it does not qualify a request, retry a failed job, reset a state, dispatch execution or touch the record in any way — recovery stays the explicit operator decision described under [Manual recovery](#manual-recovery). Authentication is checked before the lookup, so an unauthenticated caller cannot distinguish an existing ID from a missing one.
+The endpoint is **read-only in the strict sense**: it reads one row and returns it. Polling it does not qualify a request, retry a failed job, reset a state, dispatch execution, re-ingest an old request or touch the record in any way — recovery stays the explicit operator decision described under [Manual recovery](#manual-recovery). Authentication is checked before the lookup, so an unauthenticated caller cannot distinguish an existing ID from a missing one.
 
 Two things it withholds deliberately:
 
@@ -423,7 +501,7 @@ Qualification is **implemented**. A persisted request is classified by an AI age
 QualifyFactoryRequest::dispatch($factoryRequest->id);
 ```
 
-Nothing dispatches it automatically yet. Connecting intake to qualification, and qualification to execution, is the next milestone.
+Intake dispatches it for every newly recorded request, in the same transaction that records it; it remains dispatchable by hand, which is what makes an interrupted qualification recoverable. The job carries the request ID and nothing else: the request and its context are read from the database, never from the message.
 
 What one run does:
 
@@ -432,7 +510,7 @@ What one run does:
 3. Prompt the qualification agent with the original request, its context and the strategy catalogue.
 4. Receive a structured decision.
 5. Validate that decision mechanically.
-6. Record the decision and move the request to `qualified` or `denied`.
+6. Record the decision and move the request to `qualified` or `denied` — and, when it is accepted, dispatch the execution entry point in the same transaction. See [Pipeline handovers](#pipeline-handovers).
 
 The original payload is never touched. Qualification writes only `status`, `strategy`, `qualification_result` and the claim columns.
 
@@ -575,7 +653,7 @@ FactoryRequest::whereIn('status', ['failed', 'qualifying'])->get(['id', 'status'
 
 A `failed` request records why under `qualification_result.failure` — the exception type, a safe message, and the number of attempts.
 
-Two cases recover differently:
+Three cases recover differently:
 
 - **Abandoned mid-qualification (`qualifying`).** Re-dispatch the job. Once the claim is older than the lease the new attempt reclaims the request, so no reset is needed:
 
@@ -584,6 +662,31 @@ Two cases recover differently:
   ```
 
 - **Failed (`failed`).** A reset is required first; see below.
+
+- **Qualified, but the execution entry point never received it (`qualified` with a null `execution_received_at`).** The handover was committed, so the job existed; something then consumed it without completing, or its failure exhausted the queue's retries. Re-dispatch the entry point — it re-checks eligibility and records receipt at most once, so dispatching it twice is harmless:
+
+  ```php
+  ExecuteFactoryRequest::dispatch($id);
+  ```
+
+#### What the new handover boundaries can leave behind
+
+Each handover commits atomically, so neither can leave a request without its job. What remains an operator's problem is what happens to a job *after* it is committed:
+
+```php
+// Qualified work the execution entry point never acknowledged.
+FactoryRequest::where('status', 'qualified')->whereNull('execution_received_at')->pluck('id');
+
+// Recorded requests still waiting for a qualification worker.
+FactoryRequest::where('status', 'received')->pluck('id');
+```
+
+```sh
+php artisan queue:monitor default        # queue depth, per queue name
+php artisan queue:failed                 # jobs the queue gave up on
+```
+
+A long list under either query with an empty `jobs` table means jobs were consumed and failed; the same list with a *growing* `jobs` table means no worker is running on that queue. Neither is repaired automatically: there is no scan for abandoned work, no reconciliation pass and no redispatch. The Factory keeps enough to decide — the status, the receipt timestamp, the claim columns, the failure summary, the `jobs` and `failed_jobs` tables — and leaves the decision to an operator.
 
 ##### `queue:retry` does not recover a failed request
 
@@ -637,15 +740,36 @@ Qualification:
 | `FACTORY_QUALIFICATION_LEASE` | `900` | Seconds before an abandoned claim may be reclaimed. |
 | `DB_QUEUE_RETRY_AFTER` | `150` | Seconds before the database queue redelivers a reserved job. |
 
+Execution entry point:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FACTORY_EXECUTION_QUEUE` | `default` | Queue the execution entry point is dispatched onto. |
+
+Queue backend:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `QUEUE_CONNECTION` | `database` | Must be a `database` connection on the same database as factory requests, with `after_commit` false. Anything else is refused; see [The internal queue requirement](#the-internal-queue-requirement). |
+
 `FACTORY_QUALIFICATION_TIMEOUT`, `FACTORY_QUALIFICATION_JOB_TIMEOUT`, `DB_QUEUE_RETRY_AFTER` and `FACTORY_QUALIFICATION_LEASE` must keep the order described under [Timeouts](#timeouts): provider timeout < job timeout < queue retry-after < claim lease. Both queue variables take effect as defaults at dispatch, and Laravel's own `->onQueue()` still overrides either at the call site.
 
 Every value above is read from the environment through `config/factory.php`, with the defaults shown. A three-field classification does not need a large model, so the cheapest text model the provider offers is the default: both the provider and the model stay configuration, not code — the application contains no provider interface, model-selection logic or HTTP client of its own.
 
 The one qualification setting that is **not** an environment variable is the retry backoff (`[10, 30]` seconds, in `config/factory.qualification.backoff`). It is a code-level default because changing it is a judgement about provider behaviour rather than a per-environment concern.
 
-#### Testing qualification
+#### Testing the pipeline
+
+```sh
+php artisan test                                  # everything
+php artisan test --testsuite=Feature              # HTTP, queue, pipeline, execution
+php artisan test tests/Feature/Pipeline           # handovers, end to end and transactional
+php artisan test tests/Feature/Execution          # the execution entry point
+```
 
 Application tests fake the provider with the SDK's own agent fakes and never make a live call. They verify what the application does with a response — not how well a model classifies.
+
+The tests run against the **real database queue**, not the `sync` driver: a transactional guarantee asserted through `Queue::fake()` or a driver that runs jobs inline would be asserting nothing. `tests/Feature/Pipeline/TransactionalHandoverTest.php` reads and rolls back actual `jobs` rows inside actual transactions, and `tests/Feature/Pipeline/PipelineTest.php` drives a submission through real `queue:work` passes from intake to execution receipt. `Queue::fake()` is still used where a test only cares that something was queued.
 
 Model accuracy is a separate, deliberately small concern: `tests/Evaluation/qualification_examples.php` holds a handful of representative requests with their expected decisions, run against a real provider only on request:
 
@@ -654,6 +778,38 @@ FACTORY_LIVE_AI_EVALUATION=true php artisan test --testsuite=Evaluation
 ```
 
 Without that flag these tests skip themselves. There is no benchmarking framework, and the application never branches on the examples.
+
+### The execution entry point
+
+`App\Jobs\ExecuteFactoryRequest` is where qualified work arrives. **It performs no work.** Step 0 ends at the handover, and this job exists to prove the handover happened and can be consumed.
+
+It takes nothing but a request ID, like qualification, and is independently dispatchable and testable:
+
+```php
+ExecuteFactoryRequest::dispatch($factoryRequest->id);
+```
+
+On delivery it re-checks eligibility against the persisted row, because the message proves only that something once dispatched it:
+
+1. The request exists.
+2. Its status is `qualified`.
+3. Its persisted `strategy` is one the Factory supports.
+4. Its persisted `qualification_result` is an acceptance.
+5. Receipt is recorded.
+
+A delivery that fails any check is logged and acknowledged — redelivery cannot make any of those true, so retrying would only repeat the rejection.
+
+**Nothing comes from the message.** A strategy identifier, instructions or context arriving through the queue payload would be a second, unvalidated route into execution. Only what qualification committed to the database is authoritative.
+
+#### What receipt means
+
+Receipt is a single nullable timestamp, `execution_received_at`, written by a conditional `UPDATE` that requires the request to still be `qualified` and the column to still be null. So:
+
+- It is written **once**. A redelivered execution message keeps the original timestamp and is not a second execution start.
+- The request stays `qualified`. There is no `executing`, no `completed`, and no status after `qualified` in this milestone — introducing one would claim work that has not happened.
+- It says the handover was **consumed**, not that the requested work was performed, started or finished.
+
+There is no Execution entity, no execution history table and no strategy handler framework. The eight strategies remain classified and unimplemented; this job calls no AI, generates no plan, reads no repository, changes no file, runs no command, deploys nothing and creates no further requests.
 
 ## Execution outcomes and results
 
@@ -692,9 +848,18 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Protect against duplicate delivery, concurrent attempts and interrupted qualification.
 - Verify all of the above with automated tests that make no live AI calls.
 
-**Next — connecting the steps:** dispatching qualification from intake, and execution from a qualified request.
+**Done — pipeline and execution handoff:**
 
-**Not implemented:** planning, execution, evaluation, completion, and every status after `qualified`.
+- Schedule qualification automatically for every newly recorded request, from both entry points, through the one shared intake path.
+- Commit the request and its qualification job as a single database transaction, with no dispatch-after-commit and no outbox.
+- Commit an accepted decision, its strategy, its result and the execution job as a single database transaction.
+- Refuse, loudly and before writing anything, a queue configuration that cannot provide that guarantee.
+- Hand accepted work to an execution entry point that validates eligibility from the persisted request and records receipt once.
+- Keep denied, failed, stale-claimed and duplicate work out of execution entirely.
+- Expose `execution_received_at` over the read-only status endpoint.
+- Verify both handovers against the actual database queue and actual transaction boundaries.
+
+**Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `qualified`. The execution entry point receives work and records that it did; it performs none of it.
 
 ## What we are not building yet
 
@@ -720,18 +885,20 @@ These are deferred decisions, not permanent prohibitions. Add them only when a c
 
 - **AI:** Laravel AI SDK (`laravel/ai`), OpenAI by default
 
-No deployment mechanism is mandated by this specification. Intake and qualification use Laravel's own database queue and the default SQLite database; neither choice is load-bearing, and no external message broker is used or assumed. The AI provider is configuration: the SDK supplies the provider abstraction, so the application contains no provider interfaces, factories, HTTP clients or model-selection logic of its own.
+No deployment mechanism is mandated by this specification. The pipeline uses Laravel's own database queue and the default SQLite database. The database *driver* is load-bearing for internal handovers — they are committed with the request, which only a queue table on the same connection can do — while the particular database is not, and no external message broker is used or assumed. The AI provider is configuration: the SDK supplies the provider abstraction, so the application contains no provider interfaces, factories, HTTP clients or model-selection logic of its own.
 
 ### Local setup
 
 ```sh
 composer setup                 # install, key, migrate, build
 php artisan migrate            # if the database already exists
-php artisan queue:work         # queue-based intake entry point
+php artisan queue:work         # intake, qualification and execution handovers
 php artisan test               # full test suite
 ```
 
 Set `FACTORY_INTAKE_TOKEN` in `.env` before using the HTTP endpoint; without it the endpoint refuses every request. Set `OPENAI_API_KEY` before qualifying anything; without it qualification fails the request as a configuration error.
+
+A worker must be running, on every queue in use, or committed handovers are never consumed — see [Queues and workers](#queues-and-workers). `QUEUE_CONNECTION` must stay a `database` connection on the application's own database; intake refuses to accept work on any other backend.
 
 Changing `FACTORY_QUALIFICATION_JOB_TIMEOUT` means changing `DB_QUEUE_RETRY_AFTER` with it — see [Timeouts](#timeouts). Recovering interrupted or failed qualification is a manual operator step; see [Manual recovery](#manual-recovery).
 

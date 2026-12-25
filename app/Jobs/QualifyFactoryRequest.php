@@ -7,6 +7,8 @@ use App\Qualification\InputTooLargeException;
 use App\Qualification\QualificationConfigurationException;
 use App\Qualification\QualificationDecision;
 use App\Qualification\RequestQualificationAgent;
+use App\Queue\InternalQueue;
+use Illuminate\Bus\Dispatcher;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Http\Client\RequestException;
@@ -18,11 +20,15 @@ use Throwable;
  * Qualifies one recorded factory request.
  *
  * Independently executable: it takes nothing but a request ID, so it can be
- * dispatched by hand, by a later intake hook, or re-dispatched for a request
- * whose qualification was interrupted. Connecting it to incoming requests and
- * to execution dispatch is not this milestone's work.
+ * dispatched by hand or re-dispatched for a request whose qualification was
+ * interrupted. Intake dispatches it for every newly recorded request, in the
+ * same transaction that records it.
  *
  *   QualifyFactoryRequest::dispatch($factoryRequest->id);
+ *
+ * An accepted decision hands the request to {@see ExecuteFactoryRequest}, and
+ * that handover is atomic with the decision itself. A denied or failed request
+ * is never handed over.
  *
  * Failure policy. A semantic denial is a *successful* run with a negative
  * outcome and never retries. Everything that prevents the Factory from
@@ -132,7 +138,9 @@ class QualifyFactoryRequest implements ShouldQueue
 
         $decision = QualificationDecision::fromStructuredResponse($response->structured);
 
-        if (! $request->recordQualificationDecision($decision, $this->claimId)) {
+        // The AI call is over before the transaction opens: a provider is never
+        // waited on with a transaction held.
+        if (! $this->commitDecision($request, $decision)) {
             // The claim was taken over while the provider was answering.
             Log::warning('Discarded a qualification decision for a request claimed by another attempt.', [
                 'factory_request_id' => $request->id,
@@ -146,6 +154,52 @@ class QualifyFactoryRequest implements ShouldQueue
             'status' => $request->status->value,
             'strategy' => $decision->strategy?->value,
         ]);
+
+        if ($decision->accepted) {
+            Log::info('Scheduled the execution handoff for a qualified factory request.', [
+                'factory_request_id' => $request->id,
+                'queue' => config('factory.execution.queue'),
+            ]);
+        }
+    }
+
+    /**
+     * Persist the decision and, when it accepts the request, hand it to
+     * execution — as one transaction.
+     *
+     * Either the request is `qualified` with its strategy, its result and an
+     * execution job waiting for it, or none of those happened. A request left
+     * `qualified` with no execution job would look like a completed handover
+     * and would be found only by hand; a failure inserting that job therefore
+     * takes the decision down with it and surfaces to the queue, which retries
+     * the attempt under the claim it still holds.
+     *
+     * The claim guard is inside the transaction: the conditional UPDATE in
+     * {@see FactoryRequest::recordQualificationDecision()} is what decides
+     * whether this attempt still owns the request, so an attempt that lost
+     * ownership writes nothing and dispatches nothing. A redelivery after a
+     * successful handover fails the same guard — the request is no longer
+     * `qualifying` — so no second execution job is ever created.
+     *
+     * Denied requests are never dispatched: only an accepted decision reaches
+     * the dispatch, and nothing else in the application dispatches execution.
+     */
+    private function commitDecision(FactoryRequest $request, QualificationDecision $decision): bool
+    {
+        return InternalQueue::transaction(
+            $request->getConnectionName(),
+            function () use ($request, $decision): bool {
+                if (! $request->recordQualificationDecision($decision, $this->claimId)) {
+                    return false;
+                }
+
+                if ($decision->accepted) {
+                    app(Dispatcher::class)->dispatch(new ExecuteFactoryRequest($request->id));
+                }
+
+                return true;
+            },
+        );
     }
 
     /**

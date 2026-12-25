@@ -104,8 +104,19 @@ class QueueIntakeIdempotenceTest extends TestCase
         // A competing worker commits the same submission in the window between
         // this one's lookup and its own insert, so the unique index — not a
         // read-then-write in PHP — is what resolves the race.
-        FactoryRequest::creating(function () use ($job, $payload) {
-            FactoryRequest::flushEventListeners();
+        //
+        // The competitor is committed outside this delivery's own transaction,
+        // which is what makes it a competitor: intake now records the request
+        // and its qualification job as one transaction, so anything written
+        // inside that transaction would simply roll back with it.
+        $competed = false;
+
+        DB::listen(function ($query) use (&$competed, $job, $payload): void {
+            if ($competed || ! str_contains($query->sql, '"submission_id" = ?')) {
+                return;
+            }
+
+            $competed = true;
 
             DB::table('factory_requests')->insert([
                 'id' => (string) Str::ulid(),
@@ -121,8 +132,13 @@ class QueueIntakeIdempotenceTest extends TestCase
 
         $this->runJob($job);
 
+        $this->assertTrue($competed, 'The competing insert was never made.');
         $this->assertSame(1, FactoryRequest::count());
         $this->assertSame($job->submissionId, FactoryRequest::sole()->submission_id);
+
+        // The losing insert took its own qualification job down with it, and
+        // the winner — a bare row, written by no entry point — scheduled none.
+        $this->assertSame(0, DB::table('jobs')->count());
     }
 
     public function test_reusing_a_submission_id_with_different_content_does_not_overwrite(): void

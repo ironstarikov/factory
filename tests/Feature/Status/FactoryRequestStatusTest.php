@@ -48,6 +48,7 @@ class FactoryRequestStatusTest extends TestCase
             'status' => 'received',
             'strategy' => null,
             'qualification_result' => null,
+            'execution_received_at' => null,
         ]);
 
         $this->assertNotNull($response->json('created_at'));
@@ -200,6 +201,7 @@ class FactoryRequestStatusTest extends TestCase
             'status',
             'strategy',
             'qualification_result',
+            'execution_received_at',
             'created_at',
             'updated_at',
         ], array_keys($response->json()));
