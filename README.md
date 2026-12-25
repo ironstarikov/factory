@@ -28,7 +28,9 @@ Everything in this README that is not marked as implemented describes intended b
 
 ## Operations
 
-The Factory has a finite, explicitly defined catalogue of operations. Each operation represents a kind of work the Factory can perform and has an expected outcome.
+The Factory has a finite, explicitly defined catalogue of operations. Each operation represents a kind of work the Factory is intended to perform and has an expected outcome.
+
+**None of these is executed today.** What is implemented is the Factory's ability to *recognise* them: qualification classifies a request against this catalogue and records which one applies. The expected-outcome column states what each operation is meant to produce once execution exists — it is not a description of working functionality.
 
 | Operation | Expected outcome |
 | --- | --- |
@@ -41,7 +43,9 @@ The Factory has a finite, explicitly defined catalogue of operations. Each opera
 | Design a component | Technical specification |
 | Improve the Factory itself | Factory code changes |
 
-Qualification calls these *strategies* and defines them mechanically in `App\Enums\QualificationStrategy`, which is the authoritative catalogue: it is what the agent is shown, what a response is validated against, and what is persisted. Nothing else defines a strategy, and the AI cannot introduce one.
+Qualification calls these *strategies* and defines them mechanically in `App\Enums\QualificationStrategy`, which is the authoritative catalogue: it is what the agent is shown, what a response is validated against, and what is persisted. Nothing else defines a strategy, and the AI cannot introduce one. A qualified request therefore names a strategy the Factory can classify, not a workflow it can run.
+
+Breaking a large request into several pieces of work is deliberately **not** in the catalogue: a request that states multiple independent objectives is denied, not decomposed.
 
 This catalogue defines the intended scope, not the initial implementation scope. Operations may be added as ordinary application code. There is no requirement for a dynamic capability registry or plugin system.
 
@@ -97,7 +101,7 @@ These are different rejections and must not be conflated:
 | --- | --- | --- |
 | Question | Can this envelope be understood at all? | Is this request something the Factory supports? |
 | When | Intake, before anything is recorded | Qualification, after the request is recorded |
-| Examples | Missing `request`, blank `request`, `context` is not an object, unknown envelope field | "Bake me a cake", a request outside the operation catalogue |
+| Examples | Missing `request`, blank `request`, `context` is a scalar, unknown envelope field | "Bake me a cake", a request outside the operation catalogue |
 | Result | 422, nothing persisted | A recorded request in `Denied` status, original content preserved |
 
 A well-formed envelope is always recorded before it is interpreted — including one that qualification later denies. A malformed envelope is never recorded and never qualified.
@@ -111,7 +115,7 @@ The input contract is deliberately minimal:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `request` | yes | Non-empty natural-language request. Stored verbatim. |
-| `context` | no | Arbitrary JSON object. Unknown fields are preserved as submitted. |
+| `context` | no | Any JSON object or array, nested to any depth. Unknown fields are preserved as submitted. |
 | `external_id` | no | Caller-supplied submission ID, used for deduplication. |
 
 Unknown **top-level** envelope fields are rejected; unknown **context** fields are kept. The Factory does not claim to know every field a caller may need to pass through.
@@ -144,6 +148,21 @@ An oversized envelope is refused explicitly, never silently: `422` over HTTP wit
 A submission that cannot be encoded as JSON — invalid UTF-8, a `NAN`, a resource handle reaching the queued job — is refused for the same reason it must be: `json_encode` returns `false` for such data, and hashing that as an empty string would give every unencodable payload one shared hash, making unrelated requests look like repeats of each other. Encoding failures throw instead of degrading, at intake and in the hash itself.
 
 **Transport limits are separate.** `FACTORY_INTAKE_MAX_PAYLOAD_BYTES` is an application limit. A 1 MiB envelope also has to get past the web server and PHP — nginx's `client_max_body_size` and PHP's `post_max_size` — which are deployment configuration, not application configuration.
+
+#### What "stored verbatim" means precisely
+
+The recorded `payload` holds the submission as validated, and the Factory does not rewrite its content:
+
+- `request` is stored byte for byte, including leading and trailing whitespace. Laravel's global `TrimStrings` and `ConvertEmptyStringsToNull` middleware are disabled for the intake path for exactly this reason — otherwise the HTTP entry point would store something different from the queue entry point for the same submission.
+- `context` keeps its structure, its nesting, its key order and every field the Factory does not recognise.
+- Nothing is re-encoded, re-ordered or re-typed on the way in or out, and nothing is ever rewritten afterwards: the immutable attributes are enforced at the model level, and an attempt to change one raises `ImmutablePayloadException`.
+
+Two normalisations do happen, and they are the only two:
+
+- **`external_id` is trimmed.** Surrounding whitespace in an identifier is not meaningful, and leaving it in would make `"abc"` and `" abc "` two different submissions.
+- **An absent `context` is absent.** A submission that omits `context`, or sends it as null, is stored as `{"request": "…"}` rather than with a null field. An empty object or array, if that is what was sent, is kept.
+
+Key order is normalised in exactly one place, and it is not storage: the **content hash** sorts keys before hashing, so resubmitting an identical context with its keys in another order is recognised as a repeat rather than reported as a conflict. The stored payload itself is untouched by this.
 
 #### Do not put secrets in context
 
@@ -430,7 +449,7 @@ Structured output is enforced by the SDK's schema, so there is no text parsing, 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `accepted` | boolean | Whether the Factory accepts the request. |
-| `strategy` | strategy identifier or null | The single selected strategy. |
+| `strategy` | strategy identifier, or null | The single selected strategy. Exactly null when there is none — not an empty string. |
 | `reason` | string | Concise justification for the decision. |
 
 The response is advisory. `App\Qualification\QualificationDecision` is what turns it into a decision, and it rejects:
@@ -439,6 +458,7 @@ The response is advisory. `App\Qualification\QualificationDecision` is what turn
 - An accepted request with no strategy.
 - A denied request that carries a strategy.
 - A strategy the Factory does not support.
+- A `strategy` given as an empty string. Null is how the contract says "no strategy"; an empty string is a field the response named and failed to fill, and reading it as a deliberate denial would be the Factory guessing on the model's behalf.
 - An empty reason.
 
 Fields the contract does not define are ignored rather than rejected — an extra key says nothing about the decision, and retrying over one would be waste.
@@ -458,7 +478,9 @@ The distinction matters more than anything else in this step.
 | Unsupported strategy returned | retry, then `failed` | Yes |
 | Permanent configuration error | `failed` | No |
 
-A denial is a *successful* qualification with a negative business outcome: it records a reason and never retries. A technical failure says nothing about whether the request is supported, so it can never produce `qualified` or `denied`. Retries are Laravel's own, bounded by `FACTORY_QUALIFICATION_TRIES`; the request becomes `failed` only once they are exhausted, with the exception type and a safe message recorded. Provider response bodies and framework exception payloads are never stored — only the SDK's own messages are kept verbatim, anything else is reduced to its class name.
+A denial is a *successful* qualification with a negative business outcome: it records a reason and never retries. A technical failure says nothing about whether the request is supported, so it can never produce `qualified` or `denied`. Retries are Laravel's own, bounded by `FACTORY_QUALIFICATION_TRIES`; the request becomes `failed` only once they are exhausted, with a safe failure summary recorded — see [What a failure records](#what-a-failure-records).
+
+These bounded retries are the whole of the automatic recovery that exists. A request whose retries are exhausted stays `failed` until an operator decides otherwise: nothing re-ingests abandoned work, rescans for expired claims or redispatches failed jobs. See [Manual recovery](#manual-recovery).
 
 A missing API key is a permanent configuration error: the job fails the request immediately instead of burning retries against a provider that cannot answer.
 
@@ -473,6 +495,30 @@ The Factory counts no tokens, models no context window and shortens no prompt. I
 - Recognition is limited to the provider's own explicit answer: a `4xx` whose error code or message names the condition (`context_length_exceeded`, `request_too_large`, "prompt is too long", and similar). A rate limit, a timeout or an outage says nothing about input size and stays retryable.
 
 The operator's levers are the model and the submission — a model with a larger window, or a smaller `context`. Neither is something the Factory decides on a caller's behalf.
+
+#### What a failure records
+
+A failed request stores three things under `qualification_result.failure`, and they are served unchanged by the status endpoint:
+
+| Field | Content |
+| --- | --- |
+| `type` | The exception's class name, e.g. `RateLimitedException`. |
+| `message` | A description, not the exception's own message. |
+| `attempts` | How many attempts were made. |
+
+The `message` is kept verbatim **only** when the Factory wrote it — a missing API key, or an input the provider said exceeds its context window. Both interpolate nothing but a configured provider name. Every other exception, the AI SDK's included, is reduced to `Qualification failed with a [ClassName].`
+
+The SDK's messages are deliberately not trusted here. They are written by the SDK rather than by this application, and nothing prevents one from quoting the provider's response — which may echo the prompt, and with it the submitted context. A qualification result is read back by callers over the status endpoint, so it is the wrong place to take that chance.
+
+**This guarantee covers `qualification_result` and the status endpoint, and nothing else.** Two framework-level stores keep far more, and they were checked rather than assumed:
+
+- **`failed_jobs.exception`** holds `(string) $exception` — the full message *and* stack trace, exactly as thrown, including whatever an SDK message quoted.
+- **`failed_jobs.payload`** holds the serialised job. For `QualifyFactoryRequest` that is a request ID and a claim ID. For `RecordIncomingFactoryRequest` it is the **whole intake envelope**, context included: a submission carrying a credential leaves that credential in `failed_jobs` if the job ever fails.
+- **The application log** receives the same exception through Laravel's handler, with its trace, in `storage/logs`.
+
+That is the intended division — operational troubleshooting needs the detail that a caller-facing field must not carry — but it means "the failure summary is sanitised" is a statement about one column, not about the installation. Treat the failed-jobs table and the logs as sensitive, restrict access to them accordingly, and clear them with `queue:flush` once a failure has been dealt with. Keeping secrets out of `context` in the first place remains the only thing that keeps them out of all four places; see [Do not put secrets in context](#do-not-put-secrets-in-context).
+
+There is no sanitisation framework behind this: it is a single conditional in the model naming the two exception types the Factory wrote itself.
 
 #### Concurrency and recovery
 
@@ -569,6 +615,16 @@ This is deliberately a snippet and not a command. A `factory:requalify {id}` con
 
 #### Configuration
 
+Intake:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FACTORY_INTAKE_TOKEN` | — | Shared secret for the HTTP API. Required; the endpoints are closed without it. |
+| `FACTORY_INTAKE_QUEUE` | `default` | Queue `RecordIncomingFactoryRequest` is dispatched onto. |
+| `FACTORY_INTAKE_MAX_PAYLOAD_BYTES` | `1048576` | Maximum encoded intake envelope size, in bytes. |
+
+Qualification:
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `OPENAI_API_KEY` | — | Credentials for the default provider. Required. |
@@ -580,11 +636,12 @@ This is deliberately a snippet and not a command. A `factory:requalify {id}` con
 | `FACTORY_QUALIFICATION_TRIES` | `3` | Bounded retries for technical failures. |
 | `FACTORY_QUALIFICATION_LEASE` | `900` | Seconds before an abandoned claim may be reclaimed. |
 | `DB_QUEUE_RETRY_AFTER` | `150` | Seconds before the database queue redelivers a reserved job. |
-| `FACTORY_INTAKE_MAX_PAYLOAD_BYTES` | `1048576` | Maximum encoded intake envelope size, in bytes. |
 
-The last four must keep the order described under [Timeouts](#timeouts): provider timeout < job timeout < queue retry-after < claim lease.
+`FACTORY_QUALIFICATION_TIMEOUT`, `FACTORY_QUALIFICATION_JOB_TIMEOUT`, `DB_QUEUE_RETRY_AFTER` and `FACTORY_QUALIFICATION_LEASE` must keep the order described under [Timeouts](#timeouts): provider timeout < job timeout < queue retry-after < claim lease. Both queue variables take effect as defaults at dispatch, and Laravel's own `->onQueue()` still overrides either at the call site.
 
-A three-field classification does not need a large model, so the cheapest text model the provider offers is the default. Both the provider and the model are configuration, not code.
+Every value above is read from the environment through `config/factory.php`, with the defaults shown. A three-field classification does not need a large model, so the cheapest text model the provider offers is the default: both the provider and the model stay configuration, not code — the application contains no provider interface, model-selection logic or HTTP client of its own.
+
+The one qualification setting that is **not** an environment variable is the retry backoff (`[10, 30]` seconds, in `config/factory.qualification.backoff`). It is a code-level default because changing it is a judgement about provider behaviour rather than a per-environment concern.
 
 #### Testing qualification
 
@@ -631,6 +688,7 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Validate the selected strategy, and the decision as a whole, in application code.
 - Record `qualified`, `denied` or `failed` against the existing request, leaving the payload untouched.
 - Separate semantic denial from technical failure, with bounded retries for the latter.
+- Record only a safe failure summary against a failed request, and serve only that to callers.
 - Protect against duplicate delivery, concurrent attempts and interrupted qualification.
 - Verify all of the above with automated tests that make no live AI calls.
 
@@ -650,6 +708,7 @@ The following are not current requirements:
 - Direct GitHub integration in the Factory core.
 - A comprehensive API, administration dashboard or custom development platform.
 - Automatic deployment of changes to the running Factory.
+- Automatic recovery: scheduled recovery commands, periodic scans for expired claims, re-ingestion of abandoned requests or redispatch of failed work. Recovery beyond Laravel's bounded retries is an explicit operator decision; see [Manual recovery](#manual-recovery).
 
 These are deferred decisions, not permanent prohibitions. Add them only when a concrete requirement warrants the additional complexity. Any future self-improvement capability must distinguish proposing Factory code changes from authorising and activating those changes.
 

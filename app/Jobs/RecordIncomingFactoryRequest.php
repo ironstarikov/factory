@@ -59,6 +59,10 @@ class RecordIncomingFactoryRequest implements ShouldQueue
         ?string $submissionId = null,
     ) {
         $this->submissionId = $submissionId ?? (string) Str::ulid();
+
+        // The configured default, which a caller may still override at dispatch
+        // with Laravel's own ->onQueue().
+        $this->onQueue(config('factory.intake.queue'));
     }
 
     public function handle(RequestIntake $intake): void

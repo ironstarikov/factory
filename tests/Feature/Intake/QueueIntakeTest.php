@@ -84,6 +84,57 @@ class QueueIntakeTest extends TestCase
         });
     }
 
+    public function test_the_job_is_dispatched_onto_the_configured_queue(): void
+    {
+        Queue::fake();
+
+        config(['factory.intake.queue' => 'intake']);
+
+        RecordIncomingFactoryRequest::dispatch(['request' => 'Fix the session expiration bug']);
+
+        Queue::assertPushedOn('intake', RecordIncomingFactoryRequest::class);
+    }
+
+    public function test_the_configured_queue_can_still_be_overridden_at_dispatch(): void
+    {
+        Queue::fake();
+
+        config(['factory.intake.queue' => 'intake']);
+
+        RecordIncomingFactoryRequest::dispatch(['request' => 'Fix the session expiration bug'])
+            ->onQueue('urgent');
+
+        Queue::assertPushedOn('urgent', RecordIncomingFactoryRequest::class);
+    }
+
+    public function test_it_preserves_a_list_shaped_context(): void
+    {
+        // Context is validated as an array, so a JSON array is as acceptable
+        // as a JSON object; both are structured data worth preserving.
+        $context = [
+            ['file' => 'app/Models/User.php', 'line' => 42],
+            ['file' => 'app/Http/Kernel.php', 'line' => 7],
+        ];
+
+        RecordIncomingFactoryRequest::dispatchSync([
+            'request' => 'Investigate the connection resets',
+            'context' => $context,
+        ]);
+
+        $this->assertSame($context, FactoryRequest::sole()->originalContext());
+    }
+
+    public function test_it_rejects_a_scalar_context(): void
+    {
+        $job = new RecordIncomingFactoryRequest([
+            'request' => 'Investigate the connection resets',
+            'context' => 'just a string',
+        ]);
+
+        $this->assertJobFailed($job);
+        $this->assertSame(0, FactoryRequest::count());
+    }
+
     /**
      * Runs the job the way a worker would, asserting it marked itself failed
      * rather than throwing (which the worker would treat as retryable).

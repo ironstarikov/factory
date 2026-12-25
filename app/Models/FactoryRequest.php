@@ -12,7 +12,6 @@ use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Concerns\HasUlids;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
-use Laravel\Ai\Exceptions\AiException;
 use Throwable;
 
 /**
@@ -58,7 +57,13 @@ class FactoryRequest extends Model
         return $this->payload['request'];
     }
 
-    /** The submitted context, with unknown fields preserved. */
+    /**
+     * The submitted context, exactly as it arrived.
+     *
+     * Any JSON object or array, nested to any depth, with unknown fields
+     * preserved. An empty array means no context was submitted — the two are
+     * not distinguished, because nothing acts on the difference.
+     */
     public function originalContext(): array
     {
         return $this->payload['context'] ?? [];
@@ -133,9 +138,10 @@ class FactoryRequest extends Model
     /**
      * Record that qualification could not be completed for technical reasons.
      *
-     * Only the exception type and the SDK's own message are kept: provider
-     * response bodies and framework exception payloads can carry credentials
-     * or unrelated internals, so anything else is reduced to its class name.
+     * What is kept is deliberately thin: the exception type, a description the
+     * Factory wrote itself, and the attempt count. Nothing derived from a
+     * provider response, a request body or an exception's own message reaches
+     * this column — see {@see self::safeFailureMessage()}.
      */
     public function recordQualificationFailure(?Throwable $exception, int $attempts, string $claimId): bool
     {
@@ -155,9 +161,18 @@ class FactoryRequest extends Model
     }
 
     /**
-     * The SDK's own exceptions, and the Factory's own, describe the problem
-     * without echoing a provider response; everything else is summarised rather
-     * than quoted.
+     * A failure description safe to persist and to serve over the API.
+     *
+     * Only messages the Factory composed itself are kept verbatim, and those
+     * interpolate nothing but a configured provider name. Every other message
+     * is replaced by the exception's class name alone.
+     *
+     * The AI SDK's exceptions are not treated as safe. Their messages are
+     * written by the SDK, not by this application, and nothing stops one from
+     * quoting the provider's response — which may echo the prompt, and with it
+     * the submitted context. A qualification result is read back by callers
+     * over the status endpoint, so it is the wrong place to take that chance.
+     * Operational detail lives in the log and the failed-jobs table instead.
      */
     private static function safeFailureMessage(?Throwable $exception): string
     {
@@ -165,11 +180,10 @@ class FactoryRequest extends Model
             return 'Qualification did not complete.';
         }
 
-        $authored = $exception instanceof AiException
-            || $exception instanceof QualificationConfigurationException
+        $authoredHere = $exception instanceof QualificationConfigurationException
             || $exception instanceof InputTooLargeException;
 
-        return $authored
+        return $authoredHere
             ? $exception->getMessage()
             : sprintf('Qualification failed with a [%s].', class_basename($exception));
     }

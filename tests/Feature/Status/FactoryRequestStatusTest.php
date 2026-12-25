@@ -10,6 +10,7 @@ use App\Qualification\RequestQualificationAgent;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Testing\TestResponse;
+use Laravel\Ai\Exceptions\AiException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
@@ -142,6 +143,27 @@ class FactoryRequestStatusTest extends TestCase
         $this->assertStringNotContainsString('sk-secret-token', $body);
         $this->assertStringNotContainsString('RuntimeException.php', $body);
         $this->assertArrayHasKey('attempts', $response->json('qualification_result.failure'));
+    }
+
+    public function test_a_failure_summary_served_over_the_api_quotes_no_provider_detail(): void
+    {
+        $request = FactoryRequest::factory()->create(['status' => FactoryRequestStatus::Received]);
+
+        $job = new QualifyFactoryRequest($request->id);
+        $request->claimForQualification($job->claimId, 900);
+
+        // An SDK exception whose message quotes the provider's response.
+        $job->failed(new AiException(
+            'openai said: {"error":{"message":"bad key sk-live-9f3 for prompt: deploy token hunter2"}}',
+        ));
+
+        $response = $this->read($request->id)->assertOk();
+        $body = $response->getContent();
+
+        $this->assertSame('AiException', $response->json('qualification_result.failure.type'));
+        $this->assertStringNotContainsString('sk-live-9f3', $body);
+        $this->assertStringNotContainsString('hunter2', $body);
+        $this->assertStringNotContainsString('error', strtolower($response->json('qualification_result.failure.message')));
     }
 
     #[DataProvider('everyStatus')]

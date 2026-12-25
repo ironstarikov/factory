@@ -58,15 +58,55 @@ class QualificationDecisionTest extends TestCase
         );
     }
 
-    public function test_an_empty_strategy_string_is_read_as_no_strategy(): void
+    /**
+     * Null is the contract's way of saying "no strategy"; an empty string is
+     * not a second way of saying it, and reading it as one would let a
+     * half-filled response pass as a deliberate denial.
+     */
+    public function test_an_empty_strategy_string_is_an_unusable_response(): void
     {
-        $decision = QualificationDecision::fromStructuredResponse([
+        $this->expectException(InvalidQualificationResponseException::class);
+        $this->expectExceptionMessageMatches('/the \[strategy\] field is an empty string/');
+
+        QualificationDecision::fromStructuredResponse([
             'accepted' => false,
             'strategy' => '',
             'reason' => 'No supported strategy applies.',
         ]);
+    }
+
+    public function test_a_denial_still_requires_a_null_strategy(): void
+    {
+        $decision = QualificationDecision::fromStructuredResponse([
+            'accepted' => false,
+            'strategy' => null,
+            'reason' => 'No supported strategy applies.',
+        ]);
 
         $this->assertNull($decision->strategy);
+        $this->assertFalse($decision->accepted);
+    }
+
+    /**
+     * Undefined fields stay ignored, including alongside a denial: a response
+     * is judged on the three fields the contract defines, not on its shape.
+     */
+    public function test_it_ignores_undefined_fields_on_a_denial_too(): void
+    {
+        $decision = QualificationDecision::fromStructuredResponse([
+            'accepted' => false,
+            'strategy' => null,
+            'reason' => 'The request names no supported objective.',
+            'confidence' => 0.42,
+            'suggested_strategies' => ['FixBug', 'RunTests'],
+        ]);
+
+        $this->assertNull($decision->strategy);
+        $this->assertSame([
+            'accepted' => false,
+            'strategy' => null,
+            'reason' => 'The request names no supported objective.',
+        ], $decision->toArray());
     }
 
     public function test_it_trims_and_bounds_the_reason(): void
@@ -114,6 +154,10 @@ class QualificationDecisionTest extends TestCase
             'accepted is not a boolean' => [
                 [...$valid, 'accepted' => 'yes'],
                 'the [accepted] field is not a boolean',
+            ],
+            'empty strategy string' => [
+                [...$valid, 'strategy' => ''],
+                'the [strategy] field is an empty string',
             ],
             'blank reason' => [
                 [...$valid, 'reason' => '   '],

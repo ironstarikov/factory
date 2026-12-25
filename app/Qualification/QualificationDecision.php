@@ -71,8 +71,18 @@ final class QualificationDecision
      */
     private static function resolveStrategy(mixed $strategy): ?QualificationStrategy
     {
-        if ($strategy === null || $strategy === '') {
+        if ($strategy === null) {
             return null;
+        }
+
+        if ($strategy === '') {
+            // Null is how the contract says "no strategy". An empty string is
+            // not a second way of saying it: it is a response that named a
+            // strategy field and failed to fill it, which the Factory cannot
+            // interpret on the model's behalf.
+            throw InvalidQualificationResponseException::because(
+                'the [strategy] field is an empty string, which is not a strategy identifier.',
+            );
         }
 
         if (! is_string($strategy)) {

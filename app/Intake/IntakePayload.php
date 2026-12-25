@@ -16,13 +16,21 @@ use JsonException;
  *
  * Contract:
  *   request     string  required, must contain at least one non-whitespace char
- *   context     object  optional; unknown fields are preserved verbatim
+ *   context     array   optional; any JSON object or array, nested to any
+ *                       depth; unknown fields are preserved verbatim
  *   external_id string  optional; caller-supplied submission ID
  *
  * Unknown top-level fields are rejected. Unknown *context* fields are kept —
  * the Factory does not claim to know every field a caller may need to pass:
  * context is where specifications, error logs, architecture notes, code
  * excerpts and schemas travel, and it has no schema of its own.
+ *
+ * Context is validated as an array, which in JSON terms accepts an object and
+ * equally a top-level array. That is deliberate: both are structured data a
+ * caller may reasonably send, and rejecting one would mean writing a schema
+ * for context purely to enforce a distinction the Factory does not act on. A
+ * scalar is rejected, because a bare string or number carries no structure to
+ * preserve and `request` is where prose belongs.
  *
  * Capacity. Two independent limits apply. The natural-language `request` is
  * capped at {@see self::MAX_REQUEST_LENGTH} characters, because it is meant to

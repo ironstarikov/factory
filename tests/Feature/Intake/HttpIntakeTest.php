@@ -67,6 +67,24 @@ class HttpIntakeTest extends TestCase
         $this->assertSame($context, FactoryRequest::sole()->originalContext());
     }
 
+    /**
+     * Context is validated as an array, which accepts a JSON object and
+     * equally a JSON array. Both are structured data a caller may reasonably
+     * send, and both are stored exactly as submitted.
+     */
+    public function test_it_accepts_and_preserves_a_list_shaped_context(): void
+    {
+        $context = [
+            ['file' => 'app/Models/User.php', 'line' => 42],
+            ['file' => 'app/Http/Kernel.php', 'line' => 7],
+        ];
+
+        $this->submit(['request' => 'Investigate the connection resets', 'context' => $context])
+            ->assertCreated();
+
+        $this->assertSame($context, FactoryRequest::sole()->originalContext());
+    }
+
     public function test_it_records_requests_the_factory_may_later_find_unsupported(): void
     {
         // Intake does not interpret: nonsense is recorded verbatim and denied
@@ -95,7 +113,8 @@ class HttpIntakeTest extends TestCase
             'blank request' => [['request' => '   ']],
             'empty request' => [['request' => '']],
             'non-string request' => [['request' => ['nested']]],
-            'context is not an object' => [['request' => 'Do it', 'context' => 'repository']],
+            'scalar context' => [['request' => 'Do it', 'context' => 'repository']],
+            'numeric context' => [['request' => 'Do it', 'context' => 42]],
             'blank external id' => [['request' => 'Do it', 'external_id' => ' ']],
             'non-string external id' => [['request' => 'Do it', 'external_id' => ['a']]],
             'unknown top level field' => [['request' => 'Do it', 'operation' => 'FixBug']],

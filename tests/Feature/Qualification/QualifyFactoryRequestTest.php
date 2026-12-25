@@ -15,6 +15,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response as ClientResponse;
 use Illuminate\Support\Facades\Queue;
+use Laravel\Ai\Exceptions\AiException;
 use Laravel\Ai\Exceptions\RateLimitedException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
@@ -192,6 +193,7 @@ class QualifyFactoryRequestTest extends TestCase
     {
         return [
             'accepted without a strategy' => [['accepted' => true, 'strategy' => null, 'reason' => 'Looks fine.']],
+            'empty strategy string' => [['accepted' => false, 'strategy' => '', 'reason' => 'Not supported.']],
             'unknown strategy' => [['accepted' => true, 'strategy' => 'RewriteEverything', 'reason' => 'Looks fine.']],
             'denied with a strategy' => [['accepted' => false, 'strategy' => 'FixBug', 'reason' => 'Not supported.']],
             'missing fields' => [['accepted' => true]],
@@ -255,6 +257,51 @@ class QualifyFactoryRequestTest extends TestCase
         $this->assertStringNotContainsString(
             'test-key',
             json_encode($factoryRequest->qualification_result),
+        );
+    }
+
+    /**
+     * The SDK writes its own exception messages and nothing stops one from
+     * quoting the provider's response — which may echo the prompt, and with it
+     * the submitted context. A qualification result is served to callers, so
+     * SDK messages are summarised there rather than trusted.
+     */
+    public function test_an_ai_sdk_message_is_not_persisted_verbatim(): void
+    {
+        $factoryRequest = $this->recordedRequest('Fix the session expiration bug');
+
+        $job = new QualifyFactoryRequest($factoryRequest->id);
+        $factoryRequest->claimForQualification($job->claimId, 900);
+
+        $job->failed(new AiException(
+            'openai said: {"error":{"message":"bad key sk-live-9f3 for prompt: internal deploy token hunter2"}}',
+        ));
+
+        $failure = $factoryRequest->refresh()->qualification_result['failure'];
+
+        $this->assertSame('AiException', $failure['type']);
+        $this->assertSame('Qualification failed with a [AiException].', $failure['message']);
+        $this->assertStringNotContainsString('sk-live-9f3', json_encode($failure));
+        $this->assertStringNotContainsString('hunter2', json_encode($failure));
+    }
+
+    /**
+     * The two messages the Factory writes itself are kept, because it wrote
+     * them: both interpolate nothing but a configured provider name.
+     */
+    public function test_the_factorys_own_failure_descriptions_are_kept(): void
+    {
+        config(['ai.providers.openai.key' => null]);
+
+        RequestQualificationAgent::fake([$this->acceptance()]);
+
+        $factoryRequest = $this->recordedRequest('Fix the session expiration bug');
+
+        $this->runFailingJob(new QualifyFactoryRequest($factoryRequest->id));
+
+        $this->assertSame(
+            'No API key is configured for AI provider [openai].',
+            $factoryRequest->refresh()->qualification_result['failure']['message'],
         );
     }
 
