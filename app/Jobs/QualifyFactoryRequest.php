@@ -3,11 +3,13 @@
 namespace App\Jobs;
 
 use App\Models\FactoryRequest;
+use App\Qualification\InputTooLargeException;
 use App\Qualification\QualificationConfigurationException;
 use App\Qualification\QualificationDecision;
 use App\Qualification\RequestQualificationAgent;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Throwable;
@@ -28,7 +30,9 @@ use Throwable;
  * contradictory response, a strategy the Factory does not support — throws, so
  * the queue retries it a bounded number of times, and the request is marked
  * `failed` only once those retries are exhausted. A configuration error that
- * no retry can fix fails the job immediately.
+ * no retry can fix fails the job immediately, as does a provider that says
+ * outright that the input exceeds the model's context window: an unchanged
+ * request will not fit on the next attempt either.
  */
 class QualifyFactoryRequest implements ShouldQueue
 {
@@ -104,9 +108,29 @@ class QualifyFactoryRequest implements ShouldQueue
             return;
         }
 
-        $decision = QualificationDecision::fromStructuredResponse(
-            $agent->prompt(RequestQualificationAgent::promptFor($request))->structured,
-        );
+        try {
+            $response = $agent->prompt(RequestQualificationAgent::promptFor($request));
+        } catch (RequestException $exception) {
+            if (! InputTooLargeException::describes($exception)) {
+                throw $exception;
+            }
+
+            // The provider itself says the prompt is too large for the model.
+            // Retrying would send the identical prompt to the identical model,
+            // so this fails now rather than three times.
+            $tooLarge = InputTooLargeException::forProvider($agent->provider(), $exception);
+
+            Log::error('Qualification input exceeds the provider context window.', [
+                'factory_request_id' => $request->id,
+                'provider' => $agent->provider(),
+            ]);
+
+            $this->fail($tooLarge);
+
+            return;
+        }
+
+        $decision = QualificationDecision::fromStructuredResponse($response->structured);
 
         if (! $request->recordQualificationDecision($decision, $this->claimId)) {
             // The claim was taken over while the provider was answering.

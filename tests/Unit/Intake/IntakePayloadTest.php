@@ -4,6 +4,7 @@ namespace Tests\Unit\Intake;
 
 use App\Intake\IntakePayload;
 use App\Intake\MalformedEnvelopeException;
+use JsonException;
 use Tests\TestCase;
 
 class IntakePayloadTest extends TestCase
@@ -20,6 +21,43 @@ class IntakePayloadTest extends TestCase
         $this->expectException(MalformedEnvelopeException::class);
 
         IntakePayload::fromArray('Fix the bug');
+    }
+
+    public function test_it_rejects_an_envelope_that_cannot_be_encoded_as_json(): void
+    {
+        try {
+            IntakePayload::fromArray([
+                'request' => 'Investigate the connection resets',
+                'context' => ['error_log' => "\xB1\x31invalid utf-8"],
+            ]);
+
+            $this->fail('An unencodable envelope should have been rejected.');
+        } catch (MalformedEnvelopeException $exception) {
+            $this->assertStringContainsString(
+                'must be encodable as JSON',
+                $exception->errors['envelope'][0],
+            );
+        }
+    }
+
+    /**
+     * json_encode() returns false for data it cannot represent, and casting
+     * that to a string would hash the empty string — giving every unencodable
+     * payload one shared hash and making unrelated requests look like repeats.
+     */
+    public function test_the_hash_throws_rather_than_hashing_an_unencodable_payload(): void
+    {
+        $this->expectException(JsonException::class);
+
+        IntakePayload::hashOf(['request' => "\xB1\x31invalid utf-8"]);
+    }
+
+    public function test_the_hash_of_a_valid_payload_is_never_the_hash_of_nothing(): void
+    {
+        $this->assertNotSame(
+            hash('sha256', ''),
+            IntakePayload::hashOf(['request' => 'Fix the session expiration bug']),
+        );
     }
 
     public function test_the_hash_is_insensitive_to_key_order(): void

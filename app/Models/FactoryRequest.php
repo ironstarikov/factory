@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Enums\FactoryRequestStatus;
 use App\Intake\ImmutablePayloadException;
+use App\Qualification\InputTooLargeException;
 use App\Qualification\QualificationConfigurationException;
 use App\Qualification\QualificationDecision;
 use Database\Factories\FactoryRequestFactory;
@@ -154,8 +155,9 @@ class FactoryRequest extends Model
     }
 
     /**
-     * The SDK's own exceptions describe the provider problem without echoing
-     * its response; everything else is summarised rather than quoted.
+     * The SDK's own exceptions, and the Factory's own, describe the problem
+     * without echoing a provider response; everything else is summarised rather
+     * than quoted.
      */
     private static function safeFailureMessage(?Throwable $exception): string
     {
@@ -163,7 +165,11 @@ class FactoryRequest extends Model
             return 'Qualification did not complete.';
         }
 
-        return $exception instanceof AiException || $exception instanceof QualificationConfigurationException
+        $authored = $exception instanceof AiException
+            || $exception instanceof QualificationConfigurationException
+            || $exception instanceof InputTooLargeException;
+
+        return $authored
             ? $exception->getMessage()
             : sprintf('Qualification failed with a [%s].', class_basename($exception));
     }

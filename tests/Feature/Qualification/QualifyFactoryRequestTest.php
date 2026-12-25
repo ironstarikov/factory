@@ -6,10 +6,14 @@ use App\Enums\FactoryRequestStatus;
 use App\Enums\QualificationStrategy;
 use App\Jobs\QualifyFactoryRequest;
 use App\Models\FactoryRequest;
+use App\Qualification\InputTooLargeException;
 use App\Qualification\InvalidQualificationResponseException;
 use App\Qualification\RequestQualificationAgent;
+use GuzzleHttp\Psr7\Response as Psr7Response;
 use Illuminate\Contracts\Queue\Job;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Http\Client\Response as ClientResponse;
 use Illuminate\Support\Facades\Queue;
 use Laravel\Ai\Exceptions\RateLimitedException;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -479,6 +483,116 @@ class QualifyFactoryRequestTest extends TestCase
         $this->assertSame(FactoryRequestStatus::Qualified, $factoryRequest->refresh()->status);
     }
 
+    /**
+     * The provider is the only authority on whether the input fits: the
+     * Factory counts no tokens and shortens no prompt. When the provider says
+     * outright that it does not fit, no retry can change that for an unchanged
+     * request, so the attempt is not repeated.
+     */
+    #[DataProvider('inputSizeErrors')]
+    public function test_a_provider_input_size_error_fails_the_request_without_retrying(array $error): void
+    {
+        $attempts = 0;
+
+        RequestQualificationAgent::fake(function () use (&$attempts, $error) {
+            $attempts++;
+
+            throw $this->providerError(400, $error);
+        });
+
+        $factoryRequest = $this->recordedRequest('Investigate the connection resets');
+
+        $job = new QualifyFactoryRequest($factoryRequest->id);
+
+        $this->runFailingJob($job);
+
+        $factoryRequest->refresh();
+
+        $this->assertSame(1, $attempts);
+        $this->assertSame(FactoryRequestStatus::Failed, $factoryRequest->status);
+        $this->assertNull($factoryRequest->qualification_result['accepted']);
+        $this->assertSame('InputTooLargeException', $factoryRequest->qualification_result['failure']['type']);
+        $this->assertStringContainsString(
+            'exceed the model',
+            $factoryRequest->qualification_result['failure']['message'],
+        );
+    }
+
+    public static function inputSizeErrors(): array
+    {
+        return [
+            'explicit code' => [[
+                'code' => 'context_length_exceeded',
+                'message' => "This model's maximum context length is 16385 tokens.",
+            ]],
+            'prose only' => [[
+                'code' => 'invalid_request_error',
+                'message' => 'prompt is too long: 250000 tokens > 200000 maximum',
+            ]],
+            'payload too large' => [[
+                'code' => 'request_too_large',
+                'message' => 'Request body too large.',
+            ]],
+        ];
+    }
+
+    public function test_an_input_size_failure_records_no_provider_response_or_credentials(): void
+    {
+        RequestQualificationAgent::fake(fn () => throw $this->providerError(400, [
+            'code' => 'context_length_exceeded',
+            'message' => 'Request used key sk-secret-token and 250000 tokens of context.',
+        ]));
+
+        $factoryRequest = $this->recordedRequest('Investigate the connection resets');
+
+        $this->runFailingJob(new QualifyFactoryRequest($factoryRequest->id));
+
+        $recorded = json_encode($factoryRequest->refresh()->qualification_result);
+
+        $this->assertStringNotContainsString('sk-secret-token', $recorded);
+        $this->assertStringNotContainsString('250000', $recorded);
+    }
+
+    /**
+     * A provider error that is not about input size must keep its ordinary
+     * retryable behaviour: a 400 is not by itself a permanent size failure.
+     */
+    public function test_an_unrelated_provider_error_is_still_retried(): void
+    {
+        RequestQualificationAgent::fake(fn () => throw $this->providerError(400, [
+            'code' => 'invalid_request_error',
+            'message' => 'Unsupported response format.',
+        ]));
+
+        $factoryRequest = $this->recordedRequest('Investigate the connection resets');
+
+        try {
+            $this->runJob(new QualifyFactoryRequest($factoryRequest->id));
+            $this->fail('An unrelated provider error should surface to the queue.');
+        } catch (RequestException) {
+            // Expected: the queue retries it, the request stays claimed.
+        }
+
+        $this->assertSame(FactoryRequestStatus::Qualifying, $factoryRequest->refresh()->status);
+    }
+
+    public function test_an_input_size_error_is_recognised_only_from_the_providers_own_answer(): void
+    {
+        // A rate limit mentions nothing about input size, whatever its body.
+        $this->assertFalse(InputTooLargeException::describes(
+            $this->providerError(429, ['code' => 'rate_limit_exceeded', 'message' => 'Slow down.']),
+        ));
+
+        // Neither does a server-side outage.
+        $this->assertFalse(InputTooLargeException::describes(
+            $this->providerError(503, ['code' => 'overloaded', 'message' => 'Context window is fine.']),
+        ));
+
+        $this->assertTrue(InputTooLargeException::describes(
+            $this->providerError(413, ['code' => 'unknown', 'message' => 'Maximum context exceeded.']),
+        ));
+    }
+
     public function test_qualification_never_changes_the_original_request(): void
     {
         RequestQualificationAgent::fake([$this->acceptance()]);
@@ -547,6 +661,21 @@ class QualifyFactoryRequestTest extends TestCase
             'strategy' => $strategy,
             'reason' => 'The request falls within exactly one supported strategy.',
         ];
+    }
+
+    /**
+     * A provider error exactly as the SDK surfaces it: an HTTP client
+     * exception carrying the provider's own error body.
+     *
+     * @param  array<string, mixed>  $error
+     */
+    private function providerError(int $status, array $error): RequestException
+    {
+        return new RequestException(new ClientResponse(new Psr7Response(
+            $status,
+            ['Content-Type' => 'application/json'],
+            (string) json_encode(['error' => $error]),
+        )));
     }
 
     private function runJob(QualifyFactoryRequest $job): void

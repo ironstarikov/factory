@@ -118,6 +118,41 @@ Unknown **top-level** envelope fields are rejected; unknown **context** fields a
 
 Repository details are deliberately not required globally. A particular strategy may require a minimum context, and that is checked during qualification, against that strategy — not at intake.
 
+#### Capacity
+
+Context is where a request carries the material needed to understand and execute it: technical specifications, error logs, architecture notes, code excerpts, database schemas, whatever the caller judges relevant. It has no schema, and it is not going to get one.
+
+Two independent limits apply:
+
+| Limit | Default | Configurable by | Applies to |
+| --- | --- | --- | --- |
+| Natural-language request length | 20 000 characters | not configurable | the `request` field only |
+| Total payload size | 1 MiB (1 048 576 bytes) | `FACTORY_INTAKE_MAX_PAYLOAD_BYTES` | the whole encoded envelope |
+
+`request` states one objective; `context` carries the material, which is why only the latter is sized generously.
+
+The payload limit is measured **in bytes on the encoded envelope**, so:
+
+- It bounds the submission as a whole rather than any one field.
+- It is identical for both entry points — the same envelope is accepted or rejected whether it arrives over HTTP or on the queue.
+- Multibyte content counts what it actually costs. 120 three-byte characters are 360 bytes, not 120; a limit in characters would let a CJK or emoji-heavy submission occupy several times the storage an ASCII one does.
+
+What the Factory does **not** do to a large submission: it does not truncate it, summarise it, drop fields it does not recognise, split it across several requests, or store it anywhere but in the request row. There is no attachment store and no tokenisation machinery. A submission is either accepted whole and stored verbatim, or refused.
+
+An oversized envelope is refused explicitly, never silently: `422` over HTTP with an error naming the actual size, the limit and the variable to raise, and a permanent job failure on the queue. Nothing is recorded.
+
+A submission that cannot be encoded as JSON — invalid UTF-8, a `NAN`, a resource handle reaching the queued job — is refused for the same reason it must be: `json_encode` returns `false` for such data, and hashing that as an empty string would give every unencodable payload one shared hash, making unrelated requests look like repeats of each other. Encoding failures throw instead of degrading, at intake and in the hash itself.
+
+**Transport limits are separate.** `FACTORY_INTAKE_MAX_PAYLOAD_BYTES` is an application limit. A 1 MiB envelope also has to get past the web server and PHP — nginx's `client_max_body_size` and PHP's `post_max_size` — which are deployment configuration, not application configuration.
+
+#### Do not put secrets in context
+
+Context is **persisted verbatim** in the database and is **sent to the configured AI provider** during qualification. Callers must therefore not place credentials, API keys, tokens, connection strings with passwords, environment files or other sensitive configuration in a request or its context.
+
+The Factory does not scan for secrets, redact them or sanitise context: it stores what it is given, exactly as given, which is the only behaviour compatible with keeping the original submission immutable. Any speculative detection would be both unreliable and a second thing to maintain. Treat anything in `context` as readable by anyone with database access and as having left the installation.
+
+The one place the Factory does guard this boundary is in the other direction: what it records from a *failure* is restricted to the SDK's own messages and exception class names, so provider response bodies never land in `qualification_result`.
+
 ```json
 {
   "request": "Fix the session expiration bug",
@@ -253,7 +288,7 @@ The application ships no user-facing authentication, so intake uses a single sha
 Still needed before this is exposed publicly, and not implemented here:
 
 - Per-caller credentials and caller identity (which also fixes the shared `external_id` namespace above).
-- Rate limiting and request-size limits beyond the 20 000-character cap on `request`.
+- Rate limiting. Request size is bounded (see [Capacity](#capacity)), but request *rate* is not.
 - TLS termination and network-level restriction of the intake endpoint on the VPS.
 - Authorisation for reading recorded requests; no read endpoint exists yet.
 
@@ -324,6 +359,18 @@ The distinction matters more than anything else in this step.
 A denial is a *successful* qualification with a negative business outcome: it records a reason and never retries. A technical failure says nothing about whether the request is supported, so it can never produce `qualified` or `denied`. Retries are Laravel's own, bounded by `FACTORY_QUALIFICATION_TRIES`; the request becomes `failed` only once they are exhausted, with the exception type and a safe message recorded. Provider response bodies and framework exception payloads are never stored — only the SDK's own messages are kept verbatim, anything else is reduced to its class name.
 
 A missing API key is a permanent configuration error: the job fails the request immediately instead of burning retries against a provider that cannot answer.
+
+#### The provider's context window is not the intake limit
+
+The complete accepted request and context are what the agent is shown; qualification never sees an abridged version. But accepting a payload at intake is not a promise that every configured model can process it — the intake limit is about what the Factory will store, the context window is about what a particular model will read, and the two are unrelated numbers that move independently.
+
+The Factory counts no tokens, models no context window and shortens no prompt. It defers entirely to the provider, and acts only on what the provider explicitly says:
+
+- An input-size rejection is a **technical failure** (`failed`), never a denial. Nothing about the request was judged; it simply could not be shown to that model.
+- It is **not retried**. A retry would send the identical prompt to the identical model, so `App\Qualification\InputTooLargeException` fails the job immediately instead of consuming all three attempts to prove it.
+- Recognition is limited to the provider's own explicit answer: a `4xx` whose error code or message names the condition (`context_length_exceeded`, `request_too_large`, "prompt is too long", and similar). A rate limit, a timeout or an outage says nothing about input size and stays retryable.
+
+The operator's levers are the model and the submission — a model with a larger window, or a smaller `context`. Neither is something the Factory decides on a caller's behalf.
 
 #### Concurrency and recovery
 
@@ -431,6 +478,7 @@ This is deliberately a snippet and not a command. A `factory:requalify {id}` con
 | `FACTORY_QUALIFICATION_TRIES` | `3` | Bounded retries for technical failures. |
 | `FACTORY_QUALIFICATION_LEASE` | `900` | Seconds before an abandoned claim may be reclaimed. |
 | `DB_QUEUE_RETRY_AFTER` | `150` | Seconds before the database queue redelivers a reserved job. |
+| `FACTORY_INTAKE_MAX_PAYLOAD_BYTES` | `1048576` | Maximum encoded intake envelope size, in bytes. |
 
 The last four must keep the order described under [Timeouts](#timeouts): provider timeout < job timeout < queue retry-after < claim lease.
 

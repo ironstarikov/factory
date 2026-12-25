@@ -19,6 +19,15 @@ return [
 
         // Queue that the queue-based intake entry point is dispatched onto.
         'queue' => env('FACTORY_INTAKE_QUEUE', 'default'),
+
+        // Maximum size of one encoded intake envelope, in bytes. Context is
+        // where a request carries its specifications, logs, schemas and code
+        // excerpts, so the limit is generous rather than tight: 1 MiB. It is
+        // measured on the encoded envelope, so it bounds the whole submission
+        // rather than any one field, and it applies identically to both entry
+        // points. It is an intake limit only and says nothing about what an AI
+        // provider's context window can accept.
+        'max_payload_bytes' => env('FACTORY_INTAKE_MAX_PAYLOAD_BYTES', 1048576),
     ],
 
     /*

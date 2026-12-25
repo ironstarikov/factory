@@ -4,6 +4,7 @@ namespace App\Intake;
 
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
+use JsonException;
 
 /**
  * A validated intake envelope.
@@ -19,7 +20,17 @@ use Illuminate\Validation\ValidationException;
  *   external_id string  optional; caller-supplied submission ID
  *
  * Unknown top-level fields are rejected. Unknown *context* fields are kept —
- * the Factory does not claim to know every field a caller may need to pass.
+ * the Factory does not claim to know every field a caller may need to pass:
+ * context is where specifications, error logs, architecture notes, code
+ * excerpts and schemas travel, and it has no schema of its own.
+ *
+ * Capacity. Two independent limits apply. The natural-language `request` is
+ * capped at {@see self::MAX_REQUEST_LENGTH} characters, because it is meant to
+ * state one objective rather than carry the material. The submission as a whole
+ * is capped by "factory.intake.max_payload_bytes", measured in bytes on the
+ * encoded envelope so that both entry points reject exactly the same
+ * submissions. An oversized envelope is rejected outright and never recorded:
+ * nothing here truncates, summarises or splits what a caller sent.
  */
 class IntakePayload
 {
@@ -51,6 +62,8 @@ class IntakePayload
                 'Unknown envelope field(s): '.implode(', ', $unknown).'.',
             ]);
         }
+
+        self::assertWithinPayloadLimit($envelope);
 
         // Laravel skips non-implicit rules for blank strings, so a
         // whitespace-only submission ID has to be rejected explicitly.
@@ -97,13 +110,64 @@ class IntakePayload
     /**
      * A canonical content hash: key order in the submitted context must not
      * make an otherwise identical resubmission look like a conflict.
+     *
+     * Encoding failures throw rather than degrade. json_encode() returns false
+     * on data it cannot represent — a NAN, a resource, invalid UTF-8 — and
+     * casting that to a string would hash the empty string, giving every such
+     * submission the same hash and making unrelated requests look like repeats
+     * of one another. An envelope that cannot be encoded is rejected at intake,
+     * so this can only be reached by a caller building a payload by hand.
+     *
+     * @throws JsonException when the payload cannot be encoded as JSON.
      */
     public static function hashOf(array $payload): string
     {
-        return hash('sha256', (string) json_encode(
-            self::canonicalise($payload),
-            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
-        ));
+        return hash('sha256', self::encode(self::canonicalise($payload)));
+    }
+
+    /**
+     * @throws JsonException
+     */
+    private static function encode(mixed $value): string
+    {
+        return json_encode(
+            $value,
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR,
+        );
+    }
+
+    /**
+     * Reject a submission that cannot be encoded, or that is larger than the
+     * configured limit.
+     *
+     * Size is measured on the encoded envelope in bytes, not on any single
+     * field and not in characters: a limit in characters would let a multibyte
+     * submission occupy several times the storage an ASCII one does.
+     *
+     * @throws MalformedEnvelopeException
+     */
+    private static function assertWithinPayloadLimit(array $envelope): void
+    {
+        try {
+            $bytes = strlen(self::encode($envelope));
+        } catch (JsonException $exception) {
+            throw MalformedEnvelopeException::forField('envelope', [
+                'The intake envelope must be encodable as JSON: '.$exception->getMessage().'.',
+            ]);
+        }
+
+        $limit = (int) config('factory.intake.max_payload_bytes');
+
+        if ($bytes > $limit) {
+            throw MalformedEnvelopeException::forField('envelope', [
+                sprintf(
+                    'The intake envelope is %s bytes, which exceeds the maximum of %s bytes. '
+                    .'Reduce the submitted context, or raise FACTORY_INTAKE_MAX_PAYLOAD_BYTES.',
+                    number_format($bytes),
+                    number_format($limit),
+                ),
+            ]);
+        }
     }
 
     private static function canonicalise(mixed $value): mixed
