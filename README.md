@@ -208,7 +208,7 @@ An AI provider error or invalid AI response is a processing failure (`failed`), 
 
 ### Entry points
 
-Both entry points share one validation and one persistence path (`App\Intake\IntakePayload` and `App\Intake\RequestIntake`), so an envelope accepted by one is accepted by the other and persisted identically.
+Two entry points submit work, and both share one validation and one persistence path (`App\Intake\IntakePayload` and `App\Intake\RequestIntake`), so an envelope accepted by one is accepted by the other and persisted identically. A third, read-only endpoint reports what became of a submission.
 
 **HTTP** — `POST /api/factory-requests`, body as above.
 
@@ -244,6 +244,108 @@ The job payload is one associative array using exactly the envelope above. Ackno
 - Any other error propagates, so the queue redelivers the message (`$tries = 5`).
 
 Acknowledging after the write is what makes redelivery possible in the first place, so every queued submission carries its own identity; see [Submission identity and idempotence](#submission-identity-and-idempotence).
+
+#### Reading a request back
+
+**HTTP** — `GET /api/factory-requests/{id}`, the read side of the same API. A caller submits a request, keeps the `id` it was given, and reads the outcome here once qualification has run.
+
+| Response | Meaning |
+| --- | --- |
+| `200 OK` | The request's current state. |
+| `404 Not Found` | No request exists with that ID. |
+| `401 Unauthorized` | Missing or wrong bearer token. |
+| `503 Service Unavailable` | No intake token configured; the API is closed. |
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Factory Request ID. |
+| `external_id` | The caller's own submission ID, or null. |
+| `status` | Current lifecycle status. |
+| `strategy` | Selected strategy; null until qualified. |
+| `qualification_result` | Recorded qualification outcome; null until qualification reaches one. |
+| `created_at` | When the request was received. |
+| `updated_at` | When it last changed. |
+
+A request still waiting to be qualified:
+
+```json
+{
+  "id": "01JX…",
+  "external_id": "submission-123",
+  "status": "received",
+  "strategy": null,
+  "qualification_result": null,
+  "created_at": "2026-12-26T09:14:02+00:00",
+  "updated_at": "2026-12-26T09:14:02+00:00"
+}
+```
+
+Qualified:
+
+```json
+{
+  "id": "01JX…",
+  "external_id": "submission-123",
+  "status": "qualified",
+  "strategy": "FixBug",
+  "qualification_result": {
+    "accepted": true,
+    "strategy": "FixBug",
+    "reason": "The request names one defect in one application and is within a single bounded unit of work."
+  },
+  "created_at": "2026-12-26T09:14:02+00:00",
+  "updated_at": "2026-12-26T09:14:11+00:00"
+}
+```
+
+Denied — the reason the Factory recorded is the answer the caller needs, so it is returned in full:
+
+```json
+{
+  "id": "01JX…",
+  "external_id": null,
+  "status": "denied",
+  "strategy": null,
+  "qualification_result": {
+    "accepted": false,
+    "strategy": null,
+    "reason": "The request contains multiple independent objectives."
+  },
+  "created_at": "2026-12-26T09:20:44+00:00",
+  "updated_at": "2026-12-26T09:20:51+00:00"
+}
+```
+
+Failed — a technical failure, which says nothing about whether the request is supported. The summary is what the model already stores: an exception type, a message that never quotes a provider response, and the number of attempts made.
+
+```json
+{
+  "id": "01JX…",
+  "external_id": null,
+  "status": "failed",
+  "strategy": null,
+  "qualification_result": {
+    "accepted": null,
+    "strategy": null,
+    "failure": {
+      "type": "RateLimitedException",
+      "message": "AI provider [openai] rate limited the request.",
+      "attempts": 3
+    }
+  },
+  "created_at": "2026-12-26T09:31:02+00:00",
+  "updated_at": "2026-12-26T09:33:40+00:00"
+}
+```
+
+The endpoint is **read-only in the strict sense**: it reads one row and returns it. Polling it does not qualify a request, retry a failed job, reset a state, dispatch execution or touch the record in any way — recovery stays the explicit operator decision described under [Manual recovery](#manual-recovery). Authentication is checked before the lookup, so an unauthenticated caller cannot distinguish an existing ID from a missing one.
+
+Two things it withholds deliberately:
+
+- **The original payload and context.** A caller already knows what it submitted, and echoing a megabyte of context on every status poll serves nobody. There is no option to include it; that would be a different endpoint with different authorisation needs.
+- **Internal identifiers** — the qualification claim ID and the queue submission ID. They are mechanics of how the Factory does the work, not facts about the request.
+
+There is no listing endpoint, no pagination, no webhook, no subscription and no notification of any kind. A caller that wants to know an outcome asks for it.
 
 ### Deduplication
 
@@ -290,7 +392,7 @@ Still needed before this is exposed publicly, and not implemented here:
 - Per-caller credentials and caller identity (which also fixes the shared `external_id` namespace above).
 - Rate limiting. Request size is bounded (see [Capacity](#capacity)), but request *rate* is not.
 - TLS termination and network-level restriction of the intake endpoint on the VPS.
-- Authorisation for reading recorded requests; no read endpoint exists yet.
+- Per-caller authorisation for reads. The status endpoint shares the one intake token, so any holder of it can read any request by ID.
 
 ### Qualification
 
@@ -517,6 +619,9 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Reject malformed transport envelopes without recording or qualifying them.
 - Record every valid submission in `received`, preserving the original content verbatim.
 - Deduplicate identified submissions and detect conflicting payloads without overwriting prior data.
+- Record queued submissions at most once, whatever the queue's redelivery does.
+- Accept substantial context — up to a configurable 1 MiB envelope — and store it unchanged.
+- Report a submitted request's current status and qualification outcome over a read-only endpoint.
 - Verify the above with automated tests (`php artisan test`).
 
 **Done — AI-assisted qualification:**
