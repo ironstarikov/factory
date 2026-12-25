@@ -11,6 +11,11 @@
         <testsuite name="Feature">
             <directory>tests/Feature</directory>
         </testsuite>
+        <!-- Live model evaluation. Not part of the default run: these tests
+             skip themselves unless FACTORY_LIVE_AI_EVALUATION is enabled. -->
+        <testsuite name="Evaluation">
+            <directory>tests/Evaluation</directory>
+        </testsuite>
     </testsuites>
     <source>
         <include>
@@ -32,5 +37,9 @@
         <env name="PULSE_ENABLED" value="false"/>
         <env name="TELESCOPE_ENABLED" value="false"/>
         <env name="NIGHTWATCH_ENABLED" value="false"/>
+        <!-- Qualification is faked in every application test; the key only has
+             to be present so the configuration guard sees a usable provider. -->
+        <env name="OPENAI_API_KEY" value="test-key"/>
+        <env name="FACTORY_LIVE_AI_EVALUATION" value="false"/>
     </php>
 </phpunit>

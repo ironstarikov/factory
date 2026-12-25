@@ -1,0 +1,192 @@
+<?php
+
+namespace App\Models;
+
+use App\Enums\FactoryRequestStatus;
+use App\Intake\ImmutablePayloadException;
+use App\Qualification\QualificationConfigurationException;
+use App\Qualification\QualificationDecision;
+use Database\Factories\FactoryRequestFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Concerns\HasUlids;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Laravel\Ai\Exceptions\AiException;
+use Throwable;
+
+/**
+ * A request submitted to the Factory.
+ *
+ * One entity holds both the immutable original submission (`payload`,
+ * `external_id`) and the mutable qualification metadata (`status`,
+ * `strategy`, `qualification_result`).
+ */
+#[Fillable(['external_id', 'payload', 'payload_hash', 'status', 'strategy', 'qualification_result'])]
+class FactoryRequest extends Model
+{
+    /** @use HasFactory<FactoryRequestFactory> */
+    use HasFactory, HasUlids;
+
+    /** Attributes that may never change once the request has been recorded. */
+    public const IMMUTABLE_ATTRIBUTES = ['id', 'external_id', 'payload', 'payload_hash'];
+
+    protected function casts(): array
+    {
+        return [
+            'payload' => 'array',
+            'qualification_result' => 'array',
+            'status' => FactoryRequestStatus::class,
+            'qualification_started_at' => 'datetime',
+        ];
+    }
+
+    protected static function booted(): void
+    {
+        static::updating(function (self $request): void {
+            foreach (self::IMMUTABLE_ATTRIBUTES as $attribute) {
+                if ($request->isDirty($attribute)) {
+                    throw new ImmutablePayloadException($attribute);
+                }
+            }
+        });
+    }
+
+    /** The natural-language request exactly as it was submitted. */
+    public function originalRequest(): string
+    {
+        return $this->payload['request'];
+    }
+
+    /** The submitted context, with unknown fields preserved. */
+    public function originalContext(): array
+    {
+        return $this->payload['context'] ?? [];
+    }
+
+    /** Qualification has reached a decision that must not be revisited. */
+    public function hasTerminalQualification(): bool
+    {
+        return in_array($this->status, [
+            FactoryRequestStatus::Qualified,
+            FactoryRequestStatus::Denied,
+        ], strict: true);
+    }
+
+    /**
+     * Atomically take ownership of this request for qualification.
+     *
+     * The guard is the WHERE clause, not a read-then-write in PHP, so two
+     * workers racing for the same request cannot both proceed. A request is
+     * claimable when it is still `received`, when this very attempt already
+     * holds it (an ordinary job retry), or when a previous claim has outlived
+     * the lease because the worker holding it never came back.
+     *
+     * Returns false when the request is already decided or held by someone
+     * else, in which case this attempt must do nothing at all.
+     */
+    public function claimForQualification(string $claimId, int $leaseSeconds): bool
+    {
+        $claimed = static::query()
+            ->whereKey($this->getKey())
+            ->where(function ($query) use ($claimId, $leaseSeconds): void {
+                $query->where('status', FactoryRequestStatus::Received->value)
+                    ->orWhere(fn ($query) => $query
+                        ->where('status', FactoryRequestStatus::Qualifying->value)
+                        ->where('qualification_claim_id', $claimId))
+                    ->orWhere(fn ($query) => $query
+                        ->where('status', FactoryRequestStatus::Qualifying->value)
+                        ->where('qualification_started_at', '<=', now()->subSeconds($leaseSeconds)));
+            })
+            ->update([
+                'status' => FactoryRequestStatus::Qualifying->value,
+                'qualification_claim_id' => $claimId,
+                'qualification_started_at' => now(),
+                'updated_at' => now(),
+            ]) === 1;
+
+        if ($claimed) {
+            $this->refresh();
+        }
+
+        return $claimed;
+    }
+
+    /**
+     * Record a validated decision, ending qualification.
+     *
+     * Guarded by the same claim: a worker whose lease expired and was taken
+     * over cannot come back and overwrite the decision of the worker that
+     * replaced it.
+     */
+    public function recordQualificationDecision(QualificationDecision $decision, string $claimId): bool
+    {
+        return $this->writeQualificationOutcome($claimId, [
+            'status' => $decision->accepted
+                ? FactoryRequestStatus::Qualified->value
+                : FactoryRequestStatus::Denied->value,
+            'strategy' => $decision->strategy?->value,
+            'qualification_result' => $this->encodeQualificationResult($decision->toArray()),
+        ]);
+    }
+
+    /**
+     * Record that qualification could not be completed for technical reasons.
+     *
+     * Only the exception type and the SDK's own message are kept: provider
+     * response bodies and framework exception payloads can carry credentials
+     * or unrelated internals, so anything else is reduced to its class name.
+     */
+    public function recordQualificationFailure(?Throwable $exception, int $attempts, string $claimId): bool
+    {
+        return $this->writeQualificationOutcome($claimId, [
+            'status' => FactoryRequestStatus::Failed->value,
+            'strategy' => null,
+            'qualification_result' => $this->encodeQualificationResult([
+                'accepted' => null,
+                'strategy' => null,
+                'failure' => [
+                    'type' => $exception === null ? 'Unknown' : class_basename($exception),
+                    'message' => self::safeFailureMessage($exception),
+                    'attempts' => $attempts,
+                ],
+            ]),
+        ]);
+    }
+
+    /**
+     * The SDK's own exceptions describe the provider problem without echoing
+     * its response; everything else is summarised rather than quoted.
+     */
+    private static function safeFailureMessage(?Throwable $exception): string
+    {
+        if ($exception === null) {
+            return 'Qualification did not complete.';
+        }
+
+        return $exception instanceof AiException || $exception instanceof QualificationConfigurationException
+            ? $exception->getMessage()
+            : sprintf('Qualification failed with a [%s].', class_basename($exception));
+    }
+
+    /** @param  array<string, mixed>  $attributes */
+    private function writeQualificationOutcome(string $claimId, array $attributes): bool
+    {
+        $written = static::query()
+            ->whereKey($this->getKey())
+            ->where('status', FactoryRequestStatus::Qualifying->value)
+            ->where('qualification_claim_id', $claimId)
+            ->update($attributes + ['updated_at' => now()]) === 1;
+
+        if ($written) {
+            $this->refresh();
+        }
+
+        return $written;
+    }
+
+    /** @param  array<string, mixed>  $result */
+    private function encodeQualificationResult(array $result): string
+    {
+        return (string) json_encode($result, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    }
+}
