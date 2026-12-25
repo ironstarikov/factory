@@ -48,7 +48,11 @@ return [
         // How long to wait for the provider to answer, in seconds.
         'timeout' => env('FACTORY_QUALIFICATION_TIMEOUT', 60),
 
-        // Per-attempt limit for the whole job; must exceed the timeout above.
+        // Per-attempt limit for the whole job. It must exceed the provider
+        // timeout above, so a slow provider surfaces as a retryable provider
+        // error rather than as a worker killed mid attempt, and it must stay
+        // below the queue's retry-after, so the backend never redelivers a
+        // job that is still running. See the ordering note below.
         'job_timeout' => env('FACTORY_QUALIFICATION_JOB_TIMEOUT', 120),
 
         // Bounded retries for technical failures. A denial never retries.
@@ -63,5 +67,35 @@ return [
         // qualification is recoverable by re-dispatching the job.
         'lease' => env('FACTORY_QUALIFICATION_LEASE', 900),
     ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Timeout ordering
+    |--------------------------------------------------------------------------
+    |
+    | The four values above and the queue's own retry-after are one chain, and
+    | the defaults keep it in order:
+    |
+    |   provider timeout (60)
+    |     < job timeout (120)
+    |       < queue retry-after (150, "queue.connections.*.retry_after")
+    |         < claim lease (900)
+    |
+    | Each step exists for a reason. A provider slower than its timeout must
+    | surface as an error the attempt can retry, not as a worker killed
+    | mid-flight. A queue backend that leases work redelivers a reserved job
+    | once its retry-after elapses whether or not the original worker is still
+    | running, so a retry-after shorter than the job timeout duplicates slow
+    | attempts. The claim lease is last because it only protects a request
+    | whose worker never came back; it must outlive every attempt plus its
+    | backoff, or a live attempt's claim could be taken from under it.
+    |
+    | None of this is enforced in code: these are configuration defaults, and
+    | an operator who changes one is expected to keep the ordering. Raising
+    | FACTORY_QUALIFICATION_JOB_TIMEOUT means raising DB_QUEUE_RETRY_AFTER (or
+    | the equivalent for whichever backend is in use, including an SQS queue's
+    | visibility timeout) by at least as much.
+    |
+    */
 
 ];

@@ -309,6 +309,87 @@ The guard against double qualification is a conditional `UPDATE`, not a read-the
 
 There is no state machine library and no custom retry framework: this is a `WHERE` clause and Laravel's queue.
 
+#### Timeouts
+
+Four values form one chain, and the order between them is what keeps a single request from being worked twice:
+
+| Value | Default | Where |
+| --- | --- | --- |
+| AI provider timeout | `60` | `FACTORY_QUALIFICATION_TIMEOUT` |
+| Qualification job timeout (per attempt) | `120` | `FACTORY_QUALIFICATION_JOB_TIMEOUT` |
+| Queue retry-after | `150` | `DB_QUEUE_RETRY_AFTER` |
+| Qualification claim lease | `900` | `FACTORY_QUALIFICATION_LEASE` |
+
+```
+provider timeout < job timeout < queue retry-after < claim lease
+     60              120              150              900
+```
+
+Each inequality earns its place:
+
+- **Provider timeout < job timeout.** A provider slower than its own timeout must surface as a provider error the attempt can retry, not as a worker killed mid-flight.
+- **Job timeout < queue retry-after.** A leasing backend redelivers a reserved job once `retry_after` elapses, whether or not the worker holding it is still running. A retry-after shorter than the job timeout therefore hands the same request to a second worker while the first is still inside its attempt. The claim guard means the duplicate does no damage — it finds the request held and does nothing — but the provider call it was meant to make is simply lost, and the request waits for the lease instead. The previous default of `90` was shorter than the `120` second job timeout and had exactly that effect.
+- **Queue retry-after < claim lease.** The lease exists only for a request whose worker never came back. It must outlive every attempt plus its backoff, or a live attempt could have its claim taken from under it.
+
+Nothing enforces this at runtime; it is configuration, asserted by `tests/Feature/Configuration/TimeoutConfigurationTest.php`. An operator who raises the job timeout must raise the queue's retry-after by at least as much.
+
+**Alternative queue backends.** The ordering is a property of whichever backend is actually in use, not of the database driver. `redis` and `beanstalkd` carry their own `retry_after` (`REDIS_QUEUE_RETRY_AFTER`, `BEANSTALKD_QUEUE_RETRY_AFTER`), defaulted to `150` for the same reason. SQS has no `retry_after` at all: its equivalent is the queue's **visibility timeout**, configured on the queue in AWS rather than in this application, and it is bound by the same rule — it must exceed the job timeout. `sync` runs inline and never redelivers, so the ordering does not apply.
+
+#### Manual recovery
+
+Recovery is an operator decision. The Factory has no scheduled recovery command, no periodic scan for expired claims, no automatic re-ingestion and no automatic redispatch; what exists is Laravel's bounded retries, its backoff, and its failed-job table.
+
+Inspect what is stuck:
+
+```sh
+php artisan queue:failed                       # jobs the queue gave up on
+```
+
+```php
+// Requests whose qualification did not reach a decision.
+FactoryRequest::whereIn('status', ['failed', 'qualifying'])->get(['id', 'status', 'qualification_started_at']);
+```
+
+A `failed` request records why under `qualification_result.failure` — the exception type, a safe message, and the number of attempts.
+
+Two cases recover differently:
+
+- **Abandoned mid-qualification (`qualifying`).** Re-dispatch the job. Once the claim is older than the lease the new attempt reclaims the request, so no reset is needed:
+
+  ```php
+  QualifyFactoryRequest::dispatch($id);
+  ```
+
+- **Failed (`failed`).** A reset is required first; see below.
+
+##### `queue:retry` does not recover a failed request
+
+`php artisan queue:retry` re-pushes the stored job payload, so the job returns with the claim ID it already carried. By that point the request is `failed`, and the claim guard accepts only `received`, the same claim still in `qualifying`, or a `qualifying` claim older than the lease. A `failed` request matches none of them, so the retried job logs that the request is not claimable and returns successfully. **The queue reports the retry as a success and the request stays `failed`.** This is the guard working as intended — it is what stops a duplicate delivery from overwriting a decision — but it means `queue:retry` alone is not a recovery path for qualification. `tests/Feature/Qualification/QualifyFactoryRequestTest.php` asserts both this and the reset below.
+
+The limitation is deliberate rather than accidental: making `failed` claimable would also make it claimable by any stale duplicate still sitting in the queue.
+
+##### The smallest safe reset
+
+Recovering a `failed` request means putting it back to `received` and clearing the claim, then dispatching qualification again. The original submission is immutable and is never touched; only the qualification columns move:
+
+```php
+// php artisan tinker — one request, chosen deliberately by an operator.
+FactoryRequest::whereKey($id)
+    ->where('status', 'failed')
+    ->update([
+        'status' => 'received',
+        'qualification_claim_id' => null,
+        'qualification_started_at' => null,
+        'qualification_result' => null,
+    ]);
+
+QualifyFactoryRequest::dispatch($id);
+```
+
+The `where('status', 'failed')` clause is the safety: a request that has since been qualified or denied is not reset by it. Delete the corresponding failed-job row with `php artisan queue:forget <uuid>` so the same work is not retried twice by hand.
+
+This is deliberately a snippet and not a command. A `factory:requalify {id}` console command wrapping exactly these two statements — single request, `failed` only, no scheduling, no scanning — is the smallest addition worth making if resets become routine, and it is not part of this patch: today they are rare and manual, which is the point.
+
 #### Configuration
 
 | Variable | Default | Meaning |
@@ -321,6 +402,9 @@ There is no state machine library and no custom retry framework: this is a `WHER
 | `FACTORY_QUALIFICATION_JOB_TIMEOUT` | `120` | Per-attempt limit for the whole job. |
 | `FACTORY_QUALIFICATION_TRIES` | `3` | Bounded retries for technical failures. |
 | `FACTORY_QUALIFICATION_LEASE` | `900` | Seconds before an abandoned claim may be reclaimed. |
+| `DB_QUEUE_RETRY_AFTER` | `150` | Seconds before the database queue redelivers a reserved job. |
+
+The last four must keep the order described under [Timeouts](#timeouts): provider timeout < job timeout < queue retry-after < claim lease.
 
 A three-field classification does not need a large model, so the cheapest text model the provider offers is the default. Both the provider and the model are configuration, not code.
 
@@ -408,6 +492,8 @@ php artisan test               # full test suite
 ```
 
 Set `FACTORY_INTAKE_TOKEN` in `.env` before using the HTTP endpoint; without it the endpoint refuses every request. Set `OPENAI_API_KEY` before qualifying anything; without it qualification fails the request as a configuration error.
+
+Changing `FACTORY_QUALIFICATION_JOB_TIMEOUT` means changing `DB_QUEUE_RETRY_AFTER` with it — see [Timeouts](#timeouts). Recovering interrupted or failed qualification is a manual operator step; see [Manual recovery](#manual-recovery).
 
 ## Development philosophy
 

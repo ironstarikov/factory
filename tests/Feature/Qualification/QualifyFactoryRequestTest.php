@@ -427,6 +427,58 @@ class QualifyFactoryRequestTest extends TestCase
         $this->assertSame('live-claim', $factoryRequest->refresh()->qualification_claim_id);
     }
 
+    /**
+     * What "queue:retry" actually does to a failed request.
+     *
+     * The command re-pushes the stored payload, so the job comes back with the
+     * claim ID it already had. By then the request is "failed", which the claim
+     * guard does not accept from any claim ID, so the retried job finds nothing
+     * to do and the request stays failed. Manual recovery therefore needs a
+     * state reset first, which the README documents.
+     */
+    public function test_queue_retry_alone_cannot_resume_a_failed_request(): void
+    {
+        RequestQualificationAgent::fake([$this->acceptance()]);
+
+        $factoryRequest = $this->recordedRequest('Fix the session expiration bug');
+
+        $job = new QualifyFactoryRequest($factoryRequest->id);
+        $factoryRequest->claimForQualification($job->claimId, 900);
+        $job->failed(RateLimitedException::forProvider('openai'));
+
+        $this->assertSame(FactoryRequestStatus::Failed, $factoryRequest->refresh()->status);
+
+        // "queue:retry" re-pushes the same serialised job, claim ID included.
+        $this->runJob($job);
+
+        RequestQualificationAgent::assertNeverPrompted();
+        $this->assertSame(FactoryRequestStatus::Failed, $factoryRequest->refresh()->status);
+    }
+
+    public function test_a_failed_request_is_requalified_once_an_operator_resets_its_state(): void
+    {
+        RequestQualificationAgent::fake([$this->acceptance()]);
+
+        $factoryRequest = $this->recordedRequest('Fix the session expiration bug');
+
+        $failed = new QualifyFactoryRequest($factoryRequest->id);
+        $factoryRequest->claimForQualification($failed->claimId, 900);
+        $failed->failed(RateLimitedException::forProvider('openai'));
+
+        // The documented manual reset: back to "received", claim cleared.
+        FactoryRequest::whereKey($factoryRequest->id)->update([
+            'status' => FactoryRequestStatus::Received->value,
+            'qualification_claim_id' => null,
+            'qualification_started_at' => null,
+            'qualification_result' => null,
+        ]);
+
+        $this->runJob(new QualifyFactoryRequest($factoryRequest->id));
+
+        RequestQualificationAgent::assertPromptedTimes(1);
+        $this->assertSame(FactoryRequestStatus::Qualified, $factoryRequest->refresh()->status);
+    }
+
     public function test_qualification_never_changes_the_original_request(): void
     {
         RequestQualificationAgent::fake([$this->acceptance()]);
