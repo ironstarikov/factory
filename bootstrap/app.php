@@ -12,6 +12,7 @@ return Application::configure(basePath: dirname(__DIR__))
         commands: __DIR__.'/../routes/console.php',
         health: '/up',
     )
+    ->withCommands()
     ->withMiddleware(function (Middleware $middleware): void {
         // Intake must persist the submission exactly as it was sent: Laravel's
         // global request sanitisers would otherwise trim the natural-language

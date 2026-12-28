@@ -32,6 +32,41 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Workspace
+    |--------------------------------------------------------------------------
+    |
+    | Root directory under which the Factory will keep its working copies. It
+    | is provisioned by the sysadmin and owned by the identity that runs the
+    | Factory workers; nothing in the application creates or repairs it. The
+    | default lives under the application's storage directory, which is outside
+    | the document root and therefore not publicly reachable.
+    |
+    | "php artisan factory:doctor" reports whether it exists, is a directory,
+    | is writable by the diagnosing identity, and how much space it has.
+    |
+    */
+
+    'workspace' => [
+        'root' => env('FACTORY_WORKSPACE_ROOT', storage_path('factory/workspaces')),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Diagnostics
+    |--------------------------------------------------------------------------
+    |
+    | Every external command the Doctor runs is bounded by this timeout, so an
+    | unreachable daemon or a hung CLI surfaces as a failed check rather than a
+    | diagnostic run that never returns.
+    |
+    */
+
+    'doctor' => [
+        'timeout' => env('FACTORY_DOCTOR_TIMEOUT', 10),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Qualification
     |--------------------------------------------------------------------------
     |

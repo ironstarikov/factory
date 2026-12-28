@@ -13,6 +13,8 @@ This project is in the initial design and development stage. The first implement
 | Request intake and persistence | **Implemented** |
 | AI-assisted qualification | **Implemented** |
 | Pipeline and execution handoff | **Implemented** |
+| Factory host diagnostics (`factory:doctor`) | **Implemented** |
+| Repository onboarding and workspace management | Not implemented |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -859,6 +861,17 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Expose `execution_received_at` over the read-only status endpoint.
 - Verify both handovers against the actual database queue and actual transaction boundaries.
 
+**Done — Factory host diagnostics:**
+
+- Diagnose the required host tools — Git, the GitHub CLI, Docker, Docker Compose and the Dev Container CLI — by running them, not by looking for files.
+- Diagnose operational access: an authenticated GitHub identity, a reachable Docker daemon, an invocable Compose plugin and Dev Container CLI.
+- Separate "not installed" from "installed but unusable", "unauthenticated", "not permitted" and "timed out".
+- Report a configurable workspace root's existence, type, writability and free space, without creating or repairing it.
+- Check the existing application's database connectivity, queue configuration, timeout ordering and AI provider configuration, without touching queue storage or calling a provider.
+- Bound every external command, run every check even after one fails, and exit non-zero when a mandatory check fails.
+- Never print raw command output: only a matched version number or a GitHub account login reaches the terminal.
+- Verify all of the above with automated tests that require none of the tools to be installed.
+
 **Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `qualified`. The execution entry point receives work and records that it did; it performs none of it.
 
 ## What we are not building yet
@@ -898,6 +911,7 @@ composer setup                 # install, key, migrate, build
 php artisan migrate            # if the database already exists
 php artisan queue:work         # intake, qualification and execution handovers
 php artisan test               # full test suite
+php artisan factory:doctor     # host readiness diagnostics
 ```
 
 Set `FACTORY_INTAKE_TOKEN` in `.env` before using the HTTP endpoint; without it the endpoint refuses every request. Set `OPENAI_API_KEY` before qualifying anything; without it qualification fails the request as a configuration error.
@@ -905,6 +919,111 @@ Set `FACTORY_INTAKE_TOKEN` in `.env` before using the HTTP endpoint; without it 
 A worker must be running, on every queue in use, or committed handovers are never consumed — see [Queues and workers](#queues-and-workers). `QUEUE_CONNECTION` must stay a `database` connection on the application's own database; intake refuses to accept work on any other backend.
 
 Changing `FACTORY_QUALIFICATION_JOB_TIMEOUT` means changing `DB_QUEUE_RETRY_AFTER` with it — see [Timeouts](#timeouts). Recovering interrupted or failed qualification is a manual operator step; see [Manual recovery](#manual-recovery).
+
+## Factory host readiness
+
+The Factory runs work on a host: it will clone repositories, start dev
+containers and talk to GitHub. `php artisan factory:doctor` reports whether the
+host can do those things **as the identity that runs the Factory workers**.
+
+It is a diagnostic and nothing else. It installs no software, repairs no
+configuration, provisions no infrastructure and changes no application state.
+No branch, commit or repository is touched; no image is built, pulled or run;
+no queue storage is read, no job is submitted or consumed; and no AI provider
+is called, so a run costs nothing.
+
+### Required host tools
+
+| Tool | Why |
+| --- | --- |
+| Git | Working with repository checkouts. |
+| GitHub CLI (`gh`) | Authenticated GitHub access without hand-rolled API clients. |
+| Docker | Running work in containers. |
+| Docker Compose | Multi-service dev container definitions. |
+| Dev Container CLI (`devcontainer`) | Provisioning a repository's declared environment. |
+
+Each must be executable by the Factory identity and on its `PATH`.
+
+### Required initial sysadmin configuration
+
+- An authenticated GitHub identity for the Factory user: `gh auth login`.
+- Permission for the Factory user to use the Docker socket — on Linux, usually
+  membership of the `docker` group. The Doctor never uses `sudo` and never
+  escalates privileges; neither should the Factory.
+- A provisioned workspace root (below).
+- The application's own environment: a reachable database, `QUEUE_CONNECTION` on
+  a `database` connection, and an AI provider key for qualification.
+
+### Workspace root
+
+`FACTORY_WORKSPACE_ROOT` sets the directory the Factory will keep working copies
+under. It defaults to `storage/factory/workspaces`, which is inside the
+application and outside the document root, so nothing under it is publicly
+reachable. On a VPS a dedicated path such as `/var/lib/factory/workspaces`,
+owned by the Factory user, is usually the better choice.
+
+The sysadmin provisions it. The Doctor reports what it finds — missing, not a
+directory, not writable — and never creates or repairs it, because a path the
+Factory invented for itself is not the path the operator intended. Individual
+workspaces are not allocated in this milestone.
+
+### Running the Doctor
+
+```sh
+php artisan factory:doctor
+```
+
+Run it as the Factory worker identity, in the same environment the workers use:
+
+```sh
+sudo -u factory -H php artisan factory:doctor     # not: sudo php artisan factory:doctor
+```
+
+**A successful run under a privileged administrator account proves nothing
+about the Factory process.** Group membership, `PATH`, the GitHub CLI's
+keyring, Docker socket permissions and the `.env` the workers read are all
+properties of an identity and a session, not of the machine.
+
+Every external command is bounded by `FACTORY_DOCTOR_TIMEOUT` (10 seconds by
+default), so an unreachable daemon or a hung CLI becomes a failed check rather
+than a run that never returns.
+
+### Reading the result
+
+Each check prints its name, `PASS` or `FAIL`, the version or status it found,
+and — when it fails — one sentence saying what to do about it. Checks marked
+`INFO` are measurements, not requirements: available disk space is reported
+because an operator wants to know it, and never fails the run on its own.
+
+A failing check does not stop the others, so one run gives the whole picture.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Every mandatory check passed. |
+| non-zero | At least one mandatory check failed. |
+
+Nothing the Doctor prints is a credential. Raw command output is never echoed:
+only a version number matched by a strict pattern, or a GitHub account login,
+reaches the terminal. Failure explanations are derived from *how* a command
+failed — missing, non-zero, timed out, permission denied — not from what it
+said, because `gh auth status` prints token hints and diagnostic output is
+exactly what gets pasted into a ticket.
+
+### What a successful run does not establish
+
+- **That the Factory can work with a particular repository.** Host readiness is
+  not repository compatibility: whether a repository can be cloned, whether its
+  dev container builds, and whether its test suite runs are questions for
+  onboarding, which this milestone does not implement.
+- **That external services are available.** The AI provider check confirms that
+  a provider is configured and has a key; it makes no API call, so it says
+  nothing about whether the provider will answer. The GitHub and Docker checks
+  do talk to their services, and are a point-in-time observation.
+- **That the configuration is correct, only that it is consistent.** The queue
+  and timeout checks assert the invariants this application documents, not that
+  the values suit your load.
+- **That capacity is sufficient.** No minimum disk space is established or
+  enforced.
 
 ## Development environment contract
 
@@ -920,6 +1039,10 @@ PostgreSQL or Redis service, because the application uses SQLite for the
 database, the database queue for handovers and the database cache store.
 
 ### Host prerequisites
+
+These are the prerequisites for *developing* the Factory. The tools a host needs
+to *run* the Factory are a longer list, diagnosed by `php artisan factory:doctor`
+— see [Factory host readiness](#factory-host-readiness).
 
 - Docker (Docker Desktop, or Docker Engine on Linux), running.
 - The Dev Container CLI: `npm install -g @devcontainers/cli`, or any editor
