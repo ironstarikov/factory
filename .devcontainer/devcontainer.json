@@ -1,0 +1,47 @@
+{
+    "name": "dfp-factory",
+    "build": {
+        "dockerfile": "Dockerfile"
+    },
+    // Node 22 LTS: vite 8 requires ^20.19 || >=22.12.
+    "features": {
+        "ghcr.io/devcontainers/features/node:1": {
+            "version": "22"
+        }
+    },
+    "remoteUser": "vscode",
+    "containerEnv": {
+        // Xdebug ships enabled in the base image and stalls every PHP
+        // invocation looking for a debug client. Set this to "debug" or
+        // "coverage" for a session that actually wants it.
+        "XDEBUG_MODE": "off",
+        "COMPOSER_NO_INTERACTION": "1",
+        "COMPOSER_PROCESS_TIMEOUT": "0"
+    },
+    // node_modules holds platform specific binaries (esbuild, rollup), so it
+    // must not be shared with the host checkout. The volume name is derived
+    // from the dev container id, which is unique per checkout: two clones can
+    // run at the same time without fighting over it.
+    "mounts": [
+        "source=dfp-node-modules-${devcontainerId},target=${containerWorkspaceFolder}/node_modules,type=volume"
+    ],
+    // Docker creates the volume owned by root; the development user owns it
+    // from here on and needs no further privileges.
+    "onCreateCommand": "sudo chown vscode:vscode node_modules",
+    // The repository's own setup script is the single definition of what
+    // preparation means; see the "setup" script in composer.json.
+    "postCreateCommand": "composer setup",
+    // "devcontainer up" must not report success before setup has finished.
+    "waitFor": "postCreateCommand",
+    // Dynamically forwarded by editors; no fixed host port is published, so
+    // independent checkouts never collide.
+    "forwardPorts": [8000, 5173],
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "bmewburn.vscode-intelephense-client",
+                "open-southeners.laravel-pint"
+            ]
+        }
+    }
+}

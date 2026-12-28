@@ -889,6 +889,10 @@ No deployment mechanism is mandated by this specification. The pipeline uses Lar
 
 ### Local setup
 
+These commands assume PHP, Composer and Node on the host. For a containerised
+environment that needs none of them, see [Development environment
+contract](#development-environment-contract).
+
 ```sh
 composer setup                 # install, key, migrate, build
 php artisan migrate            # if the database already exists
@@ -901,6 +905,150 @@ Set `FACTORY_INTAKE_TOKEN` in `.env` before using the HTTP endpoint; without it 
 A worker must be running, on every queue in use, or committed handovers are never consumed — see [Queues and workers](#queues-and-workers). `QUEUE_CONNECTION` must stay a `database` connection on the application's own database; intake refuses to accept work on any other backend.
 
 Changing `FACTORY_QUALIFICATION_JOB_TIMEOUT` means changing `DB_QUEUE_RETRY_AFTER` with it — see [Timeouts](#timeouts). Recovering interrupted or failed qualification is a manual operator step; see [Manual recovery](#manual-recovery).
+
+## Development environment contract
+
+The repository owns its development environment. A fresh checkout provisions a
+complete, isolated environment through the standard Dev Container CLI with no
+manual setup and no project-specific knowledge on the host: everything PHP,
+Node, the database and the tooling need is declared in
+[`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) and
+[`.devcontainer/Dockerfile`](.devcontainer/Dockerfile).
+
+It is a single container. There is no Docker Compose file and no MySQL,
+PostgreSQL or Redis service, because the application uses SQLite for the
+database, the database queue for handovers and the database cache store.
+
+### Host prerequisites
+
+- Docker (Docker Desktop, or Docker Engine on Linux), running.
+- The Dev Container CLI: `npm install -g @devcontainers/cli`, or any editor
+  that implements the Dev Container specification.
+
+Nothing else. PHP, Composer, Node and SQLite are not needed on the host.
+
+### Provisioning
+
+```sh
+devcontainer up --workspace-folder .
+```
+
+This builds the image, installs dependencies and prepares the database. It
+exits only after preparation has finished — `waitFor` is set to
+`postCreateCommand` — so a reported success means the environment is ready.
+If any preparation step fails, the command fails with it.
+
+The same command reattaches later. On an existing container it starts it and
+returns in a few seconds without repeating preparation, so it is the one
+command to remember: run it whenever you come back to the project.
+
+### Running commands inside it
+
+Every command runs through `devcontainer exec`, which starts in the workspace
+folder as the development user:
+
+```sh
+devcontainer exec --workspace-folder . php artisan test      # full test suite
+devcontainer exec --workspace-folder . php artisan migrate
+devcontainer exec --workspace-folder . vendor/bin/pint        # code style
+devcontainer exec --workspace-folder . php artisan queue:work # handover worker
+devcontainer exec --workspace-folder . composer require foo/bar
+```
+
+That is a lot to type all day. Either alias it:
+
+```sh
+alias dc='devcontainer exec --workspace-folder .'   # then: dc php artisan test
+```
+
+or open one interactive shell and stay in it:
+
+```sh
+devcontainer exec --workspace-folder . bash
+```
+
+Edit files on the host with your usual editor; the container sees the changes
+immediately, and everything it writes appears in the checkout. The exception is
+`node_modules` — run npm through the container, not on the host, for the reason
+given under [Known limitations](#known-limitations).
+
+### Running the application
+
+`php artisan dev` inside the container runs the HTTP server, the queue worker,
+the log tailer and Vite together. A worker must be running on every queue in
+use or committed handovers are never consumed; see [Queues and
+workers](#queues-and-workers).
+
+The container forwards ports 8000 and 5173 dynamically for editors that support
+it, but the CLI publishes no host port, so a browser on the host cannot reach
+the application without manually publishing one. Exercising the HTTP entry
+point from inside the container — `curl localhost:8000` — needs no forwarding
+and is the simplest way to drive it.
+
+### What preparation does automatically
+
+`postCreateCommand` runs the repository's own `composer setup` script — the
+single definition of what preparation means, used identically on the host and
+in the container. It:
+
+- installs Composer dependencies, including development dependencies;
+- creates `.env` from `.env.example` when it is missing;
+- creates `database/database.sqlite` when it is missing;
+- generates `APP_KEY` only when `.env` does not already have one;
+- runs outstanding migrations with `--force`;
+- installs frontend dependencies and builds the frontend assets.
+
+Every step is non-interactive and repeatable. Re-running it leaves an existing
+`.env`, application key and database untouched, and reopening an existing
+container does not re-run preparation at all, so development data survives a
+stop and start.
+
+Preparation does not run the test suite. A Factory Request may deliberately
+target an application whose tests fail, so test results must never gate
+environment readiness.
+
+No AI provider credentials are required to provision the environment or to run
+the normal test suite. `phpunit.xml` supplies a placeholder key, and the live
+model evaluation in `tests/Evaluation` skips itself unless
+`FACTORY_LIVE_AI_EVALUATION` is enabled.
+
+### Stopping and removing it
+
+```sh
+docker stop   "$(docker ps     -q --filter "label=devcontainer.local_folder=$PWD")"
+docker rm -f  "$(docker ps -aq --filter "label=devcontainer.local_folder=$PWD")"
+docker volume ls -q --filter "name=dfp-node-modules-" | xargs -r docker volume rm
+```
+
+Stopping is always safe: the workspace, `.env` and the SQLite database live in
+the host checkout, not in the container. Removing the container discards only
+installed tooling, which the next `devcontainer up` reinstalls.
+
+### Isolation between checkouts
+
+Independent clones can run at the same time. The CLI derives container names
+from the workspace path, no fixed host port is published, each checkout has its
+own SQLite file inside its own working tree, and the `node_modules` volume is
+named after `${devcontainerId}`, which is unique per checkout.
+
+Only the workspace folder is mounted. The Docker socket, SSH keys and
+unrelated host directories are not exposed to the container.
+
+### Known limitations
+
+- `node_modules` is a Docker volume rather than part of the host checkout, so
+  that platform-specific binaries (esbuild, rollup) cannot be shared between a
+  macOS or Windows host and the Linux container. It is therefore not visible in
+  the host working tree. Everything else the container writes — `vendor`,
+  `public/build`, `.env`, the database, source edits — appears in the host
+  checkout immediately.
+- Xdebug is installed but disabled (`XDEBUG_MODE=off`), because the base image
+  otherwise stalls every PHP invocation looking for a debug client. Override
+  `XDEBUG_MODE` for a session that needs step debugging or coverage.
+- The CLI publishes no host port. Reaching the application from the host
+  requires an editor that forwards ports, or a manually published port.
+- Preparation requires network access to Packagist and the npm registry. There
+  is no dependency cache or offline mode.
 
 ## Development philosophy
 

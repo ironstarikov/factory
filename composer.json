@@ -36,7 +36,8 @@
         "setup": [
             "composer install",
             "@php -r \"file_exists('.env') || copy('.env.example', '.env');\"",
-            "@php artisan key:generate",
+            "@php -r \"file_exists('database/database.sqlite') || touch('database/database.sqlite');\"",
+            "@php -r \"if (! preg_match('/^APP_KEY=.+/m', (string) file_get_contents('.env'))) { passthru(PHP_BINARY . ' artisan key:generate --ansi --force'); exit(preg_match('/^APP_KEY=.+/m', (string) file_get_contents('.env')) ? 0 : 1); } echo 'Application key already set.', PHP_EOL;\"",
             "@php artisan migrate --force",
             "npm install --ignore-scripts",
             "npm run build"

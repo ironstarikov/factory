@@ -25,3 +25,9 @@ _ide_helper.php
 Homestead.json
 Homestead.yaml
 Thumbs.db
+
+# Dependency lockfiles are part of the repository: a fresh checkout must be
+# able to install the exact versions the development environment is built for.
+# Negated explicitly because a developer's global excludes file may ignore them.
+!composer.lock
+!package-lock.json
