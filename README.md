@@ -14,7 +14,8 @@ This project is in the initial design and development stage. The first implement
 | AI-assisted qualification | **Implemented** |
 | Pipeline and execution handoff | **Implemented** |
 | Factory host diagnostics (`factory:doctor`) | **Implemented** |
-| Repository onboarding and workspace management | Not implemented |
+| Repository registry and credentials | **Implemented** |
+| Repository verification, onboarding and workspace management | Not implemented |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -864,13 +865,25 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 **Done — Factory host diagnostics:**
 
 - Diagnose the required host tools — Git, the GitHub CLI, Docker, Docker Compose and the Dev Container CLI — by running them, not by looking for files.
-- Diagnose operational access: an authenticated GitHub identity, a reachable Docker daemon, an invocable Compose plugin and Dev Container CLI.
+- Diagnose operational access: a reachable Docker daemon, an invocable Compose plugin and Dev Container CLI.
 - Separate "not installed" from "installed but unusable", "unauthenticated", "not permitted" and "timed out".
 - Report a configurable workspace root's existence, type, writability and free space, without creating or repairing it.
 - Check the existing application's database connectivity, queue configuration, timeout ordering and AI provider configuration, without touching queue storage or calling a provider.
 - Bound every external command, run every check even after one fails, and exit non-zero when a mandatory check fails.
-- Never print raw command output: only a matched version number or a GitHub account login reaches the terminal.
+- Never print raw command output: only a matched version number reaches the terminal.
 - Verify all of the above with automated tests that require none of the tools to be installed.
+
+**Done — repository registry and credentials:**
+
+- Register a GitHub repository with `php artisan factory:repository:add owner/repository`, interactively supplying its own GitHub PAT.
+- Retrieve authoritative metadata — GitHub ID, canonical name, HTTPS clone URL, default branch — with the supplied token, and persist nothing until it validates.
+- Store the token encrypted at rest, excluded from serialisation, API responses, queue messages, logs and terminal output.
+- Keep every newly registered repository disabled until repository verification exists.
+- Make repeat registration inert: the same GitHub ID keeps its internal ID, credential, state and metadata, and a metadata difference is reported, not synchronised.
+- Replace a credential with `php artisan factory:repository:credentials <id>`, keeping the existing one unless the replacement validates against the same GitHub repository.
+- List the registry with `php artisan factory:repository:list`, entirely from persisted data and without disclosing anything about a credential.
+- Authenticate every GitHub subprocess with the one repository's token, through its own environment, with no global CLI session involved.
+- Verify all of the above with automated tests that make no live GitHub calls.
 
 **Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `qualified`. The execution entry point receives work and records that it did; it performs none of it.
 
@@ -883,7 +896,8 @@ The following are not current requirements:
 - A general-purpose agent framework or multi-agent orchestration system.
 - Message brokers, distributed workers or microservices.
 - A dedicated strategy-selection framework.
-- Direct GitHub integration in the Factory core.
+- A GitHub SDK, a hand-rolled API client or a generic Git-provider abstraction. The repository registry shells out to the GitHub CLI for the one question it asks, and GitHub is the only supported provider.
+- A credential entity, a credential provider framework, an external secrets manager or custom cryptography. A credential is a column on a repository.
 - A comprehensive API, administration dashboard or custom development platform.
 - Automatic deployment of changes to the running Factory.
 - Automatic recovery: scheduled recovery commands, periodic scans for expired claims, re-ingestion of abandoned requests or redispatch of failed work. Recovery beyond Laravel's bounded retries is an explicit operator decision; see [Manual recovery](#manual-recovery).
@@ -937,7 +951,7 @@ is called, so a run costs nothing.
 | Tool | Why |
 | --- | --- |
 | Git | Working with repository checkouts. |
-| GitHub CLI (`gh`) | Authenticated GitHub access without hand-rolled API clients. |
+| GitHub CLI (`gh`) | GitHub access without hand-rolled API clients. It must be installed and executable; it does **not** have to be logged in — see [Why global GitHub authentication is not required](#why-global-github-authentication-is-not-required). |
 | Docker | Running work in containers. |
 | Docker Compose | Multi-service dev container definitions. |
 | Dev Container CLI (`devcontainer`) | Provisioning a repository's declared environment. |
@@ -946,7 +960,6 @@ Each must be executable by the Factory identity and on its `PATH`.
 
 ### Required initial sysadmin configuration
 
-- An authenticated GitHub identity for the Factory user: `gh auth login`.
 - Permission for the Factory user to use the Docker socket — on Linux, usually
   membership of the `docker` group. The Doctor never uses `sudo` and never
   escalates privileges; neither should the Factory.
@@ -980,9 +993,9 @@ sudo -u factory -H php artisan factory:doctor     # not: sudo php artisan factor
 ```
 
 **A successful run under a privileged administrator account proves nothing
-about the Factory process.** Group membership, `PATH`, the GitHub CLI's
-keyring, Docker socket permissions and the `.env` the workers read are all
-properties of an identity and a session, not of the machine.
+about the Factory process.** Group membership, `PATH`, Docker socket
+permissions and the `.env` the workers read are all properties of an identity
+and a session, not of the machine.
 
 Every external command is bounded by `FACTORY_DOCTOR_TIMEOUT` (10 seconds by
 default), so an unreachable daemon or a hung CLI becomes a failed check rather
@@ -1003,27 +1016,197 @@ A failing check does not stop the others, so one run gives the whole picture.
 | non-zero | At least one mandatory check failed. |
 
 Nothing the Doctor prints is a credential. Raw command output is never echoed:
-only a version number matched by a strict pattern, or a GitHub account login,
-reaches the terminal. Failure explanations are derived from *how* a command
-failed — missing, non-zero, timed out, permission denied — not from what it
-said, because `gh auth status` prints token hints and diagnostic output is
-exactly what gets pasted into a ticket.
+only a version number matched by a strict pattern reaches the terminal. Failure
+explanations are derived from *how* a command failed — missing, non-zero, timed
+out, permission denied — not from what it said, because tools print token hints
+when they fail and diagnostic output is exactly what gets pasted into a ticket.
+
+The Doctor does not read the repository registry. It never iterates registered
+repositories, never decrypts a stored token and never makes a network call on a
+repository's behalf: it diagnoses a host.
 
 ### What a successful run does not establish
 
 - **That the Factory can work with a particular repository.** Host readiness is
-  not repository compatibility: whether a repository can be cloned, whether its
-  dev container builds, and whether its test suite runs are questions for
-  onboarding, which this milestone does not implement.
+  not repository compatibility: whether a repository is registered, whether its
+  credential still works, whether it can be cloned, whether its dev container
+  builds, and whether its test suite runs are questions for the registry and
+  for verification, not for the Doctor.
 - **That external services are available.** The AI provider check confirms that
   a provider is configured and has a key; it makes no API call, so it says
-  nothing about whether the provider will answer. The GitHub and Docker checks
-  do talk to their services, and are a point-in-time observation.
+  nothing about whether the provider will answer. The Docker check does talk to
+  its daemon, and is a point-in-time observation. GitHub is not contacted at
+  all.
 - **That the configuration is correct, only that it is consistent.** The queue
   and timeout checks assert the invariants this application documents, not that
   the values suit your load.
 - **That capacity is sufficient.** No minimum disk space is established or
   enforced.
+
+## Repository registry
+
+The Factory works only on repositories an administrator has explicitly
+registered. The registry holds, per repository, GitHub's own identity for it,
+the metadata GitHub reported, and the credential to use for that repository and
+no other.
+
+Registration, credential replacement and listing are administrative operations,
+and they are exposed through Artisan only. The HTTP intake API and the incoming
+work queue cannot register a repository or touch a credential: an ordinary
+Factory Request is work to be done, not an authorisation to grant.
+
+### Registering a repository
+
+```sh
+php artisan factory:repository:add ironstarikov/factory
+```
+
+The command asks for the repository's GitHub personal access token at the
+terminal, with no echo. **A token is never accepted as an argument or an
+option**, where a shell history, a process list or a log would keep it.
+
+It then asks GitHub, with that token, who the repository actually is, and
+stores what GitHub answers:
+
+| Field | Source |
+| --- | --- |
+| Internal ID | A ULID generated here. Opaque, stable, and what the other commands take. |
+| GitHub ID | GitHub's numeric repository ID. The authoritative identity: it survives a rename or a transfer. |
+| Name | GitHub's canonical `owner/repository`, not what was typed. |
+| Clone URL | GitHub's canonical HTTPS URL. No credential is ever embedded in it. |
+| Default branch | GitHub's default branch. |
+| Credential | The supplied PAT, encrypted. |
+| Enabled | Always `false` on registration. |
+
+Nothing is written unless all of that validates. An invalid token, an
+unreachable repository, a missing GitHub CLI, a timeout or a response the
+Factory cannot parse each fail the command and leave no record behind, partial
+or otherwise.
+
+### Creating and configuring the GitHub PAT
+
+Use a **fine-grained personal access token**, scoped to the one repository
+(GitHub: *Settings → Developer settings → Personal access tokens → Fine-grained
+tokens*). The recommended permissions are:
+
+| Permission | Access | Why |
+| --- | --- | --- |
+| Metadata | Read | Identify the repository. Required for registration itself. |
+| Contents | Read and write | Clone and fetch; create and push working branches. |
+| Pull requests | Read and write | Read, create and update pull requests, and merge one when a workflow is authorised to. |
+
+That is what the Factory is ultimately meant to do with a repository: read its
+metadata, clone and fetch it, read branches and commits, create and push
+working branches, and read, create, update and — when the relevant workflow
+authorises it — merge pull requests. Particular future workflows may need more.
+
+Merging is deliberately not restricted here. Whether a given pull request is
+merged is a decision for the workflow that owns it and its authorisation rules,
+subject to GitHub's own repository protections: branch protection, required
+reviews, required checks, rulesets and organisational policy all continue to
+apply, and a token cannot exceed what its grantor may do.
+
+Registration itself only needs *Metadata: Read*. A token that can register is
+therefore not necessarily a token that can work — see
+[Registration, verification and enabling](#registration-verification-and-enabling).
+
+### Replacing credentials
+
+Tokens expire, get rotated and get revoked. That is administration; the Factory
+does not renew anything on its own.
+
+```sh
+php artisan factory:repository:credentials 01JF8Z4K3M7Q0X9V2T6B5N1C4D
+```
+
+The repository is identified by its **internal** ID — `factory:repository:list`
+prints it. The replacement token is typed at the terminal, validated against
+GitHub, and checked to be a token for *the same GitHub repository*; only then
+does it replace the stored one.
+
+If anything fails — an invalid token, an unreachable GitHub, or a perfectly
+valid token that happens to be scoped to a different repository — **the
+existing credential is kept**. Neither token is ever displayed. Nothing else
+about the repository changes: replacing a credential is not a verification and
+never enables, disables or re-synchronises anything.
+
+### Listing the registry
+
+```sh
+php artisan factory:repository:list
+```
+
+Prints the internal ID, canonical name, default branch, whether a credential is
+configured, whether the repository is enabled, and when it was registered.
+
+It reads persisted data and nothing else: no GitHub call, no credential
+validation, not even a decryption. Whether a stored token still works costs an
+API call and belongs to verification. Nothing about a credential is printed —
+not the token, not a prefix, not a fingerprint, not a length.
+
+### Encrypted credential storage
+
+Tokens are stored with Laravel's `encrypted` Eloquent cast, which uses the
+application key (`APP_KEY`). There is no secrets manager, no credential
+provider framework and no custom cryptography.
+
+What that means in practice:
+
+- **`APP_KEY` is the master key for every stored credential.** Back it up with
+  the care a credential deserves, keep it out of version control, and keep it
+  readable only by the Factory identity. Lose it and every stored token becomes
+  unreadable; leak it, with a copy of the database, and every stored token is
+  disclosed.
+- **Rotating `APP_KEY` invalidates the stored tokens.** They are not
+  re-encrypted automatically. Re-supply each one with
+  `factory:repository:credentials`.
+- **A database backup contains the ciphertext.** It is only as protected as the
+  key is.
+
+The credential never leaves the application except as the environment of a
+subprocess that needs it. It is excluded from model serialisation, so it cannot
+reach an API response or a queue message; it is never written to a Git remote
+URL, a Git configuration file, a command-line argument, a log line or an
+exception message; and it is not exposed to AI agents or to the development
+container.
+
+Each repository carries its own credential and each external call gets that one
+credential in its own process environment, so two operations on two
+repositories never interfere, and no global GitHub CLI authentication state is
+read or modified.
+
+### Registration, verification and enabling
+
+Three different things, in order:
+
+1. **Registration** records a repository and a credential, and proves exactly
+   one thing: that the token can read the repository's metadata.
+2. **Verification** — not implemented — establishes whether the Factory can
+   actually work with the repository: clone it, build its dev container, run
+   its checks, and publish to it.
+3. **Enabling** — not implemented — makes a verified repository available for
+   Factory work.
+
+A registered repository is therefore always disabled, and stays disabled in
+this milestone. **Successful registration is not proof of cloning, pushing or
+merging permissions.** A token with only *Metadata: Read* registers perfectly
+well and can do nothing else; so does a token whose write permissions a
+repository ruleset or an organisational policy overrides. Until verification
+exists, the only way to know is to try the operation.
+
+### Why global GitHub authentication is not required
+
+The Factory authenticates **per repository**. Each GitHub subprocess receives
+the registered repository's token through `GH_TOKEN` in its own environment,
+which takes precedence over whatever the GitHub CLI has stored, so an invalid
+registered token fails loudly instead of silently falling back to whichever
+identity happens to be logged in on the host.
+
+That is why `gh auth login` is no longer part of host readiness, and why
+`factory:doctor` no longer checks it: the GitHub CLI must be installed and
+executable, but it does not need an identity of its own. One host can therefore
+serve repositories belonging to different owners, with different credentials,
+without a shared account that can reach all of them.
 
 ## Development environment contract
 

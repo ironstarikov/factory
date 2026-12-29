@@ -1,0 +1,137 @@
+<?php
+
+namespace App\GitHub;
+
+use Illuminate\Process\Exceptions\ProcessTimedOutException;
+use Illuminate\Support\Facades\Process;
+use Throwable;
+
+/**
+ * The Factory's one way of asking GitHub a question.
+ *
+ * It wraps a single subprocess — "gh api repos/{owner}/{repo}" — because that
+ * is the only external call this milestone needs. It is deliberately not an
+ * API client, an SDK or a provider interface: GitHub is the only supported
+ * repository host, and a second question can be added as a second method.
+ *
+ * Three rules shape it, and all three are about the credential:
+ *
+ * - The token is supplied per call and reaches the subprocess through its own
+ *   environment. It is never written to a Git config, embedded in a URL, or
+ *   passed as an argument, where "ps" would show it. Two concurrent calls for
+ *   two repositories are therefore independent.
+ * - Nothing global is consulted or changed. GH_TOKEN takes precedence over the
+ *   CLI's stored session, so an invalid token fails rather than quietly
+ *   falling back to whichever identity happens to be logged in on the host.
+ * - No subprocess output is ever forwarded. Failures are classified by how the
+ *   command failed, and the sentence an administrator reads is written here.
+ */
+class GitHub
+{
+    /**
+     * Retrieve authoritative metadata for one repository.
+     *
+     * @param  string  $repository  An "owner/repository" name.
+     * @param  string  $token  The GitHub PAT to authenticate this one call.
+     *
+     * @throws GitHubException
+     */
+    public function repository(string $repository, string $token): RepositoryMetadata
+    {
+        if (! self::isRepositoryName($repository)) {
+            throw GitHubException::invalidRepositoryName();
+        }
+
+        if (trim($token) === '') {
+            throw GitHubException::missingCredentials();
+        }
+
+        try {
+            $result = Process::env($this->environment($token))
+                ->timeout($this->timeout())
+                // An argument list, not a command string: nothing here reaches
+                // a shell, so no repository name can become an argument of its
+                // own however it is spelled.
+                ->run(['gh', 'api', '-H', 'Accept: application/vnd.github+json', 'repos/'.$repository]);
+        } catch (ProcessTimedOutException) {
+            throw GitHubException::timedOut($this->timeout());
+        } catch (Throwable) {
+            throw GitHubException::cliMissing();
+        }
+
+        if (! $result->successful()) {
+            throw $this->explain($repository, $result->output().$result->errorOutput(), $result->exitCode());
+        }
+
+        return RepositoryMetadata::fromJson($result->output(), $repository);
+    }
+
+    /**
+     * Whether a string is a well-formed "owner/repository" name.
+     *
+     * Validation is not a security control here — arguments are passed as an
+     * array — but an obviously wrong name should fail before an administrator
+     * is asked to type a token for it.
+     */
+    public static function isRepositoryName(string $repository): bool
+    {
+        [, $name] = array_pad(explode('/', $repository, 2), 2, '');
+
+        if ($name === '.' || $name === '..') {
+            return false;
+        }
+
+        return preg_match(
+            '#^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}$#',
+            $repository,
+        ) === 1;
+    }
+
+    /**
+     * The environment one "gh" subprocess runs with.
+     *
+     * GH_TOKEN authenticates this call and nothing else. The prompt and
+     * notifier switches keep a non-interactive command non-interactive: a CLI
+     * that stops to ask an administrator to log in would hang a queue worker.
+     *
+     * @return array<string, string>
+     */
+    private function environment(string $token): array
+    {
+        return [
+            'GH_TOKEN' => $token,
+            'GH_PROMPT_DISABLED' => '1',
+            'GH_NO_UPDATE_NOTIFIER' => '1',
+            'NO_COLOR' => '1',
+        ];
+    }
+
+    /**
+     * Turn a failed "gh" invocation into a sentence written here.
+     *
+     * The output is read to classify the failure and is then discarded. It is
+     * never shown, logged or attached to the exception: "gh" echoes the
+     * request it made, and the token travelled with it.
+     */
+    private function explain(string $repository, string $output, ?int $exitCode): GitHubException
+    {
+        // The HTTP status comes first, deliberately. A shell reports an
+        // unknown command with "command not found", and GitHub reports an
+        // unreachable repository as "Not Found": the two are not the same
+        // diagnosis, and only one of them is about the host.
+        return match (true) {
+            preg_match('/HTTP 401|Bad credentials/i', $output) === 1 => GitHubException::invalidCredentials($repository),
+            preg_match('/HTTP 403/i', $output) === 1 => GitHubException::forbidden($repository),
+            preg_match('/HTTP 404/i', $output) === 1 => GitHubException::notFound($repository),
+            $exitCode === 127 => GitHubException::cliMissing(),
+            preg_match('/command not found|No such file or directory/i', $output) === 1 => GitHubException::cliMissing(),
+            default => GitHubException::unavailable($repository),
+        };
+    }
+
+    /** Seconds any single GitHub call may take. */
+    private function timeout(): int
+    {
+        return (int) config('factory.repositories.timeout');
+    }
+}

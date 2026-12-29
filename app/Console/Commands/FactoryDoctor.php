@@ -23,10 +23,10 @@ use Throwable;
  * - Every check runs, even after an earlier one fails, so one run produces the
  *   whole picture rather than the first problem.
  * - Raw command output is never printed. Only a version number matched by a
- *   strict pattern, or a GitHub account login, ever reaches the terminal; an
- *   explanation is derived from how a command failed, not from what it said.
- *   `gh auth status` and friends print token hints, and a diagnostic command is
- *   exactly the kind of output an operator pastes into an issue.
+ *   strict pattern ever reaches the terminal; an explanation is derived from
+ *   how a command failed, not from what it said. Tools print token hints when
+ *   they fail, and a diagnostic command is exactly the kind of output an
+ *   operator pastes into an issue.
  *
  * This is not a diagnostics framework: it is a list of checks and two helpers.
  */
@@ -71,7 +71,10 @@ class FactoryDoctor extends Command
             return self::FAILURE;
         }
 
-        $this->components->info('Basic host readiness confirmed. Repository compatibility is verified during onboarding.');
+        $this->components->info(
+            'Basic host readiness confirmed. Repository access is a per-repository credential '
+                .'("php artisan factory:repository:list"), and repository compatibility is verified during onboarding.'
+        );
 
         return self::SUCCESS;
     }
@@ -116,33 +119,19 @@ class FactoryDoctor extends Command
     | is read-only: no branch, commit or repository is touched, and no image is
     | built, pulled or run.
     |
+    | GitHub authentication is deliberately absent. The Factory authenticates
+    | per repository, with the credential registered for that repository and
+    | supplied to each subprocess through its own environment, so a globally
+    | authenticated GitHub CLI identity is neither required nor used. Asking
+    | the registry about its repositories is not the Doctor's business either:
+    | this command diagnoses a host, makes no network call on a repository's
+    | behalf, and never touches a stored credential.
+    |
     */
 
     private function checkOperationalAccess(): void
     {
-        $this->checkGitHubAuthentication();
         $this->checkDockerDaemon();
-    }
-
-    private function checkGitHubAuthentication(): void
-    {
-        $result = $this->diagnose('gh auth status');
-
-        if ($result['outcome'] === self::OK) {
-            $account = $this->account($result['output']);
-
-            $this->reportPass('GitHub authentication', $account === null ? 'authenticated' : 'authenticated as '.$account);
-
-            return;
-        }
-
-        $this->reportFail('GitHub authentication', $this->explain(
-            $result,
-            'gh auth status',
-            'The GitHub CLI is not installed, or is not on the PATH of this process.',
-            'The GitHub CLI has no usable authenticated identity, or GitHub could not be reached. '
-                ."Run 'gh auth login' as the identity that runs the Factory workers.",
-        ));
     }
 
     private function checkDockerDaemon(): void
@@ -418,19 +407,6 @@ class FactoryDoctor extends Command
         return preg_match('/\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.]+)?/', $output, $matches) === 1
             ? $matches[0]
             : 'version unknown';
-    }
-
-    /**
-     * Extract the GitHub account login from "gh auth status" output.
-     *
-     * A login is an identity, not a credential. Everything else that command
-     * prints — token hints, scopes, protocols — is discarded.
-     */
-    private function account(string $output): ?string
-    {
-        return preg_match('/account ([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/', $output, $matches) === 1
-            ? $matches[1]
-            : null;
     }
 
     /** Render a byte count the way an operator reads one. */

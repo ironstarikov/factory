@@ -59,7 +59,6 @@ class FactoryDoctorTest extends TestCase
             ->expectsOutputToContain('2.43.0')
             ->expectsOutputToContain('2.63.2')
             ->expectsOutputToContain('27.4.0')
-            ->expectsOutputToContain('authenticated as factory-bot')
             ->expectsOutputToContain('0.72.0')
             ->expectsOutputToContain($this->workspace)
             ->expectsOutputToContain('available')
@@ -162,7 +161,13 @@ class FactoryDoctorTest extends TestCase
     |--------------------------------------------------------------------------
     */
 
-    public function test_an_unauthenticated_github_cli_is_distinguished_from_a_missing_one(): void
+    /**
+     * The Factory authenticates per repository, so a host with no globally
+     * authenticated GitHub CLI identity is a healthy host. The CLI must still
+     * be installed: it is how the Factory talks to GitHub, with a credential
+     * supplied per subprocess.
+     */
+    public function test_a_host_with_no_global_github_authentication_passes(): void
     {
         Process::fake($this->healthyHost([
             'gh auth status' => Process::result(
@@ -173,11 +178,31 @@ class FactoryDoctorTest extends TestCase
         ]));
 
         $this->artisan('factory:doctor')
-            // The CLI itself is still installed, so that check still passes.
             ->expectsOutputToContain('2.63.2')
-            ->expectsOutputToContain('no usable authenticated identity')
-            ->expectsOutputToContain('gh auth login')
-            ->assertFailed();
+            ->expectsOutputToContain('Basic host readiness confirmed')
+            ->assertSuccessful();
+
+        // Not merely tolerated: never asked.
+        Process::assertDidntRun(fn ($process) => str_contains((string) $process->command, 'auth'));
+    }
+
+    /**
+     * The Doctor diagnoses a host, not a registry. It must not iterate the
+     * registered repositories, make a network call on one's behalf, or read a
+     * stored credential — a diagnostic command that decrypts tokens is a
+     * diagnostic command that can leak them.
+     */
+    public function test_the_doctor_never_inspects_the_repository_registry(): void
+    {
+        Process::fake($this->healthyHost());
+        Http::preventStrayRequests();
+
+        $this->artisan('factory:doctor')->assertSuccessful();
+
+        Process::assertDidntRun(fn ($process) => str_contains(
+            is_array($process->command) ? implode(' ', $process->command) : (string) $process->command,
+            'repos/',
+        ));
     }
 
     public function test_an_inaccessible_docker_daemon_is_distinguished_from_a_missing_docker(): void
@@ -360,14 +385,18 @@ class FactoryDoctorTest extends TestCase
 
         Process::fake($this->healthyHost([
             'git --version' => Process::result(output: '', errorOutput: 'sh: git: command not found', exitCode: 127),
-            'gh auth status' => Process::result(output: '', errorOutput: 'not logged in', exitCode: 1),
+            "docker version --format '{{.Server.Version}}'" => Process::result(
+                output: '',
+                errorOutput: 'Cannot connect to the Docker daemon.',
+                exitCode: 1,
+            ),
         ]));
 
         $this->artisan('factory:doctor')
             // The first failure.
             ->expectsOutputToContain('Git is not installed')
             // A later external check still ran.
-            ->expectsOutputToContain('no usable authenticated identity')
+            ->expectsOutputToContain('The Docker daemon is not reachable')
             // So did the checks after every external one.
             ->expectsOutputToContain('Database connectivity')
             ->expectsOutputToContain('No API key is configured')
@@ -394,15 +423,15 @@ class FactoryDoctorTest extends TestCase
     public function test_credentials_in_command_output_are_never_printed(): void
     {
         Process::fake($this->healthyHost([
-            'gh auth status' => Process::result(
-                "github.com\n  Logged in to github.com account factory-bot (keyring)\n"
-                    ."  Token: gho_sUpErSeCrEtToKeNvAlUe123\n  Token scopes: 'repo', 'workflow'\n",
+            'gh --version' => Process::result(
+                "gh version 2.63.2 (2024-12-05)\n  Token: gho_sUpErSeCrEtToKeNvAlUe123\n"
             ),
             'git --version' => Process::result('git version 2.43.0 (built from ghp_anotherSecretValue456)'),
         ]));
 
         $this->artisan('factory:doctor')
-            ->expectsOutputToContain('authenticated as factory-bot')
+            ->expectsOutputToContain('2.63.2')
+            ->expectsOutputToContain('2.43.0')
             ->doesntExpectOutputToContain('gho_sUpErSeCrEtToKeNvAlUe123')
             ->doesntExpectOutputToContain('ghp_anotherSecretValue456')
             ->doesntExpectOutputToContain('Token')
@@ -444,9 +473,6 @@ class FactoryDoctorTest extends TestCase
             'docker --version' => Process::result('Docker version 27.4.0, build bde2b89'),
             'docker compose version' => Process::result('Docker Compose version v2.31.0'),
             'devcontainer --version' => Process::result('0.72.0'),
-            'gh auth status' => Process::result(
-                "github.com\n  Logged in to github.com account factory-bot (keyring)\n"
-            ),
             "docker version --format '{{.Server.Version}}'" => Process::result("27.4.0\n"),
         ], $overrides);
     }

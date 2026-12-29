@@ -67,6 +67,23 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Repository registry
+    |--------------------------------------------------------------------------
+    |
+    | The Factory works only on repositories an administrator has registered
+    | with "php artisan factory:repository:add", each with its own GitHub
+    | personal access token. Every GitHub call made on a repository's behalf is
+    | bounded by this timeout, so an unreachable GitHub surfaces as a failed
+    | registration rather than a command that never returns.
+    |
+    */
+
+    'repositories' => [
+        'timeout' => env('FACTORY_GITHUB_TIMEOUT', 15),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Qualification
     |--------------------------------------------------------------------------
     |
