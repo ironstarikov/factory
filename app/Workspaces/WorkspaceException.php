@@ -518,6 +518,17 @@ class WorkspaceException extends RuntimeException
         ));
     }
 
+    public static function branchAlreadyExisted(string $branch, string $commit): self
+    {
+        return new self(sprintf(
+            'The remote already has a branch [%s] pointing at %s, so the push updated nothing and this verification '
+                .'did not create it. A branch the Factory did not create is never claimed and never deleted. Establish '
+                .'where that branch came from before verifying again.',
+            $branch,
+            $commit,
+        ));
+    }
+
     public static function publishUncertain(string $branch, string $commit): self
     {
         return new self(sprintf(

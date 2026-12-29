@@ -39,6 +39,18 @@ trait PreparesDevContainerFixtures
     private array $containers = [];
 
     /**
+     * Volumes the faked Docker daemon holds, by name.
+     *
+     * Each records whether it is anonymous and which container mounts it,
+     * because that is the whole of the difference release depends on: "docker
+     * rm --volumes" takes a container's anonymous volumes with it and leaves
+     * its named ones behind.
+     *
+     * @var array<string, array{anonymous: bool, container: string}>
+     */
+    private array $dockerVolumes = [];
+
+    /**
      * Overrides for what the fake answers with; see answerFor().
      *
      * @var array<string, mixed>
@@ -82,6 +94,45 @@ trait PreparesDevContainerFixtures
             commit: $this->runGit(['-C', $repositoryPath, 'rev-parse', 'HEAD']),
             branch: $branch,
         );
+    }
+
+    /**
+     * Mount a volume on a faked container, the way Docker reports one.
+     *
+     * Anonymous by default, which is what a mount with no source produces and
+     * what a releasable development environment uses.
+     */
+    protected function mountVolume(
+        string $containerId,
+        string $name,
+        bool $anonymous = true,
+        string $destination = '/workspaces/repository/node_modules',
+    ): void {
+        $this->containers[$containerId]['Mounts'][] = [
+            'Type' => 'volume',
+            'Name' => $name,
+            'Destination' => $destination,
+            'RW' => true,
+        ];
+
+        $this->rememberVolume($name, $anonymous, $containerId);
+    }
+
+    /**
+     * Give the faked daemon a volume without mounting it from here.
+     *
+     * For tests that describe a container's mounts themselves and only need
+     * Docker to agree that the volume exists.
+     */
+    protected function rememberVolume(string $name, bool $anonymous = false, string $containerId = ''): void
+    {
+        $this->dockerVolumes[$name] = ['anonymous' => $anonymous, 'container' => $containerId];
+    }
+
+    /** Whether the faked daemon still holds a volume. */
+    protected function volumeExists(string $name): bool
+    {
+        return isset($this->dockerVolumes[$name]);
     }
 
     /** Remove everything this trait created. */
@@ -327,9 +378,48 @@ trait PreparesDevContainerFixtures
         return match (true) {
             str_starts_with($subcommand, 'inspect') => $this->answerInspect($arguments),
             str_starts_with($subcommand, 'ps') => Process::result(implode("\n", $this->containersMatching($arguments))),
-            str_starts_with($subcommand, 'stop'), str_starts_with($subcommand, 'rm') => Process::result(''),
+            str_starts_with($subcommand, 'volume inspect') => $this->answerVolumeInspect($arguments),
+            str_starts_with($subcommand, 'volume rm') => $this->answerVolumeRemoval($arguments),
+            str_starts_with($subcommand, 'rm') => $this->answerContainerRemoval($arguments),
+            str_starts_with($subcommand, 'stop') => Process::result(''),
             default => Process::result(''),
         };
+    }
+
+    /** A volume lookup: present or gone, which is how release tells them apart. */
+    private function answerVolumeInspect(array $arguments)
+    {
+        $name = (string) end($arguments);
+
+        return isset($this->dockerVolumes[$name])
+            ? Process::result((string) json_encode([['Name' => $name, 'Driver' => 'local']]))
+            : Process::result(output: '', errorOutput: 'Error: No such volume: '.$name, exitCode: 1);
+    }
+
+    private function answerVolumeRemoval(array $arguments)
+    {
+        unset($this->dockerVolumes[(string) end($arguments)]);
+
+        return Process::result('');
+    }
+
+    /**
+     * Remove a container the way "docker rm --volumes" does.
+     *
+     * Its anonymous volumes go with it; its named ones do not.
+     */
+    private function answerContainerRemoval(array $arguments)
+    {
+        $containerId = (string) end($arguments);
+
+        if (in_array('--volumes', $arguments, true)) {
+            $this->dockerVolumes = array_filter(
+                $this->dockerVolumes,
+                fn (array $volume) => ! ($volume['anonymous'] && $volume['container'] === $containerId),
+            );
+        }
+
+        return Process::result('');
     }
 
     private function answerInspect(array $arguments)

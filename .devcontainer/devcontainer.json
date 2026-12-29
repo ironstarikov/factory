@@ -19,11 +19,20 @@
         "COMPOSER_PROCESS_TIMEOUT": "0"
     },
     // node_modules holds platform specific binaries (esbuild, rollup), so it
-    // must not be shared with the host checkout. The volume name is derived
-    // from the dev container id, which is unique per checkout: two clones can
-    // run at the same time without fighting over it.
+    // must not be shared with the host checkout.
+    //
+    // The mount names no source, which makes it an anonymous volume: Docker
+    // creates one per container and removes it with the container. That is
+    // what makes this repository releasable by the Factory itself — a named
+    // volume cannot be proven to be used by one workspace alone, so workspace
+    // release deliberately leaves one behind, and a verification that leaves
+    // resources behind is not recorded as successful. Two checkouts still get
+    // one volume each, because each gets its own container.
+    //
+    // The cost is that recreating the container reinstalls the dependencies:
+    // the volume does not outlive it. "composer setup" does that anyway.
     "mounts": [
-        "source=dfp-node-modules-${devcontainerId},target=${containerWorkspaceFolder}/node_modules,type=volume"
+        "target=${containerWorkspaceFolder}/node_modules,type=volume"
     ],
     // Docker creates the volume owned by root; the development user owns it
     // from here on and needs no further privileges.
@@ -31,7 +40,11 @@
     // The repository's own setup script is the single definition of what
     // preparation means; see the "setup" script in composer.json.
     "postCreateCommand": "composer setup",
-    // "devcontainer up" must not report success before setup has finished.
+    // "devcontainer up" runs the whole lifecycle chain and waits for it unless
+    // it is asked to skip the non-blocking part, which the Factory never does.
+    // This is stated anyway: it is the definition's own declaration of what
+    // "ready" means, and it is what a CLI invoked with
+    // --skip-non-blocking-commands by anything else would honour.
     "waitFor": "postCreateCommand",
     // Dynamically forwarded by editors; no fixed host port is published, so
     // independent checkouts never collide.

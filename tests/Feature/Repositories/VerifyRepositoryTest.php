@@ -435,6 +435,7 @@ class VerifyRepositoryTest extends TestCase
         // A named volume cannot be proven to belong to one workspace, so
         // release preserves it — which means verification has not cleaned up
         // after itself and must not be recorded.
+        $this->rememberVolume('verification-cache');
         $this->answers['container'] = ['Mounts' => [1 => [
             'Type' => 'volume',
             'Name' => 'verification-cache',
@@ -533,6 +534,108 @@ class VerifyRepositoryTest extends TestCase
 
         $this->assertNull($repository->verified_at);
         $this->assertFalse($repository->enabled);
+    }
+
+    public function test_an_administrative_disabling_during_verification_prevents_enabling(): void
+    {
+        $this->repository->update(['enabled' => true]);
+
+        $this->whenTheEnvironmentComesUp(fn () => Artisan::call('factory:repository:disable', [
+            'repository' => $this->repository->id,
+        ]));
+
+        $this->assertSame(1, $this->verify(enable: true));
+
+        $repository = $this->repository->fresh();
+
+        // The administrative decision made during the run is the most recent
+        // one, and it stands.
+        $this->assertFalse($repository->enabled);
+        $this->assertNull($repository->verified_at);
+    }
+
+    public function test_disabling_an_already_disabled_repository_during_verification_still_prevents_enabling(): void
+    {
+        $this->assertFalse($this->repository->enabled);
+
+        // The case a column comparison cannot see and a timestamp cannot
+        // reliably distinguish: an explicit decision that changes no value.
+        $this->whenTheEnvironmentComesUp(fn () => Artisan::call('factory:repository:disable', [
+            'repository' => $this->repository->id,
+        ]));
+
+        $this->assertSame(1, $this->verify(enable: true));
+
+        $repository = $this->repository->fresh();
+
+        $this->assertFalse($repository->enabled);
+        $this->assertNull($repository->verified_at);
+        $this->assertNull($repository->verified_commit);
+    }
+
+    public function test_a_concurrent_verification_result_is_not_overwritten(): void
+    {
+        // Another verification of the same repository finishing while this one
+        // is still provisioning.
+        $this->whenTheEnvironmentComesUp(function () {
+            Repository::query()->whereKey($this->repository->id)->first()->applyAdministrativeChange([
+                'verified_at' => '2026-12-28 12:00:00',
+                'verified_commit' => $this->commits['first'],
+            ]);
+        });
+
+        $this->assertSame(1, $this->verify());
+
+        $repository = $this->repository->fresh();
+
+        $this->assertSame($this->commits['first'], $repository->verified_commit);
+        $this->assertSame('2026-12-28 12:00:00', $repository->verified_at->toDateTimeString());
+        $this->assertStringContainsString('Verification persistence failed', $this->output);
+        $this->assertStringContainsString('changed while it was being verified', $this->output);
+    }
+
+    public function test_a_successful_verification_moves_the_registration_revision(): void
+    {
+        $before = (int) $this->repository->fresh()->revision;
+
+        $this->assertSame(0, $this->verify());
+
+        $this->assertSame($before + 1, (int) $this->repository->fresh()->revision);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Authenticated operations and the repository's own code
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_no_authenticated_git_operation_runs_after_the_repositorys_own_code(): void
+    {
+        // The repository's lifecycle scripts run inside "devcontainer up", in
+        // a container that can write to the checkout. Every credentialled Git
+        // operation must already be finished by then, because the checkout's
+        // remotes, hooks and configuration are no longer only ours.
+        $afterProvisioning = null;
+
+        $this->whenTheEnvironmentComesUp(function () use (&$afterProvisioning) {
+            $afterProvisioning = count($this->remoteInvocations);
+        });
+
+        $this->assertSame(0, $this->verify());
+
+        $this->assertNotNull($afterProvisioning, 'The environment never came up.');
+        $this->assertGreaterThan(0, $afterProvisioning);
+        $this->assertCount($afterProvisioning, $this->remoteInvocations);
+    }
+
+    public function test_every_authenticated_operation_addresses_the_registered_clone_url(): void
+    {
+        $this->assertSame(0, $this->verify());
+
+        foreach ($this->remoteInvocations as $invocation) {
+            $this->assertContains('https://github.com/ironstarikov/factory.git', $invocation['arguments']);
+            $this->assertNotContains('origin', $invocation['arguments']);
+        }
     }
 
     /*

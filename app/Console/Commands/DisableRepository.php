@@ -47,9 +47,18 @@ class DisableRepository extends Command
 
         $alreadyDisabled = ! $repository->enabled;
 
-        if (! $alreadyDisabled) {
-            $repository->enabled = false;
-            $repository->save();
+        // Applied even when the flag is already false. Disabling is an
+        // administrative decision, and it has to invalidate a verification
+        // that is at that moment preparing to enable this repository —
+        // which it does by moving the registration revision, whether or not
+        // any column changes.
+        if (! $repository->applyAdministrativeChange(['enabled' => false])) {
+            $this->components->error(
+                'The registration changed while it was being disabled, so nothing was written. Check the registry '
+                    .'with "php artisan factory:repository:list" and run the command again.'
+            );
+
+            return self::FAILURE;
         }
 
         $this->components->info($alreadyDisabled
@@ -66,6 +75,11 @@ class DisableRepository extends Command
         if ($repository->verified_commit !== null) {
             $this->components->twoColumnDetail('Verified commit', $repository->verified_commit);
         }
+
+        $this->components->warn(
+            'Any verification that was running when this command ran will refuse to record its result or enable this '
+                .'repository: the administrative decision made here is the most recent one, and it stands.'
+        );
 
         $this->components->warn(
             'Nothing was revoked, deleted or stopped. The credential is kept, the verification record is kept, and '

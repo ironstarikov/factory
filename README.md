@@ -918,13 +918,13 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 
 - Verify a registered repository with `php artisan factory:repository:verify <id> [--enable]`, performing every external operation the Factory really needs rather than inferring any of them.
 - Acquire the registered default branch, and resolve and retain the exact source commit, through the existing Workspace Manager.
-- Publish the workspace's own unique `factory/{workspace-id}` branch to the remote with the repository's stored PAT — an explicit refspec, a conditional ref update that refuses to overwrite an existing remote branch, no commit created and no file modified — before any repository-owned lifecycle script runs.
+- Publish the workspace's own unique `factory/{workspace-id}` branch to the remote with the repository's stored PAT — an explicit refspec to the registered clone URL, a conditional ref update that refuses to overwrite an existing remote branch, and a machine-readable push result that must report this exact ref as newly created, so a branch that already exists at the identical commit is never mistaken for the Factory's — with no commit created and no file modified, and every authenticated operation finished before any repository-owned lifecycle script runs.
 - Read the remote back, require it to hold the exact commit published, then delete the branch conditionally on it still pointing there, and confirm its removal.
 - Report an ambiguous remote outcome with the branch and expected commit for manual investigation, retrying nothing and never deleting a branch the Factory cannot prove it published.
 - Verify read access to pull requests with the existing GitHub integration, treating an empty collection as success, and never creating, updating, closing or merging one.
 - Provision the repository's own development environment and complete the existing readiness checks, reusing the Dev Container contract, provisioning and readiness logic unchanged.
 - Release the environment and remove the temporary verification workspace, refusing to record success while any resource remains, and running no global Docker cleanup.
-- Record `verified_at` and `verified_commit` only after every mandatory operation including cleanup, only if the registration has not changed meanwhile, and never overwrite a previous success with a failure.
+- Record `verified_at` and `verified_commit` only after every mandatory operation including cleanup, only if the registration revision has not moved meanwhile — which every administrative write, including a disabling that changes no column, increments inside its own conditional update — and never overwrite a previous success with a failure.
 - Enable a repository only with `--enable`, only after the current verification succeeded, and never on historical evidence; `php artisan factory:repository:disable <id>` withdraws it while keeping its identity, credential and verification history.
 - Distinguish all ten failure stages, preserve failed workspaces, containers and diagnostics for inspection, never disable an enabled repository on failure, and sanitise every message.
 - Extend `php artisan factory:repository:list` with the enabled state, the last successful verification and the verified commit, entirely from persisted data.
@@ -1408,6 +1408,25 @@ a check followed by an unconditional write:
   verification published. If anything has written to it in the meantime, the
   deletion is refused and the branch is left alone.
 
+The lease alone is not enough to establish that the Factory *created* the
+branch, and the Factory does not treat it as if it were. If a remote branch of
+that name already exists **at the very commit being pushed**, Git updates no ref
+and reports a successful, "up to date" push — a zero exit code for a branch
+somebody else owns. So the machine-readable push result (`--porcelain`) is read
+as well, and publishing counts as established only when that result reports this
+exact ref as **newly created**. An up-to-date result, a fast-forward, a forced
+update and a result that cannot be parsed are all refused, and none of them
+reaches the deletion step: **a branch the Factory did not create is never
+claimed and never deleted.**
+
+Every authenticated operation — the push, the read-back and the deletion — is
+addressed to the **registered clone URL**, not to the `origin` the checkout
+happens to have configured, and all three finish *before* any repository-owned
+lifecycle script runs. A checkout is a directory the repository's own
+development environment can write to, so after provisioning its remotes, hooks
+and configuration are no longer only the Factory's; no credentialled Git command
+is run against it from that point on.
+
 Nothing is retried. If a remote operation's outcome cannot be established — a
 push that failed after the remote accepted the ref, say — verification stops
 and reports the branch name and the expected commit so you can investigate it
@@ -1487,9 +1506,34 @@ Re-verify after:
 - **Any change to the registration itself.**
 
 If the registration changes *while* a verification is running — a credential
-replaced, metadata corrected — the result is discarded rather than recorded,
-and the repository is not enabled. Nothing is re-run automatically. There is no
-scheduled verification, no health monitoring and no automatic disabling.
+replaced, metadata corrected, the repository disabled — the result is discarded
+rather than recorded, and the repository is not enabled. Nothing is re-run
+automatically. There is no scheduled verification, no health monitoring and no
+automatic disabling.
+
+#### How that is enforced: the registration revision
+
+Each repository carries an integer `revision`. **Every** administrative write —
+a replaced credential, a disabling, a recorded verification, and any future
+change to a repository's identity or source metadata — is a single conditional
+`UPDATE` that both makes the change and increments the revision, guarded on the
+revision the writer read. Verification captures the revision when it starts and
+re-states it when it persists, so a verification whose registration moved
+underneath it matches nothing and records nothing.
+
+A timestamp cannot do this job, and is not relied on for it:
+
+- `updated_at` is stored to the second, so two administrative changes inside one
+  second are indistinguishable;
+- **disabling an already-disabled repository changes no column at all**, and
+  must still invalidate a verification that is at that moment preparing to
+  enable it. The revision moves even when no value does.
+
+The same guard protects administrative commands from each other: two credential
+replacements racing cannot end with one silently discarded, and the most recent
+administrative decision always stands. No database transaction is held open
+across a clone, a push or a container build; the guard is one statement at the
+end. There is no lock table, no distributed lock and no lifecycle state machine.
 
 ### When verification fails
 
@@ -1757,6 +1801,16 @@ verification removes it — by workspace identifier, under the configured root,
 and only on the success path. A verification that failed keeps its workspace
 exactly where it is.
 
+That removal is deliberately narrow. The identifier must be a ULID this Factory
+generated, it must resolve to a directory *directly* under the configured root,
+and the path is re-checked against the root after resolution. **Symbolic links
+are unlinked, never followed**, so a link a repository put in its own tree
+cannot turn a workspace removal into a deletion somewhere else. And the tree is
+checked for mount points before anything is deleted: a directory on a different
+filesystem from the workspace itself is refused whole, rather than descended
+into, so nothing mounted inside a checkout is removed and nothing is
+half-deleted.
+
 **Make sure nothing is using it first.** Once you are sure no process has it
 open, a workspace is just a directory:
 
@@ -2021,8 +2075,13 @@ independent clone at an independent path, container identity is per workspace,
 no host port is published, and releasing one environment cannot reach another.
 A repository that cannot satisfy that — a fixed container name, a published host
 port, a mutable volume shared between checkouts — is incompatible with the
-contract. A repository needing a mutable volume should name it after
-`${devcontainerId}`, as the Factory's own definition does.
+contract. A repository needing a mutable volume for dependencies should use an
+**anonymous** one, as the Factory's own definition does: Docker creates one per
+container and removes it with the container, which is what lets the environment
+be released completely. A named volume, `${devcontainerId}`-scoped or not, is
+preserved by release instead, and will therefore prevent the repository from
+passing verification — see [Releasing an
+environment](#releasing-an-environment).
 
 ### Running development commands
 
@@ -2080,19 +2139,41 @@ What it removes, and only when ownership is **proven**:
 - their **anonymous** volumes, which exist for one container and can belong to
   nothing else (`docker rm --volumes`);
 - for a Compose environment, sibling containers, networks and volumes carrying
-  this workspace's exact Compose project label.
+  this workspace's exact Compose project label — exercised end to end against
+  real Docker, including the supporting service and the project network.
+
+Anonymous and named volumes are told apart by **asking Docker afterwards**,
+not by guessing from the mount: container inspection does not say which a
+volume is, so each volume the removed container mounted is looked up once the
+container is gone. One that went with it was disposable and is reported as
+removed; one that is still there is reported as left behind.
 
 What it **preserves and reports** instead:
 
-- any named volume whose exclusive use cannot be established — including the
-  `${devcontainerId}`-scoped dependency volumes a repository is encouraged to
-  use;
+- any named volume whose exclusive use cannot be established — reported
+  accurately as an unused volume nothing removed, which is not the same thing
+  as a container that is still running;
 - any container that answers the label filter but does not survive inspection;
 - anything whose removal failed.
 
 Nothing is removed on the strength of a name prefix, and no global Docker
 cleanup or pruning command is ever run. The output names every preserved
 resource by its exact identifier, so an operator can remove it deliberately.
+
+**A repository that wants to be releasable should use an anonymous volume** for
+its dependency directories — a mount with no `source`:
+
+```jsonc
+"mounts": ["target=${containerWorkspaceFolder}/node_modules,type=volume"]
+```
+
+Docker creates one per container and removes it with the container, so the
+environment releases completely. A named volume — including a
+`${devcontainerId}`-scoped one — is deliberately left behind instead, and
+because repository verification refuses to record a success while any resource
+remains, a repository using one **cannot complete onboarding**. This is why the
+Factory's own `.devcontainer/devcontainer.json` uses an anonymous volume. The
+cost is that recreating the container reinstalls the dependencies.
 
 **Release never touches the source.** The checkout, its working branch, its
 local commits, every file the environment generated and the workspace directory
@@ -2142,9 +2223,15 @@ secret an operator might ever export. `--remote-env`, `--secrets-file` and
   find out what it would do.
 - **Image and Compose configuration is only fully visible after the fact.** The
   post-provisioning container inspection is what closes that gap, and it closes
-  it *after* the image has been built — which, for a Dockerfile-based
+  it *late*: after the image has been built — which, for a Dockerfile-based
   definition, means after the repository's build instructions have already run
-  inside the builder.
+  inside the builder — and after `devcontainer up` has run the repository's own
+  lifecycle hooks inside the container it created. A container that the contract
+  then refuses has, by that point, already executed repository code. The
+  inspection is therefore a **detection and refusal** mechanism — the
+  environment is refused, reported and left for inspection, and nothing
+  downstream ever uses it — and **not a containment one**. Containment is the
+  container runtime's, and the trust decision is registration's.
 - **Diagnostics are written to disk, and come from the repository's own build.**
   No Factory credential can appear in them, but a repository's build output can
   contain whatever that repository chose to echo.
@@ -2238,26 +2325,71 @@ nothing releases on its own.
 
 ### What is verified and what is not
 
-Verified against real Docker and the real Dev Container CLI, using the Factory's
-own repository:
+Verified against real Docker (23.0.5) and the real Dev Container CLI (0.93.0),
+using the Factory's own repository as the subject, with no GitHub credentials
+and no remote writes:
 
-- Dockerfile-based definitions with features, lifecycle hooks and a named
-  volume.
-- Provisioning, readiness, command execution, host/container file visibility,
-  two simultaneous independent workspaces, and targeted release.
+- **Two independent workspaces**, each a clone of this repository, provisioned
+  from its own Dockerfile-based definition with the Node feature and the full
+  lifecycle chain.
+- **The repository's own setup completes** before a prepared workspace exists:
+  `composer setup` installed `vendor`, populated `node_modules` and produced
+  `public/build/manifest.json`, all of which were present when the first
+  development command ran.
+- **Development commands execute** (`php artisan --version`), and the
+  application's own test suite runs inside the environment — as a *result*,
+  never as a readiness requirement.
+- **The two workspaces are independent**: a file written in one is not visible
+  in the other, and each has a dependency volume of its own.
+- **Release is complete and targeted.** Releasing the first environment removed
+  its container and its **anonymous** `node_modules` volume, retained nothing,
+  left the second environment's volume untouched, and left the second
+  environment still able to run commands. The released workspace was then
+  removed, and the other was untouched. Repeating it for the second environment
+  removed everything that was left; both workspace roots ended the exercise
+  empty.
 
-**Not verified against real containers:**
+Verified separately with a **minimal Docker Compose dev container** (an `app`
+service the CLI attaches to, plus a `database` supporting service it does not):
 
-- **Docker Compose-based definitions.** Supported through the existing tooling
-  and handled by the release path, but not exercised end to end. In particular,
-  whether the CLI applies `--id-label` to Compose service containers is
-  untested; if it does not, release will find no container it can prove
-  ownership of and will report that rather than removing anything.
-- **Plain image-based definitions** beyond ad-hoc probing.
+- The CLI **does** apply `--id-label` to the Compose service container it
+  attaches to, so the Factory's identity label is on it. (This was previously
+  an open question and the answer is now known.)
+- The forced per-workspace Compose project name reached the environment, and
+  the supporting service and the project network carried it.
+- Targeted release removed **both** containers and the project network, retained
+  nothing, left no container or network of that project on the host, and the
+  workspace was then removable.
+
+**A Compose caveat worth stating, because it cost a failed run to find:** the
+CLI updates the remote user's UID to match the host user for container- and
+image-based definitions, but **not** for Compose-based ones. A Compose service
+whose user does not own the bind-mounted checkout therefore meets Git's
+"dubious ownership" refusal, and readiness fails with *Git does not recognise
+the mounted source checkout*. That is the contract working: the environment
+genuinely cannot be worked in. **The repository fixes it, not the Factory** —
+by matching the service's user to the checkout's owner, or by declaring the
+checkout safe in its own lifecycle hook:
+
+```jsonc
+"onCreateCommand": "git config --global --add safe.directory ${containerWorkspaceFolder}"
+```
+
+The Factory does not inject that: a repository's environment preparation is the
+repository's, and a Factory that silently rewrote Git configuration inside
+somebody's container would be doing exactly what the contract says it must not.
+
+**Still not verified against real containers:**
+
 - **Configuration inherited from an image's `devcontainer.metadata` label**,
   which the post-provisioning container inspection is designed to catch.
-- **Acquiring the Factory's own source from GitHub during a live run**, which
-  needs an authorised PAT.
+- **Acquiring the Factory's own source from GitHub during a live run**, and
+  every authenticated remote operation that follows it: the clone, the branch
+  push, the read-back, the deletion and the pull request read. These are
+  exercised against a local Git remote and a faked GitHub CLI, which proves the
+  commands and the ref leases but **not** live GitHub compatibility. That needs
+  an explicitly authorised PAT; until one is supplied, treat live onboarding as
+  unproven.
 
 ### Environment limitations
 
@@ -2267,14 +2399,19 @@ own repository:
 - Nothing releases an environment automatically. There is no retention policy,
   no scheduled cleanup and no container pool, so containers accumulate until an
   operator releases them.
-- Named volumes are never removed automatically, by design.
+- Named volumes are never removed automatically, by design — which is why a
+  repository that wants to be releasable, and therefore verifiable, should use
+  an anonymous volume for its dependency directories.
 - Workspace preparation is not queued, is not associated with a Factory Request,
   and is not integrated with the execution job.
 - There is no automatic recovery: a failed environment is not rebuilt and a
   half-provisioned one is not repaired.
 - Preparation requires network access for the image, the repository's features
   and its dependencies. There is no cache or offline mode.
-- The Factory never pushes, opens a pull request, or establishes that it could.
+- Live GitHub operations — an authenticated clone, the verification branch
+  push and its deletion, the pull request read — have not been exercised
+  against GitHub itself; see [What is verified and what is
+  not](#what-is-verified-and-what-is-not).
 
 ## Developing the Factory itself
 
@@ -2403,18 +2540,20 @@ Stopping is always safe: the workspace, `.env` and the SQLite database live in
 the host checkout, not in the container. Removing the container discards only
 installed tooling, which the next `devcontainer up` reinstalls.
 
-The `node_modules` volume outlives the container, and **it must be removed by
-its exact name, not by a prefix**: the volume is named after `${devcontainerId}`,
-which is unique per checkout, so `--filter "name=dfp-node-modules-"` matches
-every checkout's volume on the host and not only this one's. Find this
-checkout's volume through the container that mounts it, while the container
-still exists:
+The `node_modules` volume is **anonymous**, so `docker rm` above removes it with
+the container and nothing has to be cleaned up by name. The next
+`devcontainer up` creates a fresh one and `composer setup` repopulates it; that
+is the price of an environment the Factory can release completely.
+
+If you ran this repository's dev container before Service Pack 4.5.1, its
+`node_modules` volume was a named one (`dfp-node-modules-<devcontainer id>`) and
+it **survives** the container's removal. Those are now orphans; remove them by
+their exact names once no container mounts them:
 
 ```sh
-# Before removing the container: ask it which volumes it actually mounts.
-docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' \
-  "$(docker ps -aq --filter "label=devcontainer.local_folder=$PWD")"
-
+# Names only — never a "name=dfp-node-modules-" prefix filter, which matches
+# every checkout's volume on this host and not only this one's.
+docker volume ls --quiet --filter dangling=true | grep '^dfp-node-modules-'
 docker volume rm dfp-node-modules-<the id that printed>
 ```
 
@@ -2422,18 +2561,19 @@ docker volume rm dfp-node-modules-<the id that printed>
 
 Independent clones can run at the same time. The CLI derives container names
 from the workspace path, no fixed host port is published, each checkout has its
-own SQLite file inside its own working tree, and the `node_modules` volume is
-named after `${devcontainerId}`, which is unique per checkout.
+own SQLite file inside its own working tree, and each container gets its own
+anonymous `node_modules` volume.
 
 Only the workspace folder is mounted. The Docker socket, SSH keys and
 unrelated host directories are not exposed to the container.
 
 ### Known limitations
 
-- `node_modules` is a Docker volume rather than part of the host checkout, so
-  that platform-specific binaries (esbuild, rollup) cannot be shared between a
-  macOS or Windows host and the Linux container. It is therefore not visible in
-  the host working tree. Everything else the container writes — `vendor`,
+- `node_modules` is an anonymous Docker volume rather than part of the host
+  checkout, so that platform-specific binaries (esbuild, rollup) cannot be
+  shared between a macOS or Windows host and the Linux container. It is
+  therefore not visible in the host working tree, and it does not survive the
+  container: recreating the container reinstalls the dependencies. Everything else the container writes — `vendor`,
   `public/build`, `.env`, the database, source edits — appears in the host
   checkout immediately.
 - Xdebug is installed but disabled (`XDEBUG_MODE=off`), because the base image

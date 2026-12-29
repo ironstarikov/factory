@@ -8,6 +8,7 @@ use App\Workspaces\WorkspaceException;
 use App\Workspaces\WorkspaceManager;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
 use Tests\Concerns\PreparesGitFixtures;
 use Tests\Concerns\PreparesRemoteBranchFixtures;
@@ -108,6 +109,69 @@ class BranchPublishingTest extends TestCase
         $this->assertSame($this->commits['first'], $this->remoteBranch($this->workspace->branch));
     }
 
+    public function test_a_remote_branch_already_at_the_identical_commit_is_not_mistaken_for_ours(): void
+    {
+        // The case a lease alone cannot catch: Git reports a successful,
+        // "up to date" push and updates no ref at all, so a zero exit code
+        // would otherwise read as "the Factory created this branch".
+        $this->inCheckout($this->origin, ['branch', $this->workspace->branch, 'main']);
+
+        $this->assertSame($this->workspace->commit, $this->remoteBranch($this->workspace->branch));
+
+        try {
+            $this->workspaces->publish($this->repository, $this->workspace);
+            $this->fail('A pre-existing remote branch at the identical commit should not have been claimed.');
+        } catch (WorkspaceException $e) {
+            $this->assertStringContainsString('did not create it', $e->getMessage());
+            $this->assertStringContainsString($this->workspace->branch, $e->getMessage());
+        }
+
+        // Still there, untouched: a branch the Factory did not create is never
+        // claimed and never deleted.
+        $this->assertSame($this->workspace->commit, $this->remoteBranch($this->workspace->branch));
+    }
+
+    public function test_the_push_result_is_read_for_positive_confirmation_of_a_creation(): void
+    {
+        $this->workspaces->publish($this->repository, $this->workspace);
+
+        $push = $this->remoteInvocationsContaining("'push'")[0];
+
+        // The machine-readable result is what ownership is established from.
+        $this->assertContains('--porcelain', $push['arguments']);
+        $this->assertContains('--atomic', $push['arguments']);
+    }
+
+    public function test_an_unreadable_push_result_is_treated_conservatively(): void
+    {
+        // A successful exit code whose result says nothing about this ref.
+        Process::fake(["*'push'*" => Process::result("To github.com\nDone\n")]);
+
+        try {
+            $this->workspaces->publish($this->repository, $this->workspace);
+            $this->fail('An unreadable push result should not have established publishing.');
+        } catch (WorkspaceException $e) {
+            $this->assertStringContainsString('did not complete cleanly', $e->getMessage());
+            $this->assertStringContainsString($this->workspace->commit, $e->getMessage());
+        }
+    }
+
+    public function test_a_pre_existing_branch_at_the_identical_commit_is_never_deleted(): void
+    {
+        $this->inCheckout($this->origin, ['branch', $this->workspace->branch, 'main']);
+
+        try {
+            $this->workspaces->publish($this->repository, $this->workspace);
+        } catch (WorkspaceException) {
+            // The refusal itself is asserted above.
+        }
+
+        // Publishing failed, so nothing may reach deletion. Asserted by
+        // command rather than by outcome: no deletion was even attempted.
+        $this->assertSame([], $this->remoteInvocationsContaining("':refs/heads/"));
+        $this->assertSame($this->workspace->commit, $this->remoteBranch($this->workspace->branch));
+    }
+
     public function test_no_other_branch_is_pushed(): void
     {
         $before = $this->remoteBranches();
@@ -159,6 +223,21 @@ class BranchPublishingTest extends TestCase
         $this->assertSame(self::TOKEN, $push['environment']['GH_TOKEN'] ?? null);
         $this->assertStringNotContainsString(self::TOKEN, $push['command']);
         $this->assertFalse($push['environment']['GITHUB_TOKEN'] ?? false);
+    }
+
+    public function test_the_destination_is_the_registered_clone_url_and_not_the_checkouts_own_remote(): void
+    {
+        // A checkout is a directory a repository's own development environment
+        // can write to, so "origin" is not where a credential may be sent.
+        $this->inCheckout($this->workspace->repositoryPath, ['remote', 'set-url', 'origin', 'https://example.test/elsewhere.git']);
+
+        $this->workspaces->publish($this->repository, $this->workspace);
+
+        foreach ($this->remoteInvocations as $invocation) {
+            $this->assertContains($this->repository->clone_url, $invocation['arguments']);
+            $this->assertNotContains('origin', $invocation['arguments']);
+            $this->assertNotContains('https://example.test/elsewhere.git', $invocation['arguments']);
+        }
     }
 
     /*

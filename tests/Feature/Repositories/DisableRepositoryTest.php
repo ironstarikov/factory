@@ -61,6 +61,21 @@ class DisableRepositoryTest extends TestCase
             ->assertSuccessful();
     }
 
+    public function test_disabling_moves_the_registration_revision_even_when_nothing_changes(): void
+    {
+        $repository = Repository::factory()->create(['enabled' => false]);
+        $before = (int) $repository->revision;
+
+        $this->artisan('factory:repository:disable', ['repository' => $repository->id])
+            ->expectsOutputToContain('already disabled')
+            ->expectsOutputToContain('will refuse to record its result')
+            ->assertSuccessful();
+
+        // No column changed, and a verification that was preparing to enable
+        // this repository must still be invalidated by the decision.
+        $this->assertSame($before + 1, (int) $repository->fresh()->revision);
+    }
+
     public function test_the_identity_credential_and_verification_history_are_preserved(): void
     {
         $repository = Repository::factory()->enabled()->verified()->create([

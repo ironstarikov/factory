@@ -110,7 +110,7 @@ class ReplaceRepositoryCredentialsTest extends TestCase
         Process::fake([self::GH_API => Process::result($this->metadata())]);
 
         $this->replace()
-            ->expectsOutputToContain('re-verification')
+            ->expectsOutputToContain('re-verify')
             ->assertSuccessful();
     }
 

@@ -71,10 +71,11 @@ trait PreparesRemoteBranchFixtures
     /**
      * Run one intercepted invocation against the fixture repository.
      *
-     * The only substitution is the remote itself: "origin" becomes the fixture
-     * path. Every other argument — the refspec, the lease, "--atomic" — is the
-     * one the Workspace Manager constructed, so what is exercised is the real
-     * command.
+     * The only substitution is the destination: the registered GitHub clone
+     * URL the Workspace Manager addresses becomes the fixture path. Every
+     * other argument — the refspec, the lease, "--atomic", "--porcelain" — is
+     * the one it constructed, so what is exercised is the real command, and
+     * the porcelain output the parser reads is Git's own.
      */
     private function againstTheFixtureRemote($process)
     {
@@ -86,7 +87,10 @@ trait PreparesRemoteBranchFixtures
             'environment' => $process->environment,
         ];
 
-        $mapped = array_map(fn (string $a) => $a === 'origin' ? $this->origin : $a, $arguments);
+        $mapped = array_map(
+            fn (string $a) => str_starts_with($a, 'https://github.com/') || $a === 'origin' ? $this->origin : $a,
+            $arguments,
+        );
 
         exec(
             'GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0 '

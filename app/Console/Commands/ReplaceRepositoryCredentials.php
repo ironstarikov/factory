@@ -57,14 +57,23 @@ class ReplaceRepositoryCredentials extends Command
             ));
         }
 
-        $repository->access_token = $token;
-        $repository->save();
+        // Conditional on the registration not having moved since it was read,
+        // so two administrators replacing a credential at the same moment
+        // cannot end with one of the two tokens silently discarded.
+        if (! $repository->applyAdministrativeChange(['access_token' => $token])) {
+            return $this->preserve(
+                'The registration changed while the replacement was being validated, so nothing was written. '
+                    .'Check the registry and run the command again.'
+            );
+        }
 
         $this->components->info(sprintf('Replaced the credentials for [%s].', $repository->name));
-        $this->components->warn(
-            'The repository state and metadata are unchanged. A working credential is not proof of cloning, '
-                .'pushing or merging permissions; comprehensive re-verification is a later milestone.'
-        );
+        $this->components->warn(sprintf(
+            'The repository state and metadata are unchanged. A working credential is not proof of cloning, pushing '
+                .'or merging permissions, and an earlier verification says nothing about a replacement credential: '
+                .'re-verify with "php artisan factory:repository:verify %s".',
+            $repository->id,
+        ));
 
         return self::SUCCESS;
     }

@@ -509,11 +509,17 @@ class DevContainers
      * The command is the specification's own: the repository's definition, the
      * repository's checkout as the workspace folder — not the workspace
      * directory above it — and no option that would weaken the result.
-     * Nothing forces a rebuild, nothing replaces an existing container and no
-     * lifecycle hook is skipped, so "up" returning success means the
-     * repository's mandatory preparation has finished. The CLI is also the
-     * thing that waits: a definition's "waitFor" is what decides when ready is
-     * ready, and that belongs to the repository.
+     *
+     * The options that are *absent* are the load-bearing part. The CLI runs
+     * the lifecycle chain — onCreateCommand, updateContentCommand,
+     * postCreateCommand, postStartCommand, postAttachCommand — and awaits all
+     * of it; it stops early only when asked to, with
+     * "--skip-non-blocking-commands", which stops after whatever the
+     * definition's "waitFor" names (updateContentCommand by default), or with
+     * "--skip-post-create" or "--prebuild". None of those is ever passed here,
+     * so a successful "up" means the repository's own mandatory preparation
+     * has finished — not that a container exists. Nothing forces a rebuild and
+     * nothing replaces an existing container either.
      *
      * @return array{containerId: string, remoteUser: string, remoteWorkspaceFolder: string}
      *
@@ -1017,12 +1023,11 @@ class DevContainers
                 continue;
             }
 
+            $mounted = [];
+
             foreach ((array) data_get($container, 'Mounts', []) as $mount) {
                 if (($mount['Type'] ?? null) === 'volume' && ($mount['Name'] ?? '') !== '') {
-                    $retained[] = sprintf(
-                        'volume %s — it is a named volume, and exclusive use by this workspace cannot be established',
-                        $mount['Name'],
-                    );
+                    $mounted[] = (string) $mount['Name'];
                 }
             }
 
@@ -1034,6 +1039,11 @@ class DevContainers
 
             $this->removeContainer($workspaceId, $candidate);
             $containers[] = $candidate;
+
+            [$removed, $survived] = $this->classifyVolumes($workspaceId, $mounted);
+
+            $volumes = [...$volumes, ...$removed];
+            $retained = [...$retained, ...$survived];
         }
 
         foreach (array_keys($projects) as $project) {
@@ -1053,6 +1063,46 @@ class DevContainers
             volumes: $volumes,
             retained: array_values(array_unique($retained)),
         );
+    }
+
+    /**
+     * Sort the volumes a removed container mounted into gone and still there.
+     *
+     * Asked of Docker afterwards rather than decided beforehand, because the
+     * question is not what kind of volume a mount names — container inspection
+     * does not say — but what actually happened to it. Removing a container
+     * with "--volumes" removes its *anonymous* volumes, which exist for one
+     * container and can therefore be removed with it; a named volume survives,
+     * because something else may be using it and exclusive use by this
+     * workspace cannot be established.
+     *
+     * So each volume is looked up after the removal. One that is gone was
+     * disposable and went with its container; one that is still there is
+     * reported, accurately, as an unused volume left behind — not as something
+     * still running, and not as something this release will delete on the
+     * strength of its name.
+     *
+     * @param  array<int, string>  $names
+     * @return array{0: array<int, string>, 1: array<int, string>}
+     *
+     * @throws WorkspaceException
+     */
+    private function classifyVolumes(string $workspaceId, array $names): array
+    {
+        $removed = [];
+        $retained = [];
+
+        foreach (array_unique($names) as $name) {
+            $this->docker($workspaceId, ['docker', 'volume', 'inspect', $name])->successful()
+                ? $retained[] = sprintf(
+                    'volume %s — it is a named volume, it is no longer in use by this workspace, and exclusive use by '
+                        .'it cannot be established, so nothing removed it',
+                    $name,
+                )
+                : $removed[] = $name;
+        }
+
+        return [$removed, $retained];
     }
 
     /**

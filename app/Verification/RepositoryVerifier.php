@@ -130,6 +130,12 @@ class RepositoryVerifier
     | modified. The default branch is never a candidate: the Workspace Manager
     | will only ever push a branch it derived from a workspace identifier.
     |
+    | All three happen here, before provisioning, and nothing authenticated
+    | happens after it. The repository's own lifecycle scripts run inside a
+    | container that can write to the checkout, so every credentialled Git
+    | operation is finished while the checkout is still exactly what the
+    | Workspace Manager created and verified.
+    |
     */
 
     /** @throws VerificationException */
@@ -235,16 +241,13 @@ class RepositoryVerifier
     /** @throws VerificationException */
     private function cleanUp(Repository $repository, Workspace $workspace, PreparedWorkspace $prepared): EnvironmentRelease
     {
-        // The remote is asked once more, rather than the deletion being taken
-        // on trust: a verification that left a branch on someone's repository
-        // has not cleaned up after itself.
-        try {
-            $this->workspaces->confirmUnpublished($repository, $workspace, $workspace->commit);
-        } catch (WorkspaceException $e) {
-            throw VerificationException::from($e, VerificationStage::BranchCleanup)
-                ->withRemoteBranch($workspace->branch, $workspace->commit);
-        }
-
+        // Nothing authenticated happens here. The temporary branch was
+        // deleted, and its absence confirmed against the remote, before the
+        // repository's own lifecycle scripts were ever executed — see
+        // publish(). Asking again now would mean running a credentialled Git
+        // command inside a checkout that repository-controlled code has had
+        // write access to since, which is a worse trade than the reassurance
+        // of a second answer.
         try {
             $release = $this->workspaces->release($workspace);
         } catch (WorkspaceException $e) {
@@ -252,8 +255,10 @@ class RepositoryVerifier
                 ->withContainer($prepared->containerId);
         }
 
-        // Anything the release could not prove it owned is still running. The
-        // verification is not recorded as successful while that is true.
+        // Anything the release could not prove this workspace owned is still
+        // there — a container, a network or an unused volume, depending on
+        // what it was. The verification is not recorded as successful while
+        // that is true, and nothing is removed on the strength of its name.
         if ($release->retained !== []) {
             throw VerificationException::resourcesRetained($repository->name)->retaining($release->retained);
         }
@@ -301,10 +306,12 @@ class RepositoryVerifier
             'name' => $repository->name,
             'clone_url' => $repository->clone_url,
             'default_branch' => $repository->default_branch,
-            // The stored string, not the Carbon instance: this is compared for
-            // equality and bound into a WHERE clause, and both want exactly
-            // what the database holds.
-            'updated_at' => $repository->getRawOriginal('updated_at'),
+            // The registration revision, which every administrative write
+            // moves. A timestamp cannot stand in for it: two changes within
+            // the same second are indistinguishable at the precision the
+            // schema stores, and an explicit disabling changes no column at
+            // all when the repository is already disabled.
+            'revision' => (int) $repository->revision,
             'credential' => hash('sha256', (string) $repository->accessToken()),
         ];
     }
@@ -339,22 +346,29 @@ class RepositoryVerifier
 
         $verifiedAt = Carbon::now();
 
-        $written = Repository::query()
-            ->whereKey($repository->getKey())
-            ->where('github_id', $registration['github_id'])
-            ->where('name', $registration['name'])
-            ->where('clone_url', $registration['clone_url'])
-            ->where('default_branch', $registration['default_branch'])
-            // Optimistic concurrency, in the one place that needs it: any
-            // other write to this registration — a replaced credential above
-            // all — moves this timestamp and this update matches nothing.
-            ->where('updated_at', $registration['updated_at'])
-            ->update(array_merge([
+        // One conditional UPDATE, guarded on the revision this verification
+        // started from and on the identity it was performed against. Any
+        // administrative write in between — a replaced credential, a
+        // disabling, even a disabling of an already-disabled repository —
+        // has moved the revision, and this matches nothing.
+        // Applied to the freshly read model, whose stored values are the
+        // database's: a stale instance could leave a column out of the write
+        // for looking unchanged when it is not.
+        $written = $fresh->applyAdministrativeChange(
+            array_merge([
                 'verified_at' => $verifiedAt,
                 'verified_commit' => $workspace->commit,
-            ], $enable ? ['enabled' => true] : []));
+            ], $enable ? ['enabled' => true] : []),
+            $registration['revision'],
+            [
+                'github_id' => $registration['github_id'],
+                'name' => $registration['name'],
+                'clone_url' => $registration['clone_url'],
+                'default_branch' => $registration['default_branch'],
+            ],
+        );
 
-        if ($written !== 1) {
+        if (! $written) {
             throw VerificationException::notRecorded($repository->name);
         }
 

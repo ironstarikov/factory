@@ -79,11 +79,7 @@ class ReleaseWorkspaceTest extends TestCase
 
     public function test_it_reports_what_it_preserved_for_manual_cleanup(): void
     {
-        $this->containers[$this->prepared->containerId]['Mounts'][] = [
-            'Type' => 'volume',
-            'Name' => 'dfp-node-modules-abc123',
-            'Destination' => '/workspaces/repository/node_modules',
-        ];
+        $this->mountVolume($this->prepared->containerId, 'dfp-node-modules-abc123', anonymous: false);
 
         $this->assertSame(0, $this->release($this->workspace->id));
 

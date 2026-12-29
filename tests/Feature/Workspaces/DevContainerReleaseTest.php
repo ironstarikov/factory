@@ -121,31 +121,67 @@ class DevContainerReleaseTest extends TestCase
 
     public function test_a_named_volume_is_preserved_and_reported_rather_than_removed(): void
     {
-        $this->containers[$this->prepared->containerId]['Mounts'][] = [
-            'Type' => 'volume',
-            'Name' => 'dfp-node-modules-abc123',
-            'Destination' => '/workspaces/repository/node_modules',
-        ];
+        $this->mountVolume($this->prepared->containerId, 'dfp-node-modules-abc123', anonymous: false);
 
         $release = $this->manager()->release($this->workspace->id);
 
         $this->assertSame([], $release->volumes);
+        $this->assertTrue($this->volumeExists('dfp-node-modules-abc123'));
         $this->assertNotEmpty(array_filter(
             $release->retained,
             fn (string $r) => str_contains($r, 'dfp-node-modules-abc123'),
         ));
 
-        // Named volumes are never removed on the strength of a name prefix.
-        $this->assertSame([], $this->invocationsContaining("'volume'"));
+        // Looked up, never removed: a named volume is never deleted on the
+        // strength of its name or of a name prefix.
+        $this->assertNotEmpty($this->invocationsContaining("'volume' 'inspect'"));
+        $this->assertSame([], $this->invocationsContaining("'volume' 'rm'"));
     }
 
-    public function test_only_anonymous_volumes_are_removed_with_the_container(): void
+    public function test_a_retained_volume_is_not_described_as_something_still_running(): void
     {
-        $this->manager()->release($this->workspace->id);
+        $this->mountVolume($this->prepared->containerId, 'dfp-node-modules-abc123', anonymous: false);
+
+        $release = $this->manager()->release($this->workspace->id);
+
+        $reported = implode(' ', $release->retained);
+
+        $this->assertStringContainsString('no longer in use by this workspace', $reported);
+        $this->assertStringNotContainsString('running', $reported);
+        $this->assertStringNotContainsString('may still be in use', $reported);
+    }
+
+    public function test_an_anonymous_volume_goes_with_its_container_and_is_reported_as_removed(): void
+    {
+        $this->mountVolume($this->prepared->containerId, str_repeat('a', 64));
+
+        $release = $this->manager()->release($this->workspace->id);
 
         // "docker rm --volumes" removes a container's anonymous volumes, which
         // exist for one container and can belong to nothing else.
         $this->assertContains('--volumes', $this->invocationContaining("'rm'")['arguments']);
+        $this->assertSame([str_repeat('a', 64)], $release->volumes);
+        $this->assertSame([], $release->retained);
+        $this->assertFalse($this->volumeExists(str_repeat('a', 64)));
+    }
+
+    public function test_releasing_one_environment_leaves_another_environments_dependency_volume_alone(): void
+    {
+        $other = $this->prepareWorkspaceFixture();
+        $this->writeDevContainerDefinition($other);
+        $this->fakeDevContainerTooling($other);
+        $otherPrepared = $this->manager()->provision($other);
+
+        // Re-aimed at the first workspace, which is the one being released.
+        $this->fakeDevContainerTooling($this->workspace);
+
+        $this->mountVolume($this->prepared->containerId, str_repeat('a', 64));
+        $this->mountVolume($otherPrepared->containerId, str_repeat('b', 64));
+
+        $this->manager()->release($this->workspace->id);
+
+        $this->assertFalse($this->volumeExists(str_repeat('a', 64)));
+        $this->assertTrue($this->volumeExists(str_repeat('b', 64)));
     }
 
     /*

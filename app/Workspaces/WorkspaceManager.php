@@ -242,9 +242,18 @@ class WorkspaceManager
     /**
      * Publish a workspace's own working branch to the registered repository.
      *
-     * Creation only: the lease is an empty expected value, which Git requires
-     * the remote ref to be absent for. A branch of that name that already
-     * exists is a refusal, never a fast-forward and never a force.
+     * Creation only, established twice over. The lease is an empty expected
+     * value, which Git requires the remote ref to be absent for; and the
+     * machine-readable push result then has to report that this exact ref was
+     * **newly created**. The second check is not redundant: a remote branch
+     * that already exists at the very commit being pushed makes Git report a
+     * successful, "up to date" push without updating any ref, and a successful
+     * exit code would otherwise be read as "the Factory created this branch"
+     * for a branch somebody else owns.
+     *
+     * Nothing short of a creation is treated as one. An up-to-date result, a
+     * fast-forward, a forced update and an unparseable result are all refused
+     * here, and none of them lets the caller reach deletion.
      *
      * @throws WorkspaceException
      */
@@ -252,6 +261,7 @@ class WorkspaceManager
     {
         $branch = $this->factoryBranch($workspace);
         $ref = 'refs/heads/'.$branch;
+        $destination = $this->destination($repository);
 
         // The branch is pushed at whatever it points at now, so what it points
         // at now has to be the commit this workspace was prepared at.
@@ -269,16 +279,19 @@ class WorkspaceManager
                 '--porcelain',
                 // An empty expected value: the remote ref must not exist.
                 '--force-with-lease='.$ref.':',
-                // An explicit, fully qualified refspec. Nothing is inferred
-                // from the current branch, from push.default or from a
-                // configured upstream, and no other ref is in the push.
-                '--', 'origin', $ref.':'.$ref,
+                // An explicit, fully qualified refspec to an explicit
+                // destination. Nothing is inferred from the current branch,
+                // from push.default, from a configured upstream or from the
+                // checkout's own remotes, and no other ref is in the push.
+                '--', $destination, $ref.':'.$ref,
             ],
             $repository->accessToken(),
             'Publishing the working branch',
         );
 
         if ($result->successful()) {
+            $this->confirmCreated($result->output(), $branch, $ref.':'.$ref, $workspace->commit);
+
             return;
         }
 
@@ -298,6 +311,51 @@ class WorkspaceManager
             // nonetheless failed. Whether this Factory put it there cannot be
             // established, so it is reported rather than deleted.
             default => WorkspaceException::publishUncertain($branch, $workspace->commit),
+        };
+    }
+
+    /**
+     * Require the push result to say that this exact ref was created.
+     *
+     * "--porcelain" gives one line per ref in a stable, machine-readable
+     * format: a status character, a tab, the refspec, a tab, a summary. The
+     * status character is the whole of the answer — "*" is a newly created
+     * ref, "=" is a ref that was already exactly this, " " is a fast-forward
+     * of someone else's branch and "+" is a forced update of one — and only
+     * the first means the Factory published this branch.
+     *
+     * Anything else is treated conservatively. A branch that was already there
+     * is not the Factory's to delete; a result that cannot be read leaves
+     * ownership unknown, which is reported rather than assumed either way.
+     *
+     * @throws WorkspaceException
+     */
+    private function confirmCreated(string $output, string $branch, string $refspec, string $commit): void
+    {
+        $status = null;
+
+        foreach (preg_split('/\R/', $output) ?: [] as $line) {
+            $fields = explode("\t", $line);
+
+            if (count($fields) >= 2 && $fields[1] === $refspec) {
+                $status = $fields[0];
+
+                break;
+            }
+        }
+
+        if ($status === '*') {
+            return;
+        }
+
+        throw match ($status) {
+            // The remote already had this branch, at this very commit. The
+            // push updated nothing, so this is somebody else's branch that
+            // happens to share a name — and it is neither claimed nor deleted.
+            '=' => WorkspaceException::branchAlreadyExisted($branch, $commit),
+            // A ref update that was not a creation: the lease should have made
+            // this impossible, so what happened is not understood.
+            default => WorkspaceException::publishUncertain($branch, $commit),
         };
     }
 
@@ -355,7 +413,7 @@ class WorkspaceManager
                 '--porcelain',
                 // Delete only while the remote ref is still exactly this.
                 '--force-with-lease='.$ref.':'.$commit,
-                '--', 'origin', ':'.$ref,
+                '--', $this->destination($repository), ':'.$ref,
             ],
             $repository->accessToken(),
             'Deleting the temporary remote branch',
@@ -377,9 +435,11 @@ class WorkspaceManager
     /**
      * Confirm that the temporary remote branch is gone.
      *
-     * Asked again at cleanup, and deliberately not taken on trust from the
-     * deletion: a verification that leaves a branch on someone's repository
-     * has not cleaned up after itself, whatever the push reported.
+     * The remote is asked rather than the deletion being taken on trust: a
+     * verification that leaves a branch on someone's repository has not
+     * cleaned up after itself, whatever the push reported. It is part of
+     * deleting, not a later reassurance — every authenticated operation
+     * finishes before a repository's own code is ever executed.
      *
      * @throws WorkspaceException
      */
@@ -406,7 +466,7 @@ class WorkspaceManager
         $ref = 'refs/heads/'.$branch;
 
         $result = $this->run(
-            ['-C', $workspace->repositoryPath, 'ls-remote', '--heads', '--', 'origin', $ref],
+            ['-C', $workspace->repositoryPath, 'ls-remote', '--heads', '--', $this->destination($repository), $ref],
             $repository->accessToken(),
             'Reading the remote branch',
         );
@@ -424,6 +484,31 @@ class WorkspaceManager
         }
 
         return null;
+    }
+
+    /**
+     * Where an authenticated Git operation is allowed to go.
+     *
+     * The registered clone URL, re-validated as the canonical credential-free
+     * HTTPS URL for the registered repository name, and passed to Git as an
+     * explicit destination rather than as the remote name "origin".
+     *
+     * The distinction matters because "origin" is read out of the checkout's
+     * own configuration, and a checkout is a directory a repository's own
+     * development environment can write to. Naming the URL means no remote
+     * definition, push URL or configuration written inside a workspace can
+     * decide where a credential is sent. The invocation's isolation options
+     * already rule out the global and system configuration.
+     *
+     * @throws WorkspaceException
+     */
+    private function destination(Repository $repository): string
+    {
+        if (! GitHub::isCanonicalCloneUrl((string) $repository->clone_url, (string) $repository->name)) {
+            throw WorkspaceException::unsafeCloneUrl((string) $repository->name);
+        }
+
+        return (string) $repository->clone_url;
     }
 
     /**
@@ -496,11 +581,72 @@ class WorkspaceManager
             throw WorkspaceException::workspaceNotRemovable('it is a symbolic link, not a workspace directory');
         }
 
+        // Checked before anything is deleted, so a workspace containing a
+        // mount point is refused whole rather than half removed. A checkout
+        // can contain whatever its repository put there, and a development
+        // environment can leave a mount behind; neither is this Factory's to
+        // delete, and a recursive removal that crosses into one would be
+        // deleting something it was never given.
+        $foreign = $this->foreignFilesystem($resolved, $this->deviceOf($resolved));
+
+        if ($foreign !== null) {
+            throw WorkspaceException::workspaceNotRemovable(sprintf(
+                '[%s] is on a different filesystem from the workspace itself, so it was not descended into',
+                $foreign,
+            ));
+        }
+
         $this->removeTree($resolved);
 
         if (file_exists($path)) {
             throw WorkspaceException::workspaceNotRemoved($path);
         }
+    }
+
+    /**
+     * The first directory in a tree that lives on another filesystem.
+     *
+     * Symbolic links are not followed, so this reports mount points only:
+     * a directory whose own device differs from the workspace's is somewhere
+     * else, whatever its path says.
+     */
+    private function foreignFilesystem(string $path, ?int $device): ?string
+    {
+        if ($device === null) {
+            return null;
+        }
+
+        foreach (scandir($path) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+
+            $child = $path.DIRECTORY_SEPARATOR.$entry;
+
+            if (is_link($child) || ! is_dir($child)) {
+                continue;
+            }
+
+            if ($this->deviceOf($child) !== $device) {
+                return $child;
+            }
+
+            $foreign = $this->foreignFilesystem($child, $device);
+
+            if ($foreign !== null) {
+                return $foreign;
+            }
+        }
+
+        return null;
+    }
+
+    /** The filesystem one path is on, or null when it cannot be determined. */
+    private function deviceOf(string $path): ?int
+    {
+        $stat = @lstat($path);
+
+        return is_array($stat) && isset($stat['dev']) ? (int) $stat['dev'] : null;
     }
 
     /**

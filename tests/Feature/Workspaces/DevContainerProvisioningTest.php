@@ -146,6 +146,17 @@ class DevContainerProvisioningTest extends TestCase
         $this->assertNotContains($option, $this->invocationContaining("'up'")['arguments']);
     }
 
+    /**
+     * Options that would make a successful "up" mean less than it does.
+     *
+     * The three skip options are the load-bearing ones for readiness: the CLI
+     * runs the whole lifecycle chain and awaits it, and only these stop it
+     * early — "--skip-non-blocking-commands" after whatever "waitFor" names,
+     * which defaults to updateContentCommand and therefore returns while
+     * postCreateCommand would still have been pending. Not passing them is
+     * what makes a successful provisioning mean the repository's own mandatory
+     * preparation has finished.
+     */
     public static function refusedOptions(): array
     {
         return [

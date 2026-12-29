@@ -36,6 +36,15 @@ class Repository extends Model
      */
     protected $hidden = ['access_token'];
 
+    /**
+     * A new registration starts at revision 1.
+     *
+     * Declared here as well as in the schema so that a freshly created model
+     * carries the value in memory: every administrative write is conditional
+     * on the revision it read, and reading null would make the first one fail.
+     */
+    protected $attributes = ['revision' => 1];
+
     protected function casts(): array
     {
         return [
@@ -43,6 +52,7 @@ class Repository extends Model
             'access_token' => 'encrypted',
             'enabled' => 'boolean',
             'verified_at' => 'datetime',
+            'revision' => 'integer',
         ];
     }
 
@@ -55,6 +65,58 @@ class Repository extends Model
     public function hasCredentials(): bool
     {
         return filled($this->getRawOriginal('access_token'));
+    }
+
+    /**
+     * Apply one administrative change, unless the registration has moved.
+     *
+     * The registry's only concurrency control, and deliberately the smallest
+     * one that answers the question it has to answer: has anything
+     * administrative happened to this repository since the value I read?
+     *
+     * Every administrative write goes through here — a replaced credential, a
+     * disabling, a recorded verification, and any future change to a
+     * repository's identity or source metadata — and each one is a single
+     * conditional UPDATE that both makes the change and increments the
+     * revision. A caller that read revision 7 writes "where revision = 7, set
+     * ..., revision = 8"; two concurrent callers therefore cannot both win,
+     * and neither can silently overwrite the other's decision.
+     *
+     * The revision moves even when the attributes do not. Disabling an
+     * already-disabled repository changes no column, and must still invalidate
+     * a verification that is at that moment preparing to enable it.
+     *
+     * Attributes are set on the model first, so casts apply: an encrypted
+     * credential reaches the database as ciphertext, not as a plain string a
+     * query builder would have written verbatim.
+     *
+     * @param  array<string, mixed>  $attributes  What to change, if anything.
+     * @param  int|null  $revision  The revision the caller read; the model's own when omitted.
+     * @param  array<string, mixed>  $guard  Extra columns that must still hold their captured values.
+     * @return bool Whether the change was applied. False means someone else got there first.
+     */
+    public function applyAdministrativeChange(array $attributes, ?int $revision = null, array $guard = []): bool
+    {
+        $revision ??= (int) $this->revision;
+
+        $this->forceFill($attributes);
+
+        // The dirty attributes, which is what the casts have already turned
+        // into storable values.
+        $values = $this->getDirty();
+
+        $applied = static::query()
+            ->whereKey($this->getKey())
+            ->where('revision', $revision)
+            ->where($guard)
+            ->update([...$values, 'revision' => $revision + 1]) === 1;
+
+        // Either way the in-memory model is made to agree with the database
+        // rather than with what was attempted.
+        $this->discardChanges();
+        $this->refresh();
+
+        return $applied;
     }
 
     /** Whether this repository has ever passed verification in full. */
