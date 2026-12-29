@@ -240,12 +240,21 @@ class ReplaceRepositoryCredentialsTest extends TestCase
     }
 
     /** @param  array<string, mixed>  $overrides */
+    /**
+     * One "gh api repos/…" response.
+     *
+     * The clone URL follows the name unless a test overrides it explicitly,
+     * because GitHub's own do: a clone URL naming a different repository than
+     * the response it arrived in is malformed metadata, not a rename.
+     */
     private function metadata(array $overrides = []): string
     {
+        $name = $overrides['full_name'] ?? 'ironstarikov/factory';
+
         return (string) json_encode(array_merge([
             'id' => 987654321,
-            'full_name' => 'ironstarikov/factory',
-            'clone_url' => 'https://github.com/ironstarikov/factory.git',
+            'full_name' => $name,
+            'clone_url' => 'https://github.com/'.$name.'.git',
             'default_branch' => 'main',
         ], $overrides));
     }

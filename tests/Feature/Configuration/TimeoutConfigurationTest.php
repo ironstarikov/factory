@@ -25,6 +25,22 @@ class TimeoutConfigurationTest extends TestCase
         $this->assertSame(900, (int) config('factory.qualification.lease'));
     }
 
+    /**
+     * The Git timeout is not part of the chain above — it bounds a subprocess,
+     * not a queued attempt — but it must be far larger than the two timeouts
+     * that bound a version banner and a metadata request, because it has to
+     * bound a full clone of a repository the Factory does not choose the size
+     * of.
+     */
+    public function test_git_operations_get_a_timeout_of_their_own(): void
+    {
+        $git = (int) config('factory.git.timeout');
+
+        $this->assertSame(600, $git);
+        $this->assertGreaterThan((int) config('factory.doctor.timeout'), $git);
+        $this->assertGreaterThan((int) config('factory.repositories.timeout'), $git);
+    }
+
     public function test_the_queue_cannot_redeliver_a_job_before_its_attempt_times_out(): void
     {
         $providerTimeout = (int) config('factory.qualification.timeout');
@@ -82,6 +98,7 @@ class TimeoutConfigurationTest extends TestCase
             'provider timeout' => ['factory', 'FACTORY_QUALIFICATION_TIMEOUT', 'qualification.timeout'],
             'job timeout' => ['factory', 'FACTORY_QUALIFICATION_JOB_TIMEOUT', 'qualification.job_timeout'],
             'claim lease' => ['factory', 'FACTORY_QUALIFICATION_LEASE', 'qualification.lease'],
+            'git timeout' => ['factory', 'FACTORY_GIT_TIMEOUT', 'git.timeout'],
             'database retry-after' => ['queue', 'DB_QUEUE_RETRY_AFTER', 'connections.database.retry_after'],
             'redis retry-after' => ['queue', 'REDIS_QUEUE_RETRY_AFTER', 'connections.redis.retry_after'],
             'beanstalkd retry-after' => ['queue', 'BEANSTALKD_QUEUE_RETRY_AFTER', 'connections.beanstalkd.retry_after'],

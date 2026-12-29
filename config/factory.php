@@ -51,6 +51,13 @@ return [
     ],
 
     /*
+    | Each workspace is one directory under that root, named after a generated
+    | ULID and created 0700, holding the repository checkout at
+    | "{root}/{workspace-id}/repository". The Factory creates the individual
+    | workspace directories and nothing above them.
+    */
+
+    /*
     |--------------------------------------------------------------------------
     | Diagnostics
     |--------------------------------------------------------------------------
@@ -80,6 +87,31 @@ return [
 
     'repositories' => [
         'timeout' => env('FACTORY_GITHUB_TIMEOUT', 15),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Git
+    |--------------------------------------------------------------------------
+    |
+    | Every Git subprocess the Workspace Manager runs is bounded by this
+    | timeout. It is deliberately not the Doctor's or the registry's: those
+    | bound a version banner and a metadata request, where ten or fifteen
+    | seconds is generous, whereas this one has to bound a full clone of a
+    | repository whose size the Factory does not get to choose.
+    |
+    | Ten minutes is the default. It is a ceiling, not a budget: a clone that
+    | reaches it has almost certainly stalled rather than merely been large,
+    | but a genuinely large repository on a slow link is a reason to raise it.
+    | The same value bounds the cheap local operations — reference resolution,
+    | branch creation, verification — which finish in milliseconds; giving each
+    | of those a timeout of its own would be configuration without a question
+    | behind it.
+    |
+    */
+
+    'git' => [
+        'timeout' => env('FACTORY_GIT_TIMEOUT', 600),
     ],
 
     /*

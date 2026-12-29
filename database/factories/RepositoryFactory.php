@@ -14,7 +14,11 @@ class RepositoryFactory extends Factory
 
     public function definition(): array
     {
-        $name = $this->faker->userName().'/'.$this->faker->slug(2);
+        // Shaped like GitHub's own: an owner of letters, digits and hyphens, a
+        // repository name, and the one canonical clone URL that follows from
+        // them. The registry refuses anything else, so a fixture that is not
+        // shaped this way would only ever test the refusal.
+        $name = $this->faker->unique()->regexify('[a-z][a-z0-9-]{4,12}').'/'.$this->faker->slug(2);
 
         return [
             'github_id' => $this->faker->unique()->numberBetween(1, 999_999_999),

@@ -885,6 +885,18 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Authenticate every GitHub subprocess with the one repository's token, through its own environment, with no global CLI session involved.
 - Verify all of the above with automated tests that make no live GitHub calls.
 
+**Done — workspace source acquisition:**
+
+- Acquire a registered repository's source into an isolated workspace with `php artisan factory:workspace:checkout <id> [--ref=]`, through the same service onboarding and execution will use.
+- Confirm the repository's current GitHub identity against its registration before any credential is used to clone, and refuse a renamed, transferred or replaced repository rather than resynchronising it.
+- Require the registered clone URL to be the canonical, credential-free HTTPS GitHub URL for that repository, and refuse every other host, protocol, credential, query string and path.
+- Allocate a private `0700` workspace under the sysadmin-provisioned root, named after a generated ULID, never reusing or overwriting an existing directory and never creating or repairing the root.
+- Clone with the repository's own PAT supplied to that one subprocess's environment through the GitHub CLI as an invocation-scoped Git credential helper, with global and system Git configuration disabled and redirects refused.
+- Resolve a branch, tag or full commit ID — or the registered default branch — to an exact commit, rejecting unknown and genuinely ambiguous references instead of falling back.
+- Create and check out a unique `factory/{workspace-id}` working branch at that commit, then verify HEAD, the branch, a clean working directory and a credential-free origin before returning anything.
+- Distinguish every failure mode, preserve failed workspaces for inspection, report where they are, and never return a `Workspace` for a preparation that failed.
+- Verify all of the above with automated tests that make no live GitHub calls, using real local Git repositories for reference resolution, branch creation and checkout behaviour.
+
 **Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `qualified`. The execution entry point receives work and records that it did; it performs none of it.
 
 ## What we are not building yet
@@ -897,6 +909,7 @@ The following are not current requirements:
 - Message brokers, distributed workers or microservices.
 - A dedicated strategy-selection framework.
 - A GitHub SDK, a hand-rolled API client or a generic Git-provider abstraction. The repository registry shells out to the GitHub CLI for the one question it asks, and GitHub is the only supported provider.
+- A workspace provider interface, a pluggable Git implementation or configurable command templates. The Workspace Manager runs Git, and Git is the only supported tool.
 - A credential entity, a credential provider framework, an external secrets manager or custom cryptography. A credential is a column on a repository.
 - A comprehensive API, administration dashboard or custom development platform.
 - Automatic deployment of changes to the running Factory.
@@ -1187,6 +1200,11 @@ Three different things, in order:
 3. **Enabling** — not implemented — makes a verified repository available for
    Factory work.
 
+Source acquisition sits between the first two: the Workspace Manager can clone
+a registered-but-disabled repository, which is exactly what verification will
+need, and succeeding at it enables nothing. See
+[Workspace management](#workspace-management).
+
 A registered repository is therefore always disabled, and stays disabled in
 this milestone. **Successful registration is not proof of cloning, pushing or
 merging permissions.** A token with only *Metadata: Read* registers perfectly
@@ -1207,6 +1225,292 @@ That is why `gh auth login` is no longer part of host readiness, and why
 executable, but it does not need an identity of its own. One host can therefore
 serve repositories belonging to different owners, with different credentials,
 without a shared account that can reach all of them.
+
+## Workspace management
+
+A workspace is one independent working copy. The Workspace Manager
+(`App\Workspaces\WorkspaceManager`) is the Factory's only way of obtaining one,
+and it does exactly four things: allocate an isolated directory, clone a
+registered repository into it with that repository's own credential, resolve
+the requested Git reference to an exact commit, and create a local working
+branch there. It returns a `Workspace` describing the result, or it fails.
+
+**A source checkout is not a prepared development environment.** What this
+milestone produces is a Git working copy at a known commit, on a known branch,
+with a clean working directory — and nothing else. No dev container is
+provisioned, no dependencies are installed, no setup script is run and no
+submodule is initialised. The two are deliberately separate: see
+[Development environment contract](#development-environment-contract).
+
+### Workspace filesystem structure
+
+```text
+{FACTORY_WORKSPACE_ROOT}/
+└── 01MAZS6N2DV7AYRV7DTE7RMKFW/        the workspace, mode 0700
+    └── repository/                     the Git checkout
+```
+
+The root is the sysadmin's — the same one `factory:doctor` reports on. It must
+already exist, be a directory and be writable by the Factory identity; **nothing
+in the application creates or repairs it**, and a relative path is refused.
+
+Everything below it is the Factory's. Each workspace directory is named after a
+freshly generated ULID and nothing else — not the repository, not the reference,
+not anything a request supplied — so no caller can influence a path, two
+workspaces can never collide, and nothing can reach outside the root. An
+existing directory is never reused or overwritten: a collision is a failure.
+Workspaces are created `0700`, because they hold a checkout of private source.
+
+There is no pooling, no mirror, no shared object store and no dependency cache.
+Every workspace is a fresh, ordinary, independent clone, and two workspaces of
+the same repository share nothing.
+
+Workspaces are not persisted. There is no `workspaces` table and no lifecycle
+state machine; a `Workspace` is a plain PHP object that lives as long as the
+operation holding it. Persistence will be considered when workspaces are
+associated with Factory Requests.
+
+### Supported Git references
+
+| Reference | Example | Resolved as |
+| --- | --- | --- |
+| Omitted | — | The repository's **registered** default branch |
+| Branch | `main`, `feature/widget` | `refs/remotes/origin/{ref}` in the clone |
+| Tag | `v1.0.0` | `refs/tags/{ref}`, peeled to the commit it tags |
+| Full commit ID | `78e622c42cb2e1cfee2493830f42387a2f0ea0fe` | That commit, if present in the clone |
+
+Every kind is looked up as a fully qualified name, so nothing depends on Git's
+own disambiguation rules. Abbreviated commit IDs are **not** accepted: a prefix
+is a lookup, not an identity. Pull request references (`refs/pull/…`) and
+arbitrary remote refspecs are not supported.
+
+References are validated before anything is allocated. The accepted alphabet is
+letters, digits, dots, hyphens, underscores and slashes, beginning with a letter
+or a digit — so a leading `-` can never be read as a command-line option, and
+`~`, `^`, `:`, `@{`, `..`, `*` and whitespace can never be read as a revision
+expression. Arguments are passed as a list, never through a shell.
+
+A name that is both a branch and a tag resolves if the two point at the same
+commit, and is **rejected with an explanation** if they do not. A reference that
+does not exist is a failure: the Factory never silently falls back to the
+default branch when something specific was asked for.
+
+### Workspace branch naming
+
+Every workspace gets a working branch, created at the resolved commit and
+checked out:
+
+```text
+factory/{workspace-id}
+```
+
+It is named after the workspace, so it is unique by construction and no caller
+can influence what it is called. It tracks nothing. Preparation is not
+differentiated by strategy — every workspace is prepared the same way — and
+nothing in this milestone pushes, creates a remote branch or opens a pull
+request.
+
+Before a `Workspace` is returned, the result is read back out of Git: HEAD is
+the resolved commit, the expected branch is checked out, the working directory
+is clean, and `origin` is the canonical credential-free clone URL.
+
+### Git authentication
+
+The repository's own PAT, and nothing else.
+
+- The token is given to **one** subprocess — the clone — through that
+  subprocess's own environment (`GH_TOKEN`). The GitHub CLI acts as a Git
+  credential helper, configured *per invocation* with `git -c`, scoped to
+  `https://github.com`.
+- Tokens are never embedded in clone URLs, passed as command-line arguments,
+  written into any Git configuration, written into workspace files, logged, or
+  included in a returned `Workspace`.
+- Local Git operations — reference resolution, branch creation, verification —
+  run with no token at all, and with any ambient `GH_TOKEN` or `GITHUB_TOKEN`
+  actively *removed* from the inherited environment.
+- Each repository carries its own credential, so concurrent operations on
+  different repositories are independent.
+- Authentication is non-interactive (`GIT_TERMINAL_PROMPT=0`, inherited askpass
+  helpers removed). A hung prompt would be a hung queue worker.
+- Failures are classified from how the command failed and then the output is
+  discarded. Git echoes the URL it fetched; none of it reaches a message or a
+  log.
+
+`gh auth login` is neither required nor run, and no global GitHub CLI or Git
+configuration is read or modified.
+
+#### Host Git configuration assumptions
+
+Every Git subprocess runs with the system and global configuration **disabled**:
+
+```sh
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+```
+
+That is what makes the guarantees above hold whatever is on the host. Without
+it, a `credential.helper` in `/etc/gitconfig` could answer with a different
+identity, and a `url.<base>.insteadOf` rewrite could silently send an
+authenticated fetch somewhere other than github.com. `GIT_CONFIG_COUNT` and
+`GIT_CONFIG_PARAMETERS` are removed from the inherited environment for the same
+reason. Redirects are refused outright (`http.followRedirects=false`); Git
+follows an initial redirect by default, which is another way an authenticated
+request arrives somewhere it was not addressed.
+
+Two consequences worth knowing:
+
+- **Per-host Git tuning in `/etc/gitconfig` or `~/.gitconfig` does not apply to
+  Factory clones.** Proxies, mirrors and transfer tuning must be supplied as
+  environment variables, or the Workspace Manager must be taught about them
+  explicitly.
+- The *registered clone URL itself* must be the canonical, credential-free
+  HTTPS GitHub URL for the registered repository — `https://github.com/{owner}/{repository}.git`
+  and nothing else. Another host, a look-alike host, an embedded credential,
+  `ssh://`, `git://`, plain `http://`, a query string, a fragment or a path
+  belonging to a different repository are all refused before any credential is
+  spent, because the Factory authenticates to whatever a clone URL names.
+
+### Repository identity is confirmed first
+
+Before the credential is used to clone anything, GitHub is asked who the
+repository is *now*, with that credential, and the answer must match the
+registration: the same GitHub ID, the same canonical name, the same clone URL.
+
+A repository that has been renamed, transferred, re-created or replaced fails
+clearly and nothing is cloned. **Metadata is never synchronised automatically** —
+the registered record is the operator's, and a repository whose identity has
+moved may no longer be the one its credential was granted for.
+
+### Performing a manual checkout
+
+```sh
+php artisan factory:workspace:checkout 01mazpfkt4few8zxveygjmpcsd
+php artisan factory:workspace:checkout 01mazpfkt4few8zxveygjmpcsd --ref=v1.0.0
+```
+
+The repository is identified by its **internal** ID — `factory:repository:list`
+prints it. `--ref` is optional; omit it for the registered default branch.
+
+On success it prints the repository name, the workspace ID, the workspace and
+checkout locations, the requested reference, the resolved source commit and the
+working branch. On failure it prints a sanitised explanation, the workspace it
+allocated if it got that far, and exits non-zero. No credential is ever
+displayed.
+
+This is an **administrative diagnostic and development tool**, not an execution
+entry point. It answers the question registration cannot: whether the Factory
+can actually get this repository's source with the credential registered for it.
+It calls the same Workspace Manager that onboarding and execution will call, it
+provisions no development environment, and workspace allocation is deliberately
+absent from the HTTP intake API.
+
+It works on **registered but disabled** repositories on purpose: repository
+verification has to acquire a repository's source before anything can decide
+whether to enable it. A successful checkout enables nothing. Ordinary Factory
+Request execution will separately require its target repository to be enabled.
+
+### Inspecting the result
+
+An ordinary Git repository, owned by the Factory identity:
+
+```sh
+cd "$FACTORY_WORKSPACE_ROOT/01MAZS6N2DV7AYRV7DTE7RMKFW/repository"
+
+git status                      # clean
+git rev-parse --abbrev-ref HEAD # factory/01MAZS6N2DV7AYRV7DTE7RMKFW
+git rev-parse HEAD              # the resolved source commit
+git remote -v                   # the canonical HTTPS URL, no credential
+git log --oneline -5
+```
+
+To confirm for yourself that nothing secret was written into it:
+
+```sh
+grep -ri 'github_pat_\|ghp_\|credential' .git/config    # no matches
+```
+
+### Removing a workspace
+
+Nothing removes workspaces. There is no automatic cleanup, no retention policy
+and no scheduled sweep, in this milestone or in failure handling — so a host
+that allocates workspaces will fill up, and pruning them is the operator's job.
+
+**Make sure nothing is using it first.** Once you are sure no process has it
+open, a workspace is just a directory:
+
+```sh
+# Check nothing holds it open, then remove the whole workspace directory —
+# not just the checkout inside it.
+lsof +D "$FACTORY_WORKSPACE_ROOT/01MAZS6N2DV7AYRV7DTE7RMKFW" 2>/dev/null
+rm -rf "$FACTORY_WORKSPACE_ROOT/01MAZS6N2DV7AYRV7DTE7RMKFW"
+```
+
+Remove the workspace directory, never the root itself: the root is the
+sysadmin's, and the Factory will refuse to run without it.
+
+### How failures are reported, and what is left behind
+
+Preparation either produces a verified `Workspace` or raises
+`App\Workspaces\WorkspaceException`. **An apparently successful workspace is
+never returned for a preparation that failed.** The failures are distinguished:
+
+| Failure | Meaning |
+| --- | --- |
+| Missing credentials | No token is stored for the repository |
+| Invalid repository identity | GitHub ID changed, repository renamed, or its source location moved |
+| Unsafe clone URL | The registered URL is not the canonical credential-free HTTPS GitHub URL |
+| Invalid workspace root | Relative, missing, not a directory, or not writable |
+| Workspace allocation failure | The directory already exists, or could not be created |
+| Authentication failure | GitHub rejected the credential during the clone |
+| Clone failure | The clone failed for any other reason |
+| Missing or invalid Git reference | Not a usable reference, not found, or ambiguous |
+| Branch creation failure | The working branch could not be created or verified |
+| Command timeout | A Git command exceeded `FACTORY_GIT_TIMEOUT` |
+
+**Failed workspaces are preserved.** Whatever was created is left exactly as it
+is, and the workspace ID and path are reported so an operator can go and look.
+Nothing is deleted, repaired, retried or scheduled for recovery, and no other
+workspace is touched. Clearing up after a failure is a deliberate act — see
+[Removing a workspace](#removing-a-workspace).
+
+Checks that can be made without touching the filesystem are made first, so a
+missing credential, a mismatched identity, an unsafe clone URL or an
+unparseable reference never leaves a workspace behind at all.
+
+### Timeouts
+
+| Setting | Default | Bounds |
+| --- | --- | --- |
+| `FACTORY_GIT_TIMEOUT` | 600 s | Every Git subprocess, including a full clone |
+| `FACTORY_GITHUB_TIMEOUT` | 15 s | The GitHub metadata call that confirms identity |
+
+The Git timeout is deliberately its own. The Doctor's and the registry's bound a
+version banner and a metadata request, where ten or fifteen seconds is generous;
+this one has to bound a clone of a repository whose size the Factory does not
+choose. Ten minutes is a ceiling, not a budget: a clone that reaches it has
+almost certainly stalled rather than merely been large, but a genuinely large
+repository on a slow link is a reason to raise it. The same value bounds the
+cheap local operations, which finish in milliseconds.
+
+### Current limitations
+
+- **Submodules are not initialised.** A repository that needs its submodules to
+  build will not build from a workspace as acquired here. That is
+  project-specific preparation, and it belongs to the repository's development
+  environment contract rather than to source acquisition.
+- **No setup script is executed.** Nothing project-provided runs during
+  acquisition.
+- Abbreviated commit IDs, pull request references and arbitrary refspecs are not
+  resolved.
+- Clones are full and independent: no shallow history, no `--reference`, no
+  mirrors, no worktrees, and no cache of any kind. Acquisition therefore costs a
+  full clone every time.
+- Workspaces are neither persisted nor cleaned up, and are not yet associated
+  with Factory Requests.
+- Per-host Git configuration does not apply, by design — see
+  [Host Git configuration assumptions](#host-git-configuration-assumptions).
+- Nothing here establishes that a repository can be *pushed* to, only that it
+  can be read. Registration proves metadata access; acquisition proves read
+  access; write access remains unproven until something tries it.
 
 ## Development environment contract
 

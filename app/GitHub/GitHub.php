@@ -88,6 +88,33 @@ class GitHub
     }
 
     /**
+     * The canonical HTTPS clone URL for an "owner/repository" name.
+     *
+     * GitHub reports exactly this for every repository it hosts, so it is both
+     * what registration stores and what the Factory will accept later. It
+     * carries no credential, and nothing ever adds one to it.
+     */
+    public static function canonicalCloneUrl(string $repository): string
+    {
+        return 'https://github.com/'.$repository.'.git';
+    }
+
+    /**
+     * Whether a clone URL is the canonical one for a given repository.
+     *
+     * An equality test, deliberately. Every way a clone URL could be wrong —
+     * an unexpected host, an embedded credential, "ssh://" or "git://" instead
+     * of HTTPS, a query string, a fragment, a path belonging to some other
+     * repository — is a way it differs from the one URL GitHub itself reports,
+     * and the Factory authenticates to whatever a clone URL names.
+     */
+    public static function isCanonicalCloneUrl(string $url, string $repository): bool
+    {
+        return self::isRepositoryName($repository)
+            && $url === self::canonicalCloneUrl($repository);
+    }
+
+    /**
      * The environment one "gh" subprocess runs with.
      *
      * GH_TOKEN authenticates this call and nothing else. The prompt and

@@ -1,0 +1,563 @@
+<?php
+
+namespace App\Workspaces;
+
+use App\GitHub\GitHub;
+use App\GitHub\GitHubException;
+use App\Models\Repository;
+use Illuminate\Contracts\Process\ProcessResult;
+use Illuminate\Process\Exceptions\ProcessTimedOutException;
+use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Str;
+use Throwable;
+
+/**
+ * The Factory's one way of obtaining a working copy of a registered
+ * repository.
+ *
+ * Given a registered repository and, optionally, a Git reference, it allocates
+ * an isolated workspace, clones the repository into it with that repository's
+ * own credential, resolves the reference to an exact commit, and creates a
+ * local working branch there. What it returns is a Workspace describing a
+ * checkout that has been verified to exist; what it never returns is a
+ * Workspace for a preparation that failed.
+ *
+ * It is deliberately concrete. There is no workspace provider interface and no
+ * repository host abstraction: GitHub is the only supported host, Git is the
+ * only supported tool, and a second host would be a second problem.
+ *
+ * It also does not ask whether a repository is *enabled*. Repository
+ * verification has to acquire a repository's source in order to decide whether
+ * it can be enabled at all, so refusing disabled repositories here would make
+ * onboarding impossible. Enforcing that ordinary work only targets enabled
+ * repositories belongs to Factory Request execution, which is the caller that
+ * has a request to refuse.
+ *
+ * Three rules shape the implementation, and all three are about the credential:
+ *
+ * - The token reaches exactly one subprocess — the authenticated clone — and
+ *   does so through that subprocess's own environment. It is never embedded in
+ *   a URL, written to a Git config, or passed as an argument where "ps" would
+ *   show it. Local Git operations run without it.
+ * - Nothing global is read or changed. Every invocation disables the system and
+ *   global Git configuration outright, so no inherited credential helper, URL
+ *   rewrite or redirect policy can redirect an authenticated fetch or supply a
+ *   different identity.
+ * - No subprocess output is ever forwarded. Failures are classified by how the
+ *   command failed; the sentence an administrator reads is written in
+ *   WorkspaceException.
+ */
+class WorkspaceManager
+{
+    /**
+     * Git options applied to every invocation, authenticated or not.
+     *
+     * The credential helper list is emptied and then re-populated with exactly
+     * one entry, scoped to the one host the Factory talks to, so the GitHub
+     * CLI is the only thing that can answer a credential prompt and can only
+     * answer it for github.com. The CLI in turn reads GH_TOKEN from the
+     * environment below, which takes precedence over whatever identity happens
+     * to be logged in on the host.
+     *
+     * Redirects are refused. Git follows an initial HTTP redirect by default,
+     * and a redirect is a way for an authenticated request to arrive somewhere
+     * other than where it was addressed.
+     */
+    private const ISOLATION = [
+        '-c', 'credential.helper=',
+        '-c', 'credential.https://github.com.helper=!gh auth git-credential',
+        '-c', 'credential.interactive=never',
+        '-c', 'http.followRedirects=false',
+        '-c', 'advice.detachedHead=false',
+    ];
+
+    public function __construct(private readonly GitHub $github) {}
+
+    /**
+     * Prepare a workspace containing a checkout of one registered repository.
+     *
+     * @param  Repository  $repository  An existing registered repository, enabled or not.
+     * @param  string|null  $reference  A branch, a tag or a full commit ID; its
+     *                                  registered default branch when omitted.
+     *
+     * @throws WorkspaceException
+     */
+    public function checkout(Repository $repository, ?string $reference = null): Workspace
+    {
+        // Everything that can be settled without touching the filesystem is
+        // settled first, so a bad request never leaves a workspace behind.
+        $this->confirmIdentity($repository);
+        $reference = $this->requestedReference($repository, $reference);
+
+        [$id, $path] = $this->allocate();
+
+        try {
+            $repositoryPath = $path.DIRECTORY_SEPARATOR.'repository';
+
+            $this->cloneRepository($repository, $repositoryPath);
+
+            $commit = $this->resolve($repositoryPath, $reference);
+            $branch = $this->createWorkingBranch($repositoryPath, $id, $commit);
+
+            $this->verify($repositoryPath, $repository, $branch, $commit);
+        } catch (WorkspaceException $e) {
+            // The workspace is kept exactly as it is. Reporting where it is, is
+            // the whole of the recovery story: nothing is deleted, repaired,
+            // retried or scheduled for cleanup.
+            throw $e->inWorkspace($id, $path);
+        }
+
+        return new Workspace(
+            id: $id,
+            repositoryId: $repository->id,
+            path: $path,
+            repositoryPath: $repositoryPath,
+            reference: $reference,
+            commit: $commit,
+            branch: $branch,
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Repository identity
+    |--------------------------------------------------------------------------
+    |
+    | A registration records who a repository was. Before a credential is used
+    | to clone it, GitHub is asked who it is now, and the two must agree. A
+    | repository that has been renamed, transferred, re-created or replaced is
+    | a failure to report, not a record to quietly rewrite: the Factory never
+    | synchronises repository metadata on its own.
+    |
+    */
+
+    /** @throws WorkspaceException */
+    private function confirmIdentity(Repository $repository): void
+    {
+        $token = $repository->accessToken();
+
+        if ($token === null || trim($token) === '') {
+            throw WorkspaceException::missingCredentials($repository->name);
+        }
+
+        if (! GitHub::isRepositoryName($repository->name)) {
+            throw WorkspaceException::identityNotConfirmed(
+                $repository->name,
+                GitHubException::invalidRepositoryName()->getMessage(),
+            );
+        }
+
+        // Checked before the network call: a clone URL the Factory would refuse
+        // to use should not cost a GitHub round trip to discover.
+        if (! GitHub::isCanonicalCloneUrl($repository->clone_url ?? '', $repository->name)) {
+            throw WorkspaceException::unsafeCloneUrl($repository->name);
+        }
+
+        try {
+            $metadata = $this->github->repository($repository->name, $token);
+        } catch (GitHubException $e) {
+            // GitHubException messages are written by this application, so
+            // forwarding one is not forwarding subprocess output.
+            throw WorkspaceException::identityNotConfirmed($repository->name, $e->getMessage());
+        }
+
+        if ($metadata->id !== $repository->github_id) {
+            throw WorkspaceException::identityMismatch($repository->name, $repository->github_id, $metadata->id);
+        }
+
+        if ($metadata->name !== $repository->name) {
+            throw WorkspaceException::renamed($repository->name, $metadata->name);
+        }
+
+        if ($metadata->cloneUrl !== $repository->clone_url) {
+            throw WorkspaceException::sourceLocationChanged($repository->name);
+        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Workspace allocation
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Claim one new, private workspace directory under the configured root.
+     *
+     * The root is the sysadmin's: it must already exist, be a directory and be
+     * writable, and none of those is repaired here. Inside it, the directory is
+     * named after a freshly generated ULID and nothing else — not the
+     * repository, not the reference, not anything a request supplied — so no
+     * caller can influence a path, collide with another workspace, or reach
+     * outside the root.
+     *
+     * @return array{0: string, 1: string} The workspace ID and its absolute path.
+     *
+     * @throws WorkspaceException
+     */
+    private function allocate(): array
+    {
+        $root = $this->workspaceRoot();
+        $id = (string) Str::ulid();
+
+        // The ULID alphabet contains no separator and no dot, so this holds by
+        // construction; it is asserted because the consequence of it not
+        // holding would be a path outside the root.
+        if (preg_match('/^[0-9A-HJKMNP-TV-Z]{26}$/', $id) !== 1) {
+            throw WorkspaceException::allocationFailed($root);
+        }
+
+        $path = $root.DIRECTORY_SEPARATOR.$id;
+
+        if (file_exists($path)) {
+            throw WorkspaceException::workspaceExists($path);
+        }
+
+        // 0700, explicitly re-applied: mkdir's mode is masked by the process
+        // umask, and a workspace holds a checkout of private source.
+        if (! @mkdir($path, 0o700)) {
+            throw file_exists($path)
+                ? WorkspaceException::workspaceExists($path)
+                : WorkspaceException::allocationFailed($path);
+        }
+
+        @chmod($path, 0o700);
+
+        return [$id, $path];
+    }
+
+    /** @throws WorkspaceException */
+    private function workspaceRoot(): string
+    {
+        $configured = (string) config('factory.workspace.root');
+
+        if (! str_starts_with($configured, DIRECTORY_SEPARATOR)) {
+            throw WorkspaceException::workspaceRootNotAbsolute($configured);
+        }
+
+        if (! file_exists($configured)) {
+            throw WorkspaceException::workspaceRootMissing($configured);
+        }
+
+        if (! is_dir($configured)) {
+            throw WorkspaceException::workspaceRootNotADirectory($configured);
+        }
+
+        if (! is_writable($configured)) {
+            throw WorkspaceException::workspaceRootNotWritable($configured);
+        }
+
+        return rtrim(realpath($configured) ?: $configured, DIRECTORY_SEPARATOR);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Source acquisition
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Clone the registered repository into the workspace.
+     *
+     * A fresh, ordinary clone every time: no mirror, no shared object store,
+     * no reference repository and no shallow history, because every one of
+     * those couples one workspace to another or to a cache the Factory would
+     * then have to own. Submodules are deliberately not initialised.
+     *
+     * @throws WorkspaceException
+     */
+    private function cloneRepository(Repository $repository, string $destination): void
+    {
+        $result = $this->run(
+            [
+                'clone',
+                '--origin', 'origin',
+                '--no-recurse-submodules',
+                // The URL is the validated canonical one and the destination is
+                // ours; "--" makes that explicit rather than relied upon.
+                '--', $repository->clone_url, $destination,
+            ],
+            $repository->accessToken(),
+            'Cloning the repository',
+        );
+
+        if ($result->successful()) {
+            return;
+        }
+
+        $output = $result->output().$result->errorOutput();
+
+        // Classified from the output and then discarded. Git echoes the URL it
+        // fetched and the helper it asked, so none of it is ever shown.
+        $rejected = preg_match(
+            '/Authentication failed|could not read Username|could not read Password|Invalid username or password'
+                .'|HTTP 401|HTTP 403|terminal prompts disabled|Repository not found|403 Forbidden/i',
+            $output,
+        ) === 1;
+
+        throw $rejected
+            ? WorkspaceException::authenticationFailed($repository->name)
+            : WorkspaceException::cloneFailed($repository->name);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Reference resolution
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * The reference this checkout was asked for, validated.
+     *
+     * An omitted reference means the repository's registered default branch. An
+     * invalid one means a failure: there is no falling back to the default
+     * branch when something specific was asked for and could not be had.
+     *
+     * @throws WorkspaceException
+     */
+    private function requestedReference(Repository $repository, ?string $reference): string
+    {
+        $reference = trim((string) ($reference ?? $repository->default_branch));
+
+        if (! self::isReference($reference)) {
+            throw WorkspaceException::invalidReference($reference);
+        }
+
+        return $reference;
+    }
+
+    /**
+     * Whether a string is a reference this Factory will look up.
+     *
+     * Deliberately narrower than what Git accepts. The value is user-supplied,
+     * and the two things that must never happen are it being read as a
+     * command-line option and it being read as a revision expression, so a
+     * leading hyphen and every character Git's revision syntax gives meaning
+     * to — "~", "^", ":", "@{", "*", "?" and whitespace among them — are
+     * simply not in the alphabet.
+     */
+    private static function isReference(string $reference): bool
+    {
+        return $reference !== ''
+            && mb_strlen($reference) <= 255
+            && preg_match('#^[A-Za-z0-9][A-Za-z0-9._/-]*$#', $reference) === 1
+            && ! str_contains($reference, '..')
+            && ! str_contains($reference, '//')
+            && ! str_ends_with($reference, '/')
+            && ! str_ends_with($reference, '.')
+            && ! str_ends_with($reference, '.lock');
+    }
+
+    /**
+     * Resolve a validated reference to an exact commit in the clone.
+     *
+     * Each supported kind of reference is looked up as a fully qualified name,
+     * so nothing is left to Git's own disambiguation rules and no part of the
+     * value is ever interpreted as a revision expression. A name that is both
+     * a branch and a tag resolves if the two agree and is rejected with an
+     * explanation if they do not — the one case where guessing would be
+     * indistinguishable from being right.
+     *
+     * Pull request references and arbitrary remote refspecs are not supported.
+     *
+     * @throws WorkspaceException
+     */
+    private function resolve(string $repositoryPath, string $reference): string
+    {
+        if (preg_match('/^[0-9a-f]{40}$/', $reference) === 1) {
+            return $this->revParse($repositoryPath, $reference)
+                ?? throw WorkspaceException::referenceNotFound($reference);
+        }
+
+        $branch = $this->revParse($repositoryPath, 'refs/remotes/origin/'.$reference);
+        $tag = $this->revParse($repositoryPath, 'refs/tags/'.$reference);
+
+        if ($branch !== null && $tag !== null && $branch !== $tag) {
+            throw WorkspaceException::ambiguousReference($reference);
+        }
+
+        return $branch ?? $tag ?? throw WorkspaceException::referenceNotFound($reference);
+    }
+
+    /**
+     * The commit one candidate name points at, or null if it names nothing.
+     *
+     * "^{commit}" is what makes this a resolution rather than a lookup: an
+     * annotated tag is peeled to the commit it tags, and anything that is not
+     * a commit at all fails here rather than later.
+     *
+     * @throws WorkspaceException
+     */
+    private function revParse(string $repositoryPath, string $candidate): ?string
+    {
+        $result = $this->run(
+            ['-C', $repositoryPath, 'rev-parse', '--verify', '--quiet', '--end-of-options', $candidate.'^{commit}'],
+            null,
+            'Resolving the Git reference',
+        );
+
+        $commit = trim($result->output());
+
+        return $result->successful() && preg_match('/^[0-9a-f]{40}$/', $commit) === 1
+            ? $commit
+            : null;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | The working branch
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Create and check out this workspace's working branch at the resolved
+     * commit.
+     *
+     * Every workspace gets one, unconditionally: work happens on a branch, and
+     * what the Factory will eventually do with that branch is not this
+     * milestone's business. Nothing is pushed and no remote branch is created.
+     *
+     * @throws WorkspaceException
+     */
+    private function createWorkingBranch(string $repositoryPath, string $workspaceId, string $commit): string
+    {
+        $branch = Workspace::branchName($workspaceId);
+
+        $result = $this->run(
+            ['-C', $repositoryPath, 'checkout', '--no-track', '-b', $branch, $commit],
+            null,
+            'Creating the working branch',
+        );
+
+        if (! $result->successful()) {
+            throw WorkspaceException::branchCreationFailed($branch);
+        }
+
+        return $branch;
+    }
+
+    /**
+     * Confirm that the checkout is the one that was asked for, and is usable.
+     *
+     * Each of these has been arranged above; they are read back from Git
+     * because a Workspace that describes something other than what is on disk
+     * is worse than a failure.
+     *
+     * @throws WorkspaceException
+     */
+    private function verify(string $repositoryPath, Repository $repository, string $branch, string $commit): void
+    {
+        if ($this->revParse($repositoryPath, 'HEAD') !== $commit) {
+            throw WorkspaceException::checkoutNotUsable('HEAD is not the resolved source commit');
+        }
+
+        if ($this->inspect($repositoryPath, ['rev-parse', '--abbrev-ref', 'HEAD']) !== $branch) {
+            throw WorkspaceException::checkoutNotUsable(sprintf('the branch [%s] is not checked out', $branch));
+        }
+
+        if ($this->inspect($repositoryPath, ['status', '--porcelain']) !== '') {
+            throw WorkspaceException::checkoutNotUsable('the working directory is not clean');
+        }
+
+        // The origin the clone recorded must be the canonical, credential-free
+        // URL it was given. Nothing writes a credential into a remote URL, and
+        // this is where that is confirmed rather than assumed.
+        if ($this->inspect($repositoryPath, ['remote', 'get-url', 'origin']) !== $repository->clone_url) {
+            throw WorkspaceException::checkoutNotUsable('the origin remote is not the registered clone URL');
+        }
+    }
+
+    /**
+     * Read one fact back out of the prepared checkout.
+     *
+     * @param  array<int, string>  $arguments
+     *
+     * @throws WorkspaceException
+     */
+    private function inspect(string $repositoryPath, array $arguments): string
+    {
+        $result = $this->run(['-C', $repositoryPath, ...$arguments], null, 'Verifying the checkout');
+
+        if (! $result->successful()) {
+            throw WorkspaceException::checkoutNotUsable('the Git repository could not be inspected');
+        }
+
+        return trim($result->output());
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Running Git
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Run one Git subprocess under a bounded timeout.
+     *
+     * @param  array<int, string>  $arguments  Arguments after the isolation options.
+     * @param  string|null  $token  Supplied only for the one operation that needs
+     *                              to authenticate; absent, and actively removed
+     *                              from the inherited environment, otherwise.
+     *
+     * @throws WorkspaceException
+     */
+    private function run(array $arguments, ?string $token, string $operation): ProcessResult
+    {
+        try {
+            return Process::env($this->environment($token))
+                ->timeout($this->timeout())
+                // An argument list, not a command string: nothing here reaches a
+                // shell, so no reference, path or URL can become an argument of
+                // its own however it is spelled.
+                ->run(['git', ...self::ISOLATION, ...$arguments]);
+        } catch (ProcessTimedOutException) {
+            throw WorkspaceException::timedOut($operation, $this->timeout());
+        } catch (Throwable) {
+            throw WorkspaceException::gitMissing();
+        }
+    }
+
+    /**
+     * The environment one Git subprocess runs with.
+     *
+     * Values of false are removals: the inherited environment is the host's,
+     * and an ambient GH_TOKEN, GITHUB_TOKEN or askpass helper is exactly the
+     * kind of alternative credential this service exists to rule out.
+     *
+     * Disabling the system and global Git configuration is what makes the
+     * guarantees above hold whatever is on the host: an "insteadOf" rewrite, a
+     * stored credential helper or a relaxed redirect policy in ~/.gitconfig
+     * cannot affect an invocation that never reads it.
+     *
+     * @return array<string, string|false>
+     */
+    private function environment(?string $token): array
+    {
+        return [
+            // Git configuration: this process's options and the clone's own
+            // config, and nothing else.
+            'GIT_CONFIG_GLOBAL' => '/dev/null',
+            'GIT_CONFIG_SYSTEM' => '/dev/null',
+            'GIT_CONFIG_NOSYSTEM' => '1',
+            'GIT_CONFIG_COUNT' => false,
+            'GIT_CONFIG_PARAMETERS' => false,
+
+            // Nothing may stop to ask a human: these run under queue workers.
+            'GIT_TERMINAL_PROMPT' => '0',
+            'GIT_ASKPASS' => false,
+            'SSH_ASKPASS' => false,
+            'GH_PROMPT_DISABLED' => '1',
+            'GH_NO_UPDATE_NOTIFIER' => '1',
+            'NO_COLOR' => '1',
+
+            // The credential, for the one subprocess that needs it.
+            'GH_TOKEN' => $token ?? false,
+            'GITHUB_TOKEN' => false,
+        ];
+    }
+
+    /** Seconds any single Git operation may take. */
+    private function timeout(): int
+    {
+        return (int) config('factory.git.timeout');
+    }
+}

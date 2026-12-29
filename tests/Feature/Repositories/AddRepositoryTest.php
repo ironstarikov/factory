@@ -364,6 +364,11 @@ class AddRepositoryTest extends TestCase
             'no clone url' => ['{"id":1,"full_name":"a/b","default_branch":"main"}'],
             'clone url is not https' => ['{"id":1,"full_name":"a/b","clone_url":"git@github.com:a/b.git","default_branch":"main"}'],
             'clone url carries credentials' => ['{"id":1,"full_name":"a/b","clone_url":"https://user:pat@github.com/a/b.git","default_branch":"main"}'],
+            'clone url is on another host' => ['{"id":1,"full_name":"a/b","clone_url":"https://github.example.com/a/b.git","default_branch":"main"}'],
+            'clone url names another repository' => ['{"id":1,"full_name":"a/b","clone_url":"https://github.com/a/c.git","default_branch":"main"}'],
+            'clone url carries a query string' => ['{"id":1,"full_name":"a/b","clone_url":"https://github.com/a/b.git?upload-pack=x","default_branch":"main"}'],
+            'clone url carries a fragment' => ['{"id":1,"full_name":"a/b","clone_url":"https://github.com/a/b.git#x","default_branch":"main"}'],
+            'clone url is not a git url' => ['{"id":1,"full_name":"a/b","clone_url":"https://github.com/a/b","default_branch":"main"}'],
             'no default branch' => ['{"id":1,"full_name":"a/b","clone_url":"https://github.com/a/b.git"}'],
             'empty default branch' => ['{"id":1,"full_name":"a/b","clone_url":"https://github.com/a/b.git","default_branch":""}'],
         ];
@@ -506,12 +511,21 @@ class AddRepositoryTest extends TestCase
     }
 
     /** @param  array<string, mixed>  $overrides */
+    /**
+     * One "gh api repos/…" response.
+     *
+     * The clone URL follows the name unless a test overrides it explicitly,
+     * because GitHub's own do: a clone URL naming a different repository than
+     * the response it arrived in is malformed metadata, not a rename.
+     */
     private function metadata(array $overrides = []): string
     {
+        $name = $overrides['full_name'] ?? 'ironstarikov/factory';
+
         return (string) json_encode(array_merge([
             'id' => 987654321,
-            'full_name' => 'ironstarikov/factory',
-            'clone_url' => 'https://github.com/ironstarikov/factory.git',
+            'full_name' => $name,
+            'clone_url' => 'https://github.com/'.$name.'.git',
             'default_branch' => 'main',
             'private' => true,
         ], $overrides));
