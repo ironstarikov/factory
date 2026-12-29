@@ -17,7 +17,7 @@ This project is in the initial design and development stage. The first implement
 | Repository registry and credentials | **Implemented** |
 | Workspace source acquisition | **Implemented** |
 | Workspace development environments | **Implemented** |
-| Repository verification and onboarding | Not implemented |
+| Repository verification and onboarding | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -914,6 +914,22 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Distinguish every failure mode, preserve failed environments and their sanitised on-disk diagnostics for inspection, and never rebuild, retry or repair anything automatically.
 - Verify all of the above with automated tests that require no Docker, no Dev Container CLI, no GitHub access and no AI provider, and confirm it against real containers using the Factory's own repository.
 
+**Done — repository verification and onboarding:**
+
+- Verify a registered repository with `php artisan factory:repository:verify <id> [--enable]`, performing every external operation the Factory really needs rather than inferring any of them.
+- Acquire the registered default branch, and resolve and retain the exact source commit, through the existing Workspace Manager.
+- Publish the workspace's own unique `factory/{workspace-id}` branch to the remote with the repository's stored PAT — an explicit refspec, a conditional ref update that refuses to overwrite an existing remote branch, no commit created and no file modified — before any repository-owned lifecycle script runs.
+- Read the remote back, require it to hold the exact commit published, then delete the branch conditionally on it still pointing there, and confirm its removal.
+- Report an ambiguous remote outcome with the branch and expected commit for manual investigation, retrying nothing and never deleting a branch the Factory cannot prove it published.
+- Verify read access to pull requests with the existing GitHub integration, treating an empty collection as success, and never creating, updating, closing or merging one.
+- Provision the repository's own development environment and complete the existing readiness checks, reusing the Dev Container contract, provisioning and readiness logic unchanged.
+- Release the environment and remove the temporary verification workspace, refusing to record success while any resource remains, and running no global Docker cleanup.
+- Record `verified_at` and `verified_commit` only after every mandatory operation including cleanup, only if the registration has not changed meanwhile, and never overwrite a previous success with a failure.
+- Enable a repository only with `--enable`, only after the current verification succeeded, and never on historical evidence; `php artisan factory:repository:disable <id>` withdraws it while keeping its identity, credential and verification history.
+- Distinguish all ten failure stages, preserve failed workspaces, containers and diagnostics for inspection, never disable an enabled repository on failure, and sanitise every message.
+- Extend `php artisan factory:repository:list` with the enabled state, the last successful verification and the verified commit, entirely from persisted data.
+- Verify all of the above with automated tests that need no live GitHub credentials, no Docker and no AI provider, performing the real pushes, ref leases and branch deletions against a local fixture remote.
+
 **Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `qualified`. The execution entry point receives work and records that it did; it performs none of it.
 
 ## What we are not building yet
@@ -930,6 +946,8 @@ The following are not current requirements:
 - A container runtime abstraction, a custom container orchestration framework, a Docker Compose orchestrator, a Kubernetes integration, a container pool or a custom environment definition format. The Factory runs the standard Dev Container CLI against Docker, and the Development Containers Specification is the only supported environment definition.
 - Workspace database persistence, a workspace lifecycle state machine, automatic workspace recovery or scheduled container cleanup. A prepared workspace is a plain object, and releasing an environment is an explicit operator decision.
 - A credential entity, a credential provider framework, an external secrets manager or custom cryptography. A credential is a column on a repository.
+- A generic verification framework, a pluggable check registry, a verification history table, a repository health score or a repository status enum. Verification is a fixed sequence of the operations the Factory actually performs, and its result is two columns.
+- Scheduled verification, repository health monitoring, automatic disabling, automatic credential renewal or repository metadata synchronisation. Re-verification is an administrator's decision; see [Verification is a point-in-time statement](#verification-is-a-point-in-time-statement).
 - A comprehensive API, administration dashboard or custom development platform.
 - Automatic deployment of changes to the running Factory.
 - Automatic recovery: scheduled recovery commands, periodic scans for expired claims, re-ingestion of abandoned requests or redispatch of failed work. Recovery beyond Laravel's bounded retries is an explicit operator decision; see [Manual recovery](#manual-recovery).
@@ -1140,8 +1158,9 @@ reviews, required checks, rulesets and organisational policy all continue to
 apply, and a token cannot exceed what its grantor may do.
 
 Registration itself only needs *Metadata: Read*. A token that can register is
-therefore not necessarily a token that can work — see
-[Registration, verification and enabling](#registration-verification-and-enabling).
+therefore not necessarily a token that can work: establishing that is what
+[repository verification](#repository-verification-and-onboarding) is for, and
+it exercises every permission above except *Pull requests: Write*.
 
 ### Replacing credentials
 
@@ -1163,6 +1182,14 @@ existing credential is kept**. Neither token is ever displayed. Nothing else
 about the repository changes: replacing a credential is not a verification and
 never enables, disables or re-synchronises anything.
 
+In particular, an earlier successful verification says nothing about a
+*replacement* credential. The old token cloned, pushed and read pull requests;
+the new one has only been shown to read metadata for the same repository.
+**Re-verify after replacing a credential** —
+`php artisan factory:repository:verify <id>` — and the stored verification
+record keeps describing the credential it was actually obtained with until you
+do.
+
 ### Listing the registry
 
 ```sh
@@ -1170,11 +1197,16 @@ php artisan factory:repository:list
 ```
 
 Prints the internal ID, canonical name, default branch, whether a credential is
-configured, whether the repository is enabled, and when it was registered.
+configured, whether the repository is enabled, when it was registered, when it
+last passed verification, and the commit it was verified at (abbreviated the
+way Git abbreviates an object name; `factory:repository:verify` prints it in
+full).
 
 It reads persisted data and nothing else: no GitHub call, no credential
-validation, not even a decryption. Whether a stored token still works costs an
-API call and belongs to verification. Nothing about a credential is printed —
+validation, not even a decryption, and **no implicit re-verification** — that
+would cost a clone, a push and a container build to print a table. The
+verification columns are history: what was true when the repository last
+passed, not a statement about now. Nothing about a credential is printed —
 not the token, not a prefix, not a fingerprint, not a length.
 
 ### Encrypted credential storage
@@ -1214,24 +1246,25 @@ Three different things, in order:
 
 1. **Registration** records a repository and a credential, and proves exactly
    one thing: that the token can read the repository's metadata.
-2. **Verification** — not implemented — establishes whether the Factory can
-   actually work with the repository: clone it, build its dev container, run
-   its checks, and publish to it.
-3. **Enabling** — not implemented — makes a verified repository available for
-   Factory work.
+2. **Verification** establishes whether the Factory can actually work with the
+   repository: clone it, publish its own branch to it, read its pull requests,
+   and build and use the development environment it declares.
+3. **Enabling** makes a verified repository available for Factory work, and
+   happens only when an administrator explicitly asks for it, on the strength
+   of a verification that has just succeeded.
+
+A newly registered repository is therefore always disabled. **Successful
+registration is not proof of cloning, pushing or merging permissions**: a token
+with only *Metadata: Read* registers perfectly well and can do nothing else,
+and so does a token whose write permissions a ruleset or an organisational
+policy overrides.
 
 Workspace preparation sits between the first two: the Workspace Manager can
 clone **and fully provision** a registered-but-disabled repository, which is
-exactly what verification will need, and succeeding at it enables nothing. See
+exactly what verification uses, and succeeding at it enables nothing. See
+[Repository verification and onboarding](#repository-verification-and-onboarding),
 [Workspace management](#workspace-management) and [Workspace development
 environments](#workspace-development-environments).
-
-A registered repository is therefore always disabled, and stays disabled in
-this milestone. **Successful registration is not proof of cloning, pushing or
-merging permissions.** A token with only *Metadata: Read* registers perfectly
-well and can do nothing else; so does a token whose write permissions a
-repository ruleset or an organisational policy overrides. Until verification
-exists, the only way to know is to try the operation.
 
 ### Why global GitHub authentication is not required
 
@@ -1246,6 +1279,252 @@ That is why `gh auth login` is no longer part of host readiness, and why
 executable, but it does not need an identity of its own. One host can therefore
 serve repositories belonging to different owners, with different credentials,
 without a shared account that can reach all of them.
+
+## Repository verification and onboarding
+
+Registration establishes that the Factory can *reach* a repository.
+Verification establishes that it can *work* on it, by doing the things working
+on it requires. Onboarding is the two of them, plus an explicit decision to
+enable.
+
+### Registration versus verification
+
+| | Registration | Verification |
+| --- | --- | --- |
+| Command | `factory:repository:add owner/repository` | `factory:repository:verify <id>` |
+| Proves | A token can read the repository's metadata | The Factory can acquire, publish to, read pull requests on, and build the repository |
+| Costs | One GitHub API call | A clone, a push, a container build, and their cleanup |
+| Writes to GitHub | Nothing | One temporary branch, created and deleted |
+| Records | The registration | `verified_at` and `verified_commit` |
+| Enables anything | Never | Only with `--enable`, and only on success |
+
+Both are administrative and Artisan-only. The HTTP intake API and the incoming
+work queue can neither register nor verify a repository: an ordinary Factory
+Request is work to be done, not an authorisation to grant.
+
+### The onboarding workflow
+
+```sh
+# 1. Register the repository and its own PAT.
+php artisan factory:repository:add ironstarikov/factory
+
+# 2. Verify it. Nothing is enabled, and the result is recorded on success.
+php artisan factory:repository:verify 01JF8Z4K3M7Q0X9V2T6B5N1C4D
+
+# 3. Verify it again and enable it in the same run, when you are satisfied.
+php artisan factory:repository:verify 01JF8Z4K3M7Q0X9V2T6B5N1C4D --enable
+
+# 4. Read the registry back at any time.
+php artisan factory:repository:list
+
+# 5. Withdraw it from Factory work, keeping everything else.
+php artisan factory:repository:disable 01JF8Z4K3M7Q0X9V2T6B5N1C4D
+```
+
+The repository is identified by its **internal** ID throughout —
+`factory:repository:list` prints it.
+
+### What verification actually does
+
+In this order, against the registered default branch:
+
+1. **Source acquisition.** The Workspace Manager confirms the repository's
+   GitHub identity, clones it into a temporary workspace with its own
+   credential, resolves the default branch to an exact commit, and creates the
+   workspace's unique `factory/{workspace-id}` working branch there.
+2. **Remote branch publishing.** That branch — and only that branch — is pushed
+   to the remote, as an explicit refspec with a conditional ref update that
+   requires the remote branch *not to exist*.
+3. **Remote branch verification.** The remote is read back, and must report the
+   branch at exactly the commit that was published.
+4. **Remote branch cleanup.** The branch is deleted again, conditional on it
+   still pointing at that exact commit, and its removal is confirmed.
+5. **Pull request access.** One page of the repository's pull requests is read
+   with the registered credential. An empty collection is a success.
+6. **Development environment provisioning.** The repository's own
+   `.devcontainer/devcontainer.json` is checked against the [Development
+   Environment Contract](#the-development-environment-contract), built, and
+   brought up with its own lifecycle hooks — the same operation
+   `factory:workspace:prepare` performs.
+7. **Workspace readiness.** The same technology-independent [readiness
+   checks](#readiness-verification) every prepared workspace passes.
+8. **Local resource cleanup.** The environment is released, and the temporary
+   verification workspace — checkout and directory — is removed.
+9. **Persistence.** Only then, and only if the registration has not changed
+   meanwhile, are `verified_at` and `verified_commit` recorded.
+
+Publishing happens *before* anything the repository owns is executed: a
+repository the Factory may not write to cannot be worked on at all, and
+establishing that costs seconds rather than the half hour a container build
+may take.
+
+No AI is involved at any point, and nothing here runs the repository's tests.
+
+### Required GitHub PAT permissions
+
+Use a **fine-grained personal access token**, scoped to the one repository:
+
+| Permission | Access | Needed for | Exercised by verification |
+| --- | --- | --- | --- |
+| Metadata | Read | Registration, and the identity check before every clone | Yes |
+| Contents | Read and write | Cloning, fetching, and creating and deleting the Factory's working branches | Yes — a real push and a real delete |
+| Pull requests | Read and write | Reading pull requests now; creating, updating and merging them in future strategies | **Read only** |
+
+Verification never creates, updates, closes or merges a pull request, so
+*Pull requests: Write* is **not** exercised. Grant it anyway: it is what the
+Factory's eventual output needs, and the first time it is used must not be the
+first time anyone finds out it was missing.
+
+A successful branch push is not evidence of pull request write permission —
+they are separate GitHub permissions — and the Factory never infers one from
+the other. Whether a given pull request may be merged at all remains a decision
+for the strategy that owns it, subject to branch protection, required reviews,
+required checks, rulesets and organisational policy.
+
+### The temporary remote branch, and its side effects
+
+Verification **creates and deletes a branch on your GitHub repository**. This
+is disclosed by the command before it runs, because it is a visible event on
+somebody's repository:
+
+- The branch is `factory/{workspace-id}`, named after a generated ULID. It
+  collides with nothing and names nothing a human chose.
+- It is pushed at the exact commit the default branch already points at. **No
+  commit is created, no file is modified**, and nothing is pushed in order to
+  have something to test with.
+- Repository automation may react. GitHub Actions workflows triggered by
+  `create`, `delete` or a `push` to `**`, webhooks, branch notifications and
+  CI integrations can all fire on the creation and on the deletion.
+- **The default branch is never pushed to**, and no other branch, tag or ref
+  is ever part of the push. The Workspace Manager will only publish a branch it
+  derived from a workspace identifier.
+
+Both remote updates are conditional, expressed as Git ref leases rather than as
+a check followed by an unconditional write:
+
+- **Creation** requires the remote branch to be absent. An existing branch of
+  that name is refused — never fast-forwarded, never forced.
+- **Deletion** requires the remote branch to still point at the exact commit
+  verification published. If anything has written to it in the meantime, the
+  deletion is refused and the branch is left alone.
+
+Nothing is retried. If a remote operation's outcome cannot be established — a
+push that failed after the remote accepted the ref, say — verification stops
+and reports the branch name and the expected commit so you can investigate it
+by hand. The Factory never deletes a remote branch it cannot prove it published.
+
+### The Development Environment Contract
+
+Verification does not know what any repository is written in. The repository
+declares its own environment in `.devcontainer/devcontainer.json`, and the
+Factory builds it through the standard Dev Container CLI — see [The Development
+Environment Contract](#the-development-environment-contract) for what that
+definition must and must not contain.
+
+The Factory installs no dependencies, detects no languages, configures no
+services and runs no application-specific setup of its own. If a repository
+needs something, its definition's lifecycle hooks are where that belongs.
+
+**Verification does not require the application to work.** Its tests may fail,
+its build may be broken, its features may be half-finished: the Factory exists
+to work on defective software, and readiness is about the environment, not the
+code in it.
+
+### Enabling and disabling
+
+```sh
+php artisan factory:repository:verify <id> --enable
+php artisan factory:repository:disable <id>
+```
+
+`--enable` enables the repository **only after the verification in that same
+run has succeeded in full**, cleanup included. A repository is never enabled on
+the strength of a historical verification, and a failed verification never
+enables anything.
+
+`factory:repository:disable` sets one flag. It keeps the repository's identity,
+its credential and its verification history; it revokes nothing, deletes
+nothing, and stops nothing that is already running — existing workspaces and
+containers are untouched, and work in flight is not cancelled. Repeating it is
+safe. Enforcing availability when work is admitted belongs to the request
+pipeline, which is the only place with a request to refuse.
+
+A failed verification **never disables an already enabled repository**.
+
+### What a successful verification records
+
+| Field | Meaning |
+| --- | --- |
+| `verified_at` | When the last fully successful verification was recorded — after cleanup, not before. |
+| `verified_commit` | The exact commit that was acquired, published and built. |
+
+Both are null for every repository that has never passed. A failed verification
+writes neither, so **a previous success is never overwritten by a later
+failure**, and `factory:repository:list` shows both alongside the enabled state,
+entirely from persisted data.
+
+There is no verification history table, no health score and no repository
+status enum. A repository was verified at one revision, or it was not.
+
+### Verification is a point-in-time statement
+
+A successful verification applies to the repository identity, the credential
+and the source revision that were actually used. It is **not a permanent
+guarantee of future compatibility**: the next commit may remove the dev
+container definition, break a lifecycle hook or introduce a dependency that no
+longer installs.
+
+Re-verify after:
+
+- **Replacing a credential.** `factory:repository:credentials` validates the
+  replacement against the same GitHub repository and nothing more. Historical
+  verification says nothing about whether a *replacement* token may clone, push
+  or read pull requests.
+- **A change to the repository's development environment**, its Dockerfile, its
+  features or its lifecycle hooks.
+- **A change to branch protection, rulesets or organisational policy**, any of
+  which can withdraw write access a token nominally has.
+- **Any change to the registration itself.**
+
+If the registration changes *while* a verification is running — a credential
+replaced, metadata corrected — the result is discarded rather than recorded,
+and the repository is not enabled. Nothing is re-run automatically. There is no
+scheduled verification, no health monitoring and no automatic disabling.
+
+### When verification fails
+
+The command exits non-zero and names the stage that failed:
+
+| Stage | Means |
+| --- | --- |
+| Repository access | GitHub refused the credential, or the registered identity no longer matches. |
+| Source acquisition | The clone, the reference resolution or the working branch failed. |
+| Remote branch publishing | The push was refused, or its outcome could not be established. |
+| Remote branch verification | The remote does not hold what was published. |
+| Remote branch cleanup | The temporary branch could not be deleted, or moved under the Factory. |
+| Pull request access | The credential cannot read pull requests. |
+| Development environment provisioning | The repository's own definition, build or lifecycle hooks failed. |
+| Workspace readiness | The environment came up but is not usable. |
+| Local resource cleanup | A container, network or volume could not be released, or the workspace could not be removed. |
+| Verification persistence | The registration changed during verification, so nothing was recorded. |
+
+What a failure leaves behind, deliberately:
+
+- **The workspace, the checkout and the container are preserved** and reported
+  by path and identifier. They are the evidence of why it failed. Release the
+  container with `php artisan factory:workspace:release <workspace-id>`, read
+  the retained provisioning diagnostics the report points at, and delete the
+  workspace directory yourself when you are done with it — see [Failure
+  inspection](#failure-inspection).
+- **A remote branch that may still exist is reported** with its expected
+  commit, for manual investigation. Nothing retries the deletion.
+- **Resources that could not be released are listed** by exact identifier, and
+  the verification is not recorded as successful. No global Docker pruning is
+  ever run, and nothing is removed on the strength of its name.
+
+Nothing is retried, repaired or scheduled for recovery, and no credential, Git
+output, `gh` output or container output reaches the terminal: every message an
+administrator reads is written by the Factory.
 
 ## Workspace management
 
@@ -1466,9 +1745,17 @@ grep -ri 'github_pat_\|ghp_\|credential' .git/config    # no matches
 
 ### Removing a workspace
 
-Nothing removes workspaces. There is no automatic cleanup, no retention policy
-and no scheduled sweep, in this milestone or in failure handling — so a host
-that allocates workspaces will fill up, and pruning them is the operator's job.
+Nothing removes workspaces on its own. There is no automatic cleanup, no
+retention policy and no scheduled sweep, in this milestone or in failure
+handling — so a host that allocates workspaces will fill up, and pruning them
+is the operator's job.
+
+The one exception is the temporary workspace
+[repository verification](#repository-verification-and-onboarding) creates for
+itself: it is an administrative workspace that nothing refers to afterwards, so
+verification removes it — by workspace identifier, under the configured root,
+and only on the success path. A verification that failed keeps its workspace
+exactly where it is.
 
 **Make sure nothing is using it first.** Once you are sure no process has it
 open, a workspace is just a directory:

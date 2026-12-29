@@ -67,6 +67,68 @@ class GitHub
     }
 
     /**
+     * Confirm that a credential may read a repository's pull requests.
+     *
+     * Verification asks this because the Factory's eventual output is a pull
+     * request, and a credential that cannot so much as list them will not be
+     * able to open one. One page of one item is requested: the question is
+     * whether the collection can be read at all, not what is in it.
+     *
+     * **An empty collection is a success.** A repository with no open or
+     * closed pull requests is perfectly ordinary, and reading zero of them is
+     * proof of read access all the same.
+     *
+     * It establishes *read* access and nothing else. Creating, updating and
+     * merging pull requests are separate GitHub permissions, they are not
+     * exercised here — verification never creates a pull request — and they
+     * cannot be inferred from this call or from a successful branch push.
+     *
+     * @param  string  $repository  An "owner/repository" name.
+     * @param  string  $token  The GitHub PAT to authenticate this one call.
+     * @return int How many pull requests the first page carried: 0 or 1.
+     *
+     * @throws GitHubException
+     */
+    public function pullRequests(string $repository, string $token): int
+    {
+        if (! self::isRepositoryName($repository)) {
+            throw GitHubException::invalidRepositoryName();
+        }
+
+        if (trim($token) === '') {
+            throw GitHubException::missingCredentials();
+        }
+
+        try {
+            $result = Process::env($this->environment($token))
+                ->timeout($this->timeout())
+                ->run([
+                    'gh', 'api', '-H', 'Accept: application/vnd.github+json',
+                    'repos/'.$repository.'/pulls?state=all&per_page=1',
+                ]);
+        } catch (ProcessTimedOutException) {
+            throw GitHubException::timedOut($this->timeout());
+        } catch (Throwable) {
+            throw GitHubException::cliMissing();
+        }
+
+        if (! $result->successful()) {
+            throw $this->explain($repository, $result->output().$result->errorOutput(), $result->exitCode(), 'Pull requests: Read');
+        }
+
+        $decoded = json_decode($result->output(), true);
+
+        // A list, possibly empty. Anything else — an object, a string, a
+        // fragment of HTML from a proxy — is not a pull request collection,
+        // and read access has not been established by receiving it.
+        if (! is_array($decoded) || ! array_is_list($decoded)) {
+            throw GitHubException::malformedPullRequests($repository);
+        }
+
+        return count($decoded);
+    }
+
+    /**
      * Whether a string is a well-formed "owner/repository" name.
      *
      * Validation is not a security control here — arguments are passed as an
@@ -140,15 +202,19 @@ class GitHub
      * never shown, logged or attached to the exception: "gh" echoes the
      * request it made, and the token travelled with it.
      */
-    private function explain(string $repository, string $output, ?int $exitCode): GitHubException
-    {
+    private function explain(
+        string $repository,
+        string $output,
+        ?int $exitCode,
+        string $permission = 'Metadata: Read',
+    ): GitHubException {
         // The HTTP status comes first, deliberately. A shell reports an
         // unknown command with "command not found", and GitHub reports an
         // unreachable repository as "Not Found": the two are not the same
         // diagnosis, and only one of them is about the host.
         return match (true) {
             preg_match('/HTTP 401|Bad credentials/i', $output) === 1 => GitHubException::invalidCredentials($repository),
-            preg_match('/HTTP 403/i', $output) === 1 => GitHubException::forbidden($repository),
+            preg_match('/HTTP 403/i', $output) === 1 => GitHubException::forbidden($repository, $permission),
             preg_match('/HTTP 404/i', $output) === 1 => GitHubException::notFound($repository),
             $exitCode === 127 => GitHubException::cliMissing(),
             preg_match('/command not found|No such file or directory/i', $output) === 1 => GitHubException::cliMissing(),

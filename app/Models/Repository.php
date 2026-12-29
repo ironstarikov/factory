@@ -22,7 +22,7 @@ use Illuminate\Database\Eloquent\Model;
  * actually be cloned, built and published to is established by repository
  * verification, which enables it.
  */
-#[Fillable(['github_id', 'name', 'clone_url', 'default_branch', 'access_token', 'enabled'])]
+#[Fillable(['github_id', 'name', 'clone_url', 'default_branch', 'access_token', 'enabled', 'verified_at', 'verified_commit'])]
 class Repository extends Model
 {
     /** @use HasFactory<RepositoryFactory> */
@@ -42,6 +42,7 @@ class Repository extends Model
             'github_id' => 'integer',
             'access_token' => 'encrypted',
             'enabled' => 'boolean',
+            'verified_at' => 'datetime',
         ];
     }
 
@@ -54,6 +55,12 @@ class Repository extends Model
     public function hasCredentials(): bool
     {
         return filled($this->getRawOriginal('access_token'));
+    }
+
+    /** Whether this repository has ever passed verification in full. */
+    public function hasBeenVerified(): bool
+    {
+        return $this->verified_at !== null;
     }
 
     /** The stored credential, decrypted, for use in a subprocess environment. */

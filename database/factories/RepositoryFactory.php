@@ -35,6 +35,20 @@ class RepositoryFactory extends Factory
         return $this->state(fn () => ['enabled' => true]);
     }
 
+    /**
+     * A repository that has passed verification before, at a known commit.
+     *
+     * Used by the tests that assert a *failed* verification leaves earlier
+     * verification information exactly as it was.
+     */
+    public function verified(string $commit = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678', ?string $at = null): static
+    {
+        return $this->state(fn () => [
+            'verified_at' => $at ?? '2026-12-01 09:00:00',
+            'verified_commit' => $commit,
+        ]);
+    }
+
     public function withoutCredentials(): static
     {
         return $this->state(fn () => ['access_token' => null]);

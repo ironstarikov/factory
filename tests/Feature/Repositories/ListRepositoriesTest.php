@@ -66,6 +66,33 @@ class ListRepositoriesTest extends TestCase
             ->assertSuccessful();
     }
 
+    public function test_verification_metadata_is_listed_from_persisted_data_alone(): void
+    {
+        Repository::factory()->enabled()->verified()->create(['name' => 'ironstarikov/factory']);
+
+        $this->artisan('factory:repository:list')
+            ->expectsOutputToContain('Verified')
+            ->expectsOutputToContain('2026-12-01 09:00:00')
+            // The commit, abbreviated the way Git abbreviates an object name.
+            ->expectsOutputToContain('a1b2c3d4e5f6')
+            ->assertSuccessful();
+
+        Process::assertNothingRan();
+    }
+
+    public function test_a_repository_that_has_never_been_verified_says_so(): void
+    {
+        Repository::factory()->create(['name' => 'ironstarikov/pending']);
+
+        $this->artisan('factory:repository:list')
+            ->expectsOutputToContain('never')
+            ->assertSuccessful();
+
+        // Listing never re-verifies: that would cost a clone, a push and a
+        // container build to print a table.
+        Process::assertNothingRan();
+    }
+
     public function test_a_repository_without_a_stored_credential_is_reported_as_such(): void
     {
         Repository::factory()->withoutCredentials()->create(['name' => 'ironstarikov/no-token']);

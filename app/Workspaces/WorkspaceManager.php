@@ -97,7 +97,15 @@ class WorkspaceManager
     {
         // Everything that can be settled without touching the filesystem is
         // settled first, so a bad request never leaves a workspace behind.
-        $this->confirmIdentity($repository);
+        try {
+            $this->confirmIdentity($repository);
+        } catch (WorkspaceException $e) {
+            // Reaching the repository at all is its own stage: a credential
+            // GitHub rejects and a repository that will not clone are
+            // different diagnoses for whoever reads the failure.
+            throw $e->during('repository-access');
+        }
+
         $reference = $this->requestedReference($repository, $reference);
 
         [$id, $path] = $this->allocate();
@@ -115,7 +123,7 @@ class WorkspaceManager
             // The workspace is kept exactly as it is. Reporting where it is, is
             // the whole of the recovery story: nothing is deleted, repaired,
             // retried or scheduled for cleanup.
-            throw $e->inWorkspace($id, $path);
+            throw $e->during('source-acquisition')->inWorkspace($id, $path, $repositoryPath ?? null);
         }
 
         return new Workspace(
@@ -210,6 +218,325 @@ class WorkspaceManager
     public function diagnosticsPath(): ?string
     {
         return $this->devContainers->diagnosticsPath();
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Publishing the working branch
+    |--------------------------------------------------------------------------
+    |
+    | The minimum needed to establish that the Factory may write to a
+    | repository: push the one branch a workspace already owns, read the remote
+    | back, and delete it again. Nothing else is ever pushed — not the default
+    | branch, not a tag, not a branch some caller named — and nothing is
+    | committed, amended or modified in order to have something to push.
+    |
+    | Every remote update here is conditional. Creation requires that the
+    | remote branch does not exist; deletion requires that it still points at
+    | the exact commit this Factory published. Both are expressed as Git ref
+    | leases rather than as a check followed by an unconditional write, because
+    | only the lease is decided by the remote at the moment it writes.
+    |
+    */
+
+    /**
+     * Publish a workspace's own working branch to the registered repository.
+     *
+     * Creation only: the lease is an empty expected value, which Git requires
+     * the remote ref to be absent for. A branch of that name that already
+     * exists is a refusal, never a fast-forward and never a force.
+     *
+     * @throws WorkspaceException
+     */
+    public function publish(Repository $repository, Workspace $workspace): void
+    {
+        $branch = $this->factoryBranch($workspace);
+        $ref = 'refs/heads/'.$branch;
+
+        // The branch is pushed at whatever it points at now, so what it points
+        // at now has to be the commit this workspace was prepared at.
+        if ($this->revParse($workspace->repositoryPath, $ref) !== $workspace->commit) {
+            throw WorkspaceException::branchNotAtCommit($branch);
+        }
+
+        $result = $this->run(
+            [
+                '-C', $workspace->repositoryPath,
+                'push',
+                // All or nothing, and no repository-owned hook may run.
+                '--atomic',
+                '--no-verify',
+                '--porcelain',
+                // An empty expected value: the remote ref must not exist.
+                '--force-with-lease='.$ref.':',
+                // An explicit, fully qualified refspec. Nothing is inferred
+                // from the current branch, from push.default or from a
+                // configured upstream, and no other ref is in the push.
+                '--', 'origin', $ref.':'.$ref,
+            ],
+            $repository->accessToken(),
+            'Publishing the working branch',
+        );
+
+        if ($result->successful()) {
+            return;
+        }
+
+        // A failed push is not evidence that nothing was published, so the
+        // remote is asked. Output is never read for this: Git prints the URL
+        // it pushed to and the helper it asked.
+        $published = $this->remoteCommit($repository, $workspace, $branch);
+
+        throw match (true) {
+            // Nothing is there: the remote refused the creation outright.
+            $published === null => WorkspaceException::publishRejected($branch),
+            // A branch of that name is there, holding something else. The
+            // lease refused it, nothing was overwritten, and it is not the
+            // Factory's to clean up.
+            $published !== $workspace->commit => WorkspaceException::publishRejected($branch),
+            // It is there, at exactly what was being pushed, and the push
+            // nonetheless failed. Whether this Factory put it there cannot be
+            // established, so it is reported rather than deleted.
+            default => WorkspaceException::publishUncertain($branch, $workspace->commit),
+        };
+    }
+
+    /**
+     * Confirm that the remote branch exists and is the commit that was
+     * published.
+     *
+     * A push that reported success is not proof that the remote holds what was
+     * meant to reach it, and the commit is read back before anything downstream
+     * treats publishing as established.
+     *
+     * @return string The commit the remote branch points at.
+     *
+     * @throws WorkspaceException
+     */
+    public function confirmPublished(Repository $repository, Workspace $workspace): string
+    {
+        $branch = $this->factoryBranch($workspace);
+        $published = $this->remoteCommit($repository, $workspace, $branch);
+
+        if ($published === null) {
+            throw WorkspaceException::publishedBranchMissing($branch);
+        }
+
+        if ($published !== $workspace->commit) {
+            throw WorkspaceException::publishedBranchMismatch($branch, $workspace->commit, $published);
+        }
+
+        return $published;
+    }
+
+    /**
+     * Delete the published branch again, if and only if it is still ours.
+     *
+     * The lease names the exact commit this Factory published. If anything has
+     * written to that branch in the meantime the deletion is refused by the
+     * remote rather than by a check here, so there is no window between
+     * deciding and deleting.
+     *
+     * @param  string  $commit  The commit publishing established on the remote.
+     *
+     * @throws WorkspaceException
+     */
+    public function unpublish(Repository $repository, Workspace $workspace, string $commit): void
+    {
+        $branch = $this->factoryBranch($workspace);
+        $ref = 'refs/heads/'.$branch;
+
+        $result = $this->run(
+            [
+                '-C', $workspace->repositoryPath,
+                'push',
+                '--atomic',
+                '--no-verify',
+                '--porcelain',
+                // Delete only while the remote ref is still exactly this.
+                '--force-with-lease='.$ref.':'.$commit,
+                '--', 'origin', ':'.$ref,
+            ],
+            $repository->accessToken(),
+            'Deleting the temporary remote branch',
+        );
+
+        if (! $result->successful()) {
+            $remaining = $this->remoteCommit($repository, $workspace, $branch);
+
+            throw match (true) {
+                $remaining === null => WorkspaceException::remoteBranchRemains($branch, $commit),
+                $remaining !== $commit => WorkspaceException::remoteBranchMoved($branch, $commit),
+                default => WorkspaceException::remoteBranchRemains($branch, $commit),
+            };
+        }
+
+        $this->confirmUnpublished($repository, $workspace, $commit);
+    }
+
+    /**
+     * Confirm that the temporary remote branch is gone.
+     *
+     * Asked again at cleanup, and deliberately not taken on trust from the
+     * deletion: a verification that leaves a branch on someone's repository
+     * has not cleaned up after itself, whatever the push reported.
+     *
+     * @throws WorkspaceException
+     */
+    public function confirmUnpublished(Repository $repository, Workspace $workspace, string $commit): void
+    {
+        $branch = $this->factoryBranch($workspace);
+        $remaining = $this->remoteCommit($repository, $workspace, $branch);
+
+        if ($remaining !== null) {
+            throw $remaining === $commit
+                ? WorkspaceException::remoteBranchRemains($branch, $commit)
+                : WorkspaceException::remoteBranchMoved($branch, $commit);
+        }
+    }
+
+    /**
+     * What the remote says one branch points at, or null if it has no such
+     * branch.
+     *
+     * @throws WorkspaceException
+     */
+    private function remoteCommit(Repository $repository, Workspace $workspace, string $branch): ?string
+    {
+        $ref = 'refs/heads/'.$branch;
+
+        $result = $this->run(
+            ['-C', $workspace->repositoryPath, 'ls-remote', '--heads', '--', 'origin', $ref],
+            $repository->accessToken(),
+            'Reading the remote branch',
+        );
+
+        if (! $result->successful()) {
+            throw WorkspaceException::remoteNotReadable($branch);
+        }
+
+        foreach (preg_split('/\R/', trim($result->output())) ?: [] as $line) {
+            [$commit, $name] = array_pad(preg_split('/\s+/', trim($line), 2) ?: [], 2, '');
+
+            if ($name === $ref && preg_match('/^[0-9a-f]{40}$/', (string) $commit) === 1) {
+                return $commit;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The one branch of a workspace that may ever reach a remote.
+     *
+     * Derived from the workspace identifier, never taken from a caller. It is
+     * re-derived rather than read off the Workspace so that no object handed
+     * in from anywhere can nominate a branch — a default branch above all — as
+     * the thing to push or delete.
+     *
+     * @throws WorkspaceException
+     */
+    private function factoryBranch(Workspace $workspace): string
+    {
+        if (! Workspace::isWorkspaceId($workspace->id)
+            || $workspace->branch !== Workspace::branchName($workspace->id)) {
+            throw WorkspaceException::notAFactoryBranch($workspace->branch);
+        }
+
+        return $workspace->branch;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Removing a workspace
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Delete one workspace directory and everything inside it.
+     *
+     * The counterpart of allocation, and the only thing in the Factory that
+     * deletes a checkout. It exists for temporary administrative workspaces —
+     * the ones repository verification creates and must not leave behind — and
+     * it is addressed by workspace identifier for the same reason release is:
+     * the identifier resolves to exactly one path under the configured root,
+     * and no host path from a caller is accepted in its place.
+     *
+     * It removes a *checkout*, not an environment. Releasing the development
+     * environment first is the caller's business; this never stops a container
+     * and never touches Docker.
+     *
+     * @throws WorkspaceException
+     */
+    public function discard(Workspace|string $workspace): void
+    {
+        $id = $workspace instanceof Workspace ? $workspace->id : $workspace;
+
+        if (! Workspace::isWorkspaceId($id)) {
+            throw WorkspaceException::unknownWorkspace($id);
+        }
+
+        $root = Workspace::root();
+        $path = $root.DIRECTORY_SEPARATOR.$id;
+
+        if (! is_dir($path)) {
+            throw WorkspaceException::unknownWorkspace($id);
+        }
+
+        // The path is built from the root and a validated ULID, so this holds
+        // by construction. It is asserted because the consequence of it not
+        // holding is a recursive deletion somewhere else entirely.
+        $resolved = realpath($path);
+
+        if ($resolved === false || dirname($resolved) !== $root || basename($resolved) !== $id) {
+            throw WorkspaceException::workspaceNotRemovable('it does not resolve to a directory directly under the workspace root');
+        }
+
+        if (is_link($path)) {
+            throw WorkspaceException::workspaceNotRemovable('it is a symbolic link, not a workspace directory');
+        }
+
+        $this->removeTree($resolved);
+
+        if (file_exists($path)) {
+            throw WorkspaceException::workspaceNotRemoved($path);
+        }
+    }
+
+    /**
+     * Remove a directory tree, depth first, without following symbolic links.
+     *
+     * A link is unlinked, never descended into: a checkout may contain
+     * whatever its repository put there, and a link pointing out of the
+     * workspace must not become a deletion outside it.
+     */
+    private function removeTree(string $path): void
+    {
+        foreach (scandir($path) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+
+            $child = $path.DIRECTORY_SEPARATOR.$entry;
+
+            if (is_link($child) || ! is_dir($child)) {
+                if (! @unlink($child)) {
+                    // Git writes its objects read-only; the directory holding
+                    // them is what has to permit the removal.
+                    @chmod($path, 0o700);
+                    @unlink($child);
+                }
+
+                continue;
+            }
+
+            $this->removeTree($child);
+        }
+
+        if (! @rmdir($path)) {
+            @chmod($path, 0o700);
+            @rmdir($path);
+        }
     }
 
     /*

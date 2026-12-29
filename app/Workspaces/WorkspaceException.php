@@ -36,6 +36,18 @@ class WorkspaceException extends RuntimeException
     public ?string $diagnosticsPath = null;
 
     /**
+     * Which part of workspace preparation this failure happened in.
+     *
+     * A coarse label — "repository-access", "source-acquisition",
+     * "environment", "readiness", "release" — and deliberately not a taxonomy
+     * of every named constructor below. It exists because repository
+     * verification has to report *which stage* failed, and the alternative is
+     * reading sentences meant for humans. It is set once, by whichever
+     * operation was in progress, and never overwritten.
+     */
+    public ?string $phase = null;
+
+    /**
      * Record which allocated workspace the failure happened in.
      *
      * Failed workspaces are kept, so saying where one is is the difference
@@ -59,6 +71,19 @@ class WorkspaceException extends RuntimeException
     public function withContainer(?string $containerId): self
     {
         $this->containerId = $containerId;
+
+        return $this;
+    }
+
+    /**
+     * Record which part of preparation was in progress, unless one is known.
+     *
+     * First writer wins: the operation closest to the failure is the one that
+     * knows what it was doing, and an outer handler must not relabel it.
+     */
+    public function during(string $phase): self
+    {
+        $this->phase ??= $phase;
 
         return $this;
     }
@@ -456,6 +481,121 @@ class WorkspaceException extends RuntimeException
             'The development environment could not be released: %s. The source checkout, its working branch and every '
                 .'file in it are untouched.',
             $because,
+        ));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Publishing the working branch
+    |--------------------------------------------------------------------------
+    */
+
+    public static function notAFactoryBranch(string $branch): self
+    {
+        return new self(sprintf(
+            'Only a workspace\'s own Factory working branch may be published, and [%s] is not one. No other branch, '
+                .'and in particular no default branch, is ever pushed.',
+            $branch,
+        ));
+    }
+
+    public static function branchNotAtCommit(string $branch): self
+    {
+        return new self(sprintf(
+            'The working branch [%s] no longer points at the commit the workspace was prepared at, so nothing was '
+                .'published.',
+            $branch,
+        ));
+    }
+
+    public static function publishRejected(string $branch): self
+    {
+        return new self(sprintf(
+            'GitHub refused to create the remote branch [%s]. Either the registered credential may not write to this '
+                .'repository — it needs "Contents: Read and write" — or a ruleset or branch protection forbids it, or '
+                .'a branch of that name already exists on the remote. Nothing was forced, overwritten or retried.',
+            $branch,
+        ));
+    }
+
+    public static function publishUncertain(string $branch, string $commit): self
+    {
+        return new self(sprintf(
+            'The push of the temporary verification branch [%s] at commit %s did not complete cleanly, and the remote '
+                .'could not then be read to establish what happened. Check the remote for that branch and remove it '
+                .'yourself if it is there; nothing was retried.',
+            $branch,
+            $commit,
+        ));
+    }
+
+    public static function remoteNotReadable(string $branch): self
+    {
+        return new self(sprintf(
+            'The remote could not be queried for the branch [%s], so what is published there is unknown.',
+            $branch,
+        ));
+    }
+
+    public static function publishedBranchMissing(string $branch): self
+    {
+        return new self(sprintf(
+            'The push of [%s] reported success, but the remote has no such branch. Publishing is therefore not '
+                .'established.',
+            $branch,
+        ));
+    }
+
+    public static function publishedBranchMismatch(string $branch, string $expected, string $actual): self
+    {
+        return new self(sprintf(
+            'The remote branch [%s] points at %s, not at the %s this verification published. It was left exactly as '
+                .'it is: a branch the Factory cannot prove it created is never deleted.',
+            $branch,
+            $actual,
+            $expected,
+        ));
+    }
+
+    public static function remoteBranchRemains(string $branch, string $commit): self
+    {
+        return new self(sprintf(
+            'The temporary verification branch [%s], published at commit %s, could not be deleted and is still on the '
+                .'remote. Delete it yourself once you have established why — "git push origin --delete %s" with a '
+                .'credential that may write. Nothing was retried, and the verification was not recorded.',
+            $branch,
+            $commit,
+            $branch,
+        ));
+    }
+
+    public static function remoteBranchMoved(string $branch, string $commit): self
+    {
+        return new self(sprintf(
+            'The temporary verification branch [%s] no longer points at the commit %s this verification published, so '
+                .'it was deliberately not deleted: something else has written to it. Investigate it manually.',
+            $branch,
+            $commit,
+        ));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Removing a workspace
+    |--------------------------------------------------------------------------
+    */
+
+    public static function workspaceNotRemovable(string $because): self
+    {
+        return new self(sprintf('The workspace directory could not be removed: %s. Nothing was deleted.', $because));
+    }
+
+    public static function workspaceNotRemoved(string $path): self
+    {
+        return new self(sprintf(
+            'The workspace directory [%s] could not be removed in full, and what is left of it is still on disk. '
+                .'Check what holds it open and remove it yourself.',
+            $path,
         ));
     }
 

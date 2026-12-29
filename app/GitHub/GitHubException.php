@@ -45,11 +45,12 @@ class GitHubException extends RuntimeException
         ));
     }
 
-    public static function forbidden(string $repository): self
+    public static function forbidden(string $repository, string $permission = 'Metadata: Read'): self
     {
         return new self(sprintf(
-            'The supplied token may not read [%s]. Grant it "Metadata: Read" for that repository and try again.',
+            'The supplied token may not read [%s]. Grant it "%s" for that repository and try again.',
             $repository,
+            $permission,
         ));
     }
 
@@ -65,6 +66,15 @@ class GitHubException extends RuntimeException
     {
         return new self(sprintf(
             'Repository metadata for [%s] could not be retrieved from GitHub.',
+            $repository,
+        ));
+    }
+
+    public static function malformedPullRequests(string $repository): self
+    {
+        return new self(sprintf(
+            'GitHub returned something other than a pull request collection for [%s], so read access to its pull '
+                .'requests was not established.',
             $repository,
         ));
     }

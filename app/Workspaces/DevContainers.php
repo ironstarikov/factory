@@ -172,6 +172,20 @@ class DevContainers
             $container = $this->inspectContainer($workspace->id, $containerId);
             $this->confirmContainer($workspace, $container);
 
+            // Readiness is marked as its own stage: an environment that would
+            // not build and one that built and then came up unusable are
+            // different findings, and a caller that reports stages should not
+            // have to tell them apart by reading a sentence.
+            try {
+                $readiness = $this->verifyReadiness(
+                    $workspace,
+                    $configPath,
+                    $outcome['remoteWorkspaceFolder'],
+                );
+            } catch (WorkspaceException $e) {
+                throw $e->during('readiness');
+            }
+
             return new PreparedWorkspace(
                 workspace: $workspace,
                 containerId: $containerId,
@@ -180,11 +194,7 @@ class DevContainers
                 configPath: $configPath,
                 idLabels: $this->idLabels($workspace),
                 composeProject: self::composeProject($workspace->id),
-                readiness: $this->verifyReadiness(
-                    $workspace,
-                    $configPath,
-                    $outcome['remoteWorkspaceFolder'],
-                ),
+                readiness: $readiness,
             );
         } catch (WorkspaceException $e) {
             // Nothing is rebuilt, replaced or removed. The workspace and
@@ -192,6 +202,7 @@ class DevContainers
             // they are, and where to go and look is the whole of the recovery
             // story.
             throw $e
+                ->during('environment')
                 ->inWorkspace($workspace->id, $workspace->path, $workspace->repositoryPath)
                 ->withContainer($containerId)
                 ->withDiagnostics($this->diagnosticsPath);
@@ -974,7 +985,7 @@ class DevContainers
         try {
             return $this->releaseResources($workspaceId, $repositoryPath);
         } catch (WorkspaceException $e) {
-            throw $e->inWorkspace($workspaceId, $path, $repositoryPath);
+            throw $e->during('release')->inWorkspace($workspaceId, $path, $repositoryPath);
         }
     }
 
