@@ -19,7 +19,7 @@ This project is in the initial design and development stage. The first implement
 | Workspace development environments | **Implemented** |
 | Repository verification and onboarding | **Implemented** |
 | Factory Request targeting | **Implemented** |
-| Workspace preparation pipeline integration | Not implemented |
+| Workspace preparation pipeline integration | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -82,7 +82,7 @@ flowchart TD
     V -->|Cannot proceed| F[Failed or human intervention]
 ```
 
-Transport validation and repository admission sit before the lifecycle, not inside it: an envelope the Factory cannot understand, and a repository it will not work on, are both refused before anything is recorded. Only phase 0 and the intake that precedes it are built; phases 1 to 4 are unimplemented. A qualified request is handed to an execution entry point that records receipt and stops — the arrow from `0. Qualify` to `1. Plan` is where the implemented pipeline ends.
+Transport validation and repository admission sit before the lifecycle, not inside it: an envelope the Factory cannot understand, and a repository it will not work on, are both refused before anything is recorded. Phase 0, the intake that precedes it, and the workspace preparation that follows it are built; phases 1 to 4 are unimplemented. A qualified request is claimed by execution, acquires a complete development environment, and stops there — the arrow from `0. Qualify` to `1. Plan` is where the implemented pipeline ends, and having an environment is not the same as having a plan.
 
 | Phase | Responsibility |
 | --- | --- |
@@ -288,7 +288,13 @@ A single entity holds both the submission and everything Step 0 learns about it.
 | `qualification_result` | mutable | Qualification output, null until qualification runs. |
 | `qualification_claim_id` | mutable | The qualification attempt currently holding the request. |
 | `qualification_started_at` | mutable | When that claim was taken. |
-| `execution_received_at` | mutable | When the execution entry point received the request; null until then. Written once. |
+| `execution_received_at` | mutable | When execution claimed the request; null until then. Written once. |
+| `workspace_id` | mutable | The workspace reserved for this request (ULID, unique); null until claimed. |
+| `workspace_path` | mutable | Where that workspace is on the Factory host; null until recorded. |
+| `source_commit` | mutable | The exact commit the effective reference resolved to; null until acquired. |
+| `workspace_environment` | mutable | Non-sensitive metadata describing the prepared environment; null until prepared. |
+| `workspace_prepared_at` | mutable | When preparation completed in full; null until then. |
+| `execution_failure` | mutable | Sanitised operational failure from preparation; null unless one happened. |
 | `created_at`, `updated_at` | — | Timestamps. |
 
 The immutable attributes are enforced at the model level: an attempt to change the recorded original raises `ImmutablePayloadException`. Qualification writes metadata alongside the original; it never rewrites it.
@@ -297,28 +303,75 @@ Targeting is recorded twice, and the duplication is deliberate rather than redun
 
 Nothing else about the repository is copied onto the request. Its name, clone URL, credential, verification record and environment configuration stay in the registry, reached through an ordinary `repository()` relationship. Deleting a repository that has recorded requests is refused by the foreign key rather than cascading into them: a historical request records which repository it was submitted against, and losing that would rewrite history the Factory promises to keep.
 
+### Persistent workspace association
+
+The same row carries this request's association with **one** workspace. There is no `workspaces` table, no Execution entity, no execution history table and no second state machine: a request has at most one workspace, the request's own status says where its preparation got to, and `workspace_id` carries a unique index so the database itself refuses a second one.
+
+What is persisted is the minimum needed to rebuild, in a *different process*, the two objects the Workspace Manager returns — because strategy execution will not be the process that prepared the environment:
+
+| Kept | Why |
+| --- | --- |
+| `workspace_id` | Names the workspace, derives its path and its `factory/{workspace-id}` working branch, and is the ownership token for every preparation write. |
+| `workspace_path` | The resolved host location, recorded **before** anything creates it, so an interrupted preparation still says where to look. |
+| `source_commit` | The exact commit acquired. `target_ref` is what was asked for; this is what was got. |
+| `workspace_environment` | Container ID, container workspace folder, development user, config path, Dev Container identity labels, Compose project, readiness checks. |
+
+What is deliberately **not** persisted: credentials of any kind, the Repository model or any copy of it, and any subprocess environment. The dev container tooling never receives a Factory secret in the first place, so there is nothing here to withhold.
+
+#### Resolved source commit semantics
+
+`target_ref` and `source_commit` answer different questions, and the Factory never confuses them:
+
+- `target_ref` is **what was asked for** — a branch, a tag or a commit ID — settled once at admission and immutable thereafter.
+- `source_commit` is **what was acquired** — the full object name that reference resolved to inside this workspace's own clone, at the moment it was cloned.
+
+A branch moves. A request prepared against `main` yesterday records yesterday's commit, and nothing re-resolves it: the workspace, the working branch and every later operation are all pinned to that object name. Reconstruction uses the recorded commit and never re-reads the repository's current default branch.
+
 ### Statuses
 
-Step 0 owns these statuses. Execution owns everything after `Qualified` and will define its own.
+| Status | Owner | Meaning |
+| --- | --- | --- |
+| `received` | intake | Durably recorded, not yet interpreted. |
+| `qualifying` | qualification | Semantic qualification is in progress. |
+| `qualified` | qualification | A supported strategy was selected and the minimum input is present. |
+| `preparing` | execution | The Factory has claimed the request and is acquiring its development environment. |
+| `prepared` | execution | Source acquisition, environment provisioning and readiness verification all completed. |
+| `denied` | qualification | The Factory does not support this request. |
+| `failed` | either | Operational failure — an AI provider error, or workspace preparation. Not evidence of denial. |
 
-| Status | Meaning |
-| --- | --- |
-| `received` | Durably recorded, not yet interpreted. |
-| `qualifying` | Semantic qualification is in progress. |
-| `qualified` | A supported strategy was selected and the minimum input is present. |
-| `denied` | The Factory does not support this request. |
-| `failed` | Processing failure, such as an AI provider error. |
+The normal lifecycle is:
+
+```
+received → qualifying → qualified → preparing → prepared
+```
 
 Qualification may make only these transitions:
 
 ```
-received  → qualifying
+received   → qualifying
 qualifying → qualified | denied | failed
 ```
 
-`qualified` and `denied` are terminal: a request in either must never be qualified again.
+Execution may make only these:
+
+```
+qualified → preparing
+preparing → prepared | failed
+```
+
+`qualified`, `preparing`, `prepared` and `denied` are all terminal **for qualification**: a request in any of them must never be qualified again. The claim guard enforces it independently by admitting only `received` and `qualifying`, so a request with a live workspace cannot be handed back to the step that decides whether to accept the work at all.
 
 An AI provider error or invalid AI response is a processing failure (`failed`), not evidence that a request is unsupported (`denied`). Such a failure must never produce a qualified request.
+
+#### `prepared` is not "done"
+
+**`prepared` means the Factory has an environment for this request.** Its source was acquired at an exact commit, its development environment was provisioned from the repository's own Dev Container definition, and that environment passed readiness verification.
+
+It says nothing whatsoever about the engineering objective the request asked for. No strategy has run, no plan exists, no file has been changed, no command has been executed on the request's behalf and nothing has been published. There is no status after `prepared`, and inventing one would claim work that has not happened; strategy-specific execution statuses belong to the milestone that introduces strategies.
+
+#### Preparation failure is not a denial
+
+A request that fails during preparation becomes `failed`, and its `qualification_result` is left exactly as qualification wrote it — including `accepted: true` and the selected strategy. The Factory accepted the work and could not get an environment for it, and those are two different statements. The operational detail goes in `execution_failure`, which is a separate column for precisely this reason.
 
 ### Pipeline handovers
 
@@ -329,7 +382,9 @@ flowchart LR
     I[Intake] -->|one transaction| QJ[[QualifyFactoryRequest]]
     QJ --> QW[Qualification worker]
     QW -->|one transaction, accepted only| EJ[[ExecuteFactoryRequest]]
-    EJ --> EW[Execution entry point]
+    EJ --> EW[Execution worker]
+    EW -->|claim, acquire, provision| PR[Prepared]
+    EW -->|operational failure| F
     QW -->|denied| D[Denied]
     QW -->|technical failure| F[Failed]
 ```
@@ -338,7 +393,9 @@ flowchart LR
 
 A duplicate submission returns the existing record and schedules nothing. A conflict schedules nothing. A malformed envelope schedules nothing. And a resubmission never restarts a request that has moved on: a `denied`, `failed`, `qualifying` or already `qualified` request is returned as it stands, because resuming it is an operator's decision and not a side effect of a caller retrying. Requests recorded before this milestone are not re-ingested for the same reason.
 
-**Qualification → execution.** An accepted decision, and only an accepted decision, dispatches `App\Jobs\ExecuteFactoryRequest`. Denied and failed requests are never dispatched, and neither is a request whose qualification attempt lost its claim while the provider was answering.
+**Qualification → execution.** An accepted decision, and only an accepted decision, dispatches `App\Jobs\ExecuteFactoryRequest`, onto its own queue. Denied and failed requests are never dispatched, and neither is a request whose qualification attempt lost its claim while the provider was answering.
+
+There is no third handover. Execution prepares the environment and stops; nothing is dispatched afterwards.
 
 #### Why the handovers are atomic
 
@@ -367,27 +424,35 @@ Incoming requests are a separate concern. An external broker may one day deliver
 
 #### Queues and workers
 
-Each job has its own configurable queue name, all defaulting to `default`, and Laravel's `->onQueue()` still overrides any of them at the call site:
+Each job has its own configurable queue name, and Laravel's `->onQueue()` still overrides any of them at the call site:
 
-| Job | Queue | Variable |
-| --- | --- | --- |
-| `RecordIncomingFactoryRequest` | queued intake | `FACTORY_INTAKE_QUEUE` |
-| `QualifyFactoryRequest` | qualification | `FACTORY_QUALIFICATION_QUEUE` |
-| `ExecuteFactoryRequest` | execution entry point | `FACTORY_EXECUTION_QUEUE` |
+| Job | Queue | Variable | Default |
+| --- | --- | --- | --- |
+| `RecordIncomingFactoryRequest` | queued intake | `FACTORY_INTAKE_QUEUE` | `default` |
+| `QualifyFactoryRequest` | qualification | `FACTORY_QUALIFICATION_QUEUE` | `default` |
+| `ExecuteFactoryRequest` | execution and workspace preparation | `FACTORY_EXECUTION_QUEUE` | `execution` |
 
-With the defaults, one worker runs the whole pipeline:
+**Execution has a queue of its own, and that is the default.** A single preparation clones a repository and builds a development container, and can hold a worker for the better part of an hour; intake and qualification are seconds of work, and must not queue behind one.
 
-```sh
-php artisan queue:work
-```
-
-Separate queues are worth it when qualification's provider latency should not sit behind other work. Then name them and run a worker per queue, or one worker over several in priority order:
+So **two workers are required**, not one:
 
 ```sh
-php artisan queue:work --queue=intake,qualification,execution
+# Intake and qualification.
+php artisan queue:work --queue=default
+
+# Workspace preparation. Separate process, separate supervisor entry.
+php artisan queue:work --queue=execution
 ```
 
-A queue with no worker is the quiet failure mode here: the handover is committed and nothing consumes it. Requests sit in `received` or `qualified` indefinitely, which is visible in the `jobs` table and over the status endpoint, and no recovery process will pick them up.
+A single worker over both queues also works, and is what the test suite does, but it serialises a preparation in front of every waiting qualification:
+
+```sh
+php artisan queue:work --queue=default,execution
+```
+
+Run more than one execution worker when several requests should prepare concurrently. Nothing in the Factory limits that; the host's disk, memory and Docker daemon do, and each preparation is an independent workspace, an independent checkout and an independent Compose project, so they do not collide.
+
+A queue with no worker is the quiet failure mode here: the handover is committed and nothing consumes it. Requests sit in `received` or `qualified` indefinitely, which is visible in the `jobs` table and over the status endpoint, and no recovery process will pick them up. **Forgetting the execution worker is now the likeliest form of that**, because its queue is not the connection's default.
 
 ### Entry points
 
@@ -475,7 +540,12 @@ Acknowledging after the write is what makes redelivery possible in the first pla
 | `status` | Current lifecycle status. |
 | `strategy` | Selected strategy; null until qualified. |
 | `qualification_result` | Recorded qualification outcome; null until qualification reaches one. |
-| `execution_received_at` | When the execution entry point received the request; null until then. See [Execution receipt](#the-execution-entry-point). |
+| `workspace_id` | The workspace reserved for this request; null until execution claims it. |
+| `source_commit` | The exact commit acquired; null until source acquisition succeeds. |
+| `working_branch` | `factory/{workspace-id}`, derived; null until a workspace is reserved. Local only — nothing is pushed. |
+| `execution_received_at` | When execution claimed the request; null until then. |
+| `workspace_prepared_at` | When preparation completed in full; null until then. |
+| `execution_failure` | Sanitised operational failure from preparation; null unless one happened. |
 | `created_at` | When the request was received. |
 | `updated_at` | When it last changed. |
 
@@ -496,7 +566,7 @@ A request still waiting to be qualified:
 }
 ```
 
-Qualified:
+Qualified, and waiting for an execution worker:
 
 ```json
 {
@@ -509,11 +579,72 @@ Qualified:
     "strategy": "FixBug",
     "reason": "The request names one defect in one application and is within a single bounded unit of work."
   },
-  "execution_received_at": "2026-12-26T09:14:12+00:00",
+  "workspace_id": null,
+  "source_commit": null,
+  "working_branch": null,
+  "execution_received_at": null,
+  "workspace_prepared_at": null,
+  "execution_failure": null,
   "created_at": "2026-12-26T09:14:02+00:00",
   "updated_at": "2026-12-26T09:14:11+00:00"
 }
 ```
+
+Prepared — the request has a development environment, and nothing more than that:
+
+```json
+{
+  "id": "01JX…",
+  "external_id": "submission-123",
+  "repository_id": "01MAZS6N2DV7AYRV7DTE7RMKFW",
+  "target_ref": "main",
+  "status": "prepared",
+  "strategy": "FixBug",
+  "qualification_result": {
+    "accepted": true,
+    "strategy": "FixBug",
+    "reason": "The request names one defect in one application and is within a single bounded unit of work."
+  },
+  "workspace_id": "01JYQ4F6K2M8N0P3R5T7V9W1X3",
+  "source_commit": "9f1c2ad4b7e6038a5c21d4f80b6e9a7c3d521e84",
+  "working_branch": "factory/01JYQ4F6K2M8N0P3R5T7V9W1X3",
+  "execution_received_at": "2026-12-26T09:14:12+00:00",
+  "workspace_prepared_at": "2026-12-26T09:21:48+00:00",
+  "execution_failure": null,
+  "created_at": "2026-12-26T09:14:02+00:00",
+  "updated_at": "2026-12-26T09:21:48+00:00"
+}
+```
+
+Failed during preparation. The status is `failed` and the qualification decision is **untouched** — still an acceptance, still `FixBug`:
+
+```json
+{
+  "id": "01JX…",
+  "status": "failed",
+  "strategy": "FixBug",
+  "qualification_result": {
+    "accepted": true,
+    "strategy": "FixBug",
+    "reason": "The request names one defect in one application and is within a single bounded unit of work."
+  },
+  "workspace_id": "01JYQ4F6K2M8N0P3R5T7V9W1X3",
+  "source_commit": "9f1c2ad4b7e6038a5c21d4f80b6e9a7c3d521e84",
+  "working_branch": "factory/01JYQ4F6K2M8N0P3R5T7V9W1X3",
+  "execution_received_at": "2026-12-26T09:14:12+00:00",
+  "workspace_prepared_at": null,
+  "execution_failure": {
+    "phase": "environment",
+    "type": "build_failed",
+    "message": "The development environment's container image could not be built. …",
+    "failed_at": "2026-12-26T09:19:03+00:00"
+  },
+  "created_at": "2026-12-26T09:14:02+00:00",
+  "updated_at": "2026-12-26T09:19:03+00:00"
+}
+```
+
+`execution_failure` is always exactly these four fields, by a whitelist rather than a blacklist: a field added to the stored record for an operator does not become public by being added. `phase` is one of `repository-availability`, `workspace-allocation`, `repository-access`, `reference-resolution`, `source-acquisition`, `environment`, `readiness`, `persistence` or `execution-timeout`; `type` is the Workspace Manager's own named failure, so a credential GitHub rejected (`authentication_failed`), a clone that failed (`clone_failed`), a reference that does not exist (`reference_not_found`), a working branch that could not be created (`branch_creation_failed`), a definition outside the contract (`unsupported_configuration`), a build that failed (`build_failed`) and an environment that came up unusable (`readiness_check_failed`) are all distinguishable without reading the sentence.
 
 Denied — the reason the Factory recorded is the answer the caller needs, so it is returned in full:
 
@@ -561,11 +692,14 @@ The endpoint is **read-only in the strict sense**: it reads one row and returns 
 
 `repository_id` and `target_ref` are the values persisted on the request. The endpoint never substitutes the repository's *current* default branch for a reference settled earlier, and it never grows into a repository endpoint: no name, no clone URL, no credential, no verification record, no development environment configuration and no administrative detail is served here.
 
-Three things it withholds deliberately:
+Polling a `preparing` request does not check on its environment either. Nothing here probes a container, provisions, reprovisions or recovers anything, and `workspace_prepared_at` is a record of what happened rather than a promise about now — a prepared environment can be released, stopped or lost afterwards.
+
+Four things it withholds deliberately:
 
 - **The original payload and context.** A caller already knows what it submitted, and echoing a megabyte of context on every status poll serves nobody. There is no option to include it; that would be a different endpoint with different authorisation needs.
 - **Internal identifiers** — the qualification claim ID and the queue submission ID. They are mechanics of how the Factory does the work, not facts about the request.
 - **Everything about the repository but its ID.** The caller supplied that ID; the registry is a sysadmin's concern.
+- **Everything about the Factory host and the container.** `workspace_path` is an absolute host path; `workspace_environment` is the container identity, its mount point inside the container, the development user and the Dev Container identity labels; a failure's `container_id` and `diagnostics_path` are the same kind of thing. None of it is a fact about the caller's request, and all of it describes the installation. Raw subprocess output is never served anywhere, and is never in the record to begin with.
 
 There is no listing endpoint, no pagination, no webhook, no subscription and no notification of any kind. A caller that wants to know an outcome asks for it.
 
@@ -772,29 +906,37 @@ There is no state machine library and no custom retry framework: this is a `WHER
 
 #### Timeouts
 
-Four values form one chain, and the order between them is what keeps a single request from being worked twice:
+Five values form one chain, and the order between them is what keeps a single request from being worked twice:
 
 | Value | Default | Where |
 | --- | --- | --- |
 | AI provider timeout | `60` | `FACTORY_QUALIFICATION_TIMEOUT` |
 | Qualification job timeout (per attempt) | `120` | `FACTORY_QUALIFICATION_JOB_TIMEOUT` |
-| Queue retry-after | `150` | `DB_QUEUE_RETRY_AFTER` |
-| Qualification claim lease | `900` | `FACTORY_QUALIFICATION_LEASE` |
+| Execution job timeout (per attempt) | `5400` | `FACTORY_EXECUTION_JOB_TIMEOUT` |
+| Queue retry-after | `5700` | `DB_QUEUE_RETRY_AFTER` |
+| Qualification claim lease | `7200` | `FACTORY_QUALIFICATION_LEASE` |
 
 ```
-provider timeout < job timeout < queue retry-after < claim lease
-     60              120              150              900
+provider timeout < qualification job < execution job < queue retry-after < claim lease
+       60                 120              5400             5700             7200
 ```
 
 Each inequality earns its place:
 
-- **Provider timeout < job timeout.** A provider slower than its own timeout must surface as a provider error the attempt can retry, not as a worker killed mid-flight.
-- **Job timeout < queue retry-after.** A leasing backend redelivers a reserved job once `retry_after` elapses, whether or not the worker holding it is still running. A retry-after shorter than the job timeout therefore hands the same request to a second worker while the first is still inside its attempt. The claim guard means the duplicate does no damage — it finds the request held and does nothing — but the provider call it was meant to make is simply lost, and the request waits for the lease instead. The previous default of `90` was shorter than the `120` second job timeout and had exactly that effect.
-- **Queue retry-after < claim lease.** The lease exists only for a request whose worker never came back. It must outlive every attempt plus its backoff, or a live attempt could have its claim taken from under it.
+- **Provider timeout < qualification job timeout.** A provider slower than its own timeout must surface as a provider error the attempt can retry, not as a worker killed mid-flight.
+- **Qualification job timeout < execution job timeout.** Execution is the longest-running thing the Factory queues, by two orders of magnitude.
+- **Execution job timeout < queue retry-after.** A leasing backend redelivers a reserved job once `retry_after` elapses, whether or not the worker holding it is still running. For qualification a duplicate delivery is merely a wasted provider call; for execution it would be a second worker starting on work with live external side effects. The claim guard means it still does no damage — it finds the request `preparing` and stops — but the ordering is what stops it happening at all.
+- **Queue retry-after < claim lease.** The lease exists only for a *qualification* whose worker never came back. It must outlive every attempt plus its backoff, or a live attempt could have its claim taken from under it. (Execution has no lease; see [Interrupted preparation](#interrupted-preparation).)
 
-Nothing enforces this at runtime; it is configuration, asserted by `tests/Feature/Configuration/TimeoutConfigurationTest.php`. An operator who raises the job timeout must raise the queue's retry-after by at least as much.
+**The execution job timeout must contain the whole of preparation.** It bounds source acquisition, configuration interpretation, provisioning and readiness verification *together*, so it must exceed their sum — a single subprocess timeout is not the preparation time budget. With the defaults that is `FACTORY_GIT_TIMEOUT` (600) plus `FACTORY_DEVCONTAINER_PROVISION_TIMEOUT` (1800), comfortably inside 5400.
 
-**Alternative queue backends.** The ordering is a property of whichever backend is actually in use, not of the database driver. `redis` and `beanstalkd` carry their own `retry_after` (`REDIS_QUEUE_RETRY_AFTER`, `BEANSTALKD_QUEUE_RETRY_AFTER`), defaulted to `150` for the same reason. SQS has no `retry_after` at all: its equivalent is the queue's **visibility timeout**, configured on the queue in AWS rather than in this application, and it is bound by the same rule — it must exceed the job timeout. `sync` runs inline and never redelivers, so the ordering does not apply.
+Treat it as an operational ceiling, not a promise: a repository whose own image build and preparation hooks legitimately take longer than ninety minutes is a repository an operator must raise the limit for, deliberately, and raise the retry-after with it.
+
+`php artisan factory:doctor` asserts both chains, from configuration alone — it provisions no workspace, consumes no queue job and touches neither Docker nor GitHub to do it. `tests/Feature/Configuration/TimeoutConfigurationTest.php` asserts the defaults.
+
+**The retry-after belongs to the connection, not to one queue.** Raising it for execution raises it for intake and qualification too, and that is the trade on a shared connection: a short-lived qualification job whose worker is killed mid-attempt is not redelivered for ninety-five minutes rather than within a few minutes. Nothing is lost — the job stays reserved in the table — only the time before it is picked up again. An installation that cannot accept that defines a second queue connection against the same database with its own `retry_after` and points `FACTORY_EXECUTION_QUEUE`'s worker at it; that is an operator's decision and deliberately not a default.
+
+**Alternative queue backends.** The ordering is a property of whichever backend is actually in use, not of the database driver. `redis` and `beanstalkd` carry their own `retry_after` (`REDIS_QUEUE_RETRY_AFTER`, `BEANSTALKD_QUEUE_RETRY_AFTER`), defaulted to `5700` for the same reason. SQS has no `retry_after` at all: its equivalent is the queue's **visibility timeout**, configured on the queue in AWS rather than in this application, and it is bound by the same rule — it must exceed the longest job timeout. `sync` runs inline and never redelivers, so the ordering does not apply. (The internal handovers require the `database` driver regardless; see [The internal queue requirement](#the-internal-queue-requirement).)
 
 #### Manual recovery
 
@@ -813,7 +955,7 @@ FactoryRequest::whereIn('status', ['failed', 'qualifying'])->get(['id', 'status'
 
 A `failed` request records why under `qualification_result.failure` — the exception type, a safe message, and the number of attempts.
 
-Three cases recover differently:
+Four cases recover differently:
 
 - **Abandoned mid-qualification (`qualifying`).** Re-dispatch the job. Once the claim is older than the lease the new attempt reclaims the request, so no reset is needed:
 
@@ -823,26 +965,32 @@ Three cases recover differently:
 
 - **Failed (`failed`).** A reset is required first; see below.
 
-- **Qualified, but the execution entry point never received it (`qualified` with a null `execution_received_at`).** The handover was committed, so the job existed; something then consumed it without completing, or its failure exhausted the queue's retries. Re-dispatch the entry point — it re-checks eligibility and records receipt at most once, so dispatching it twice is harmless:
+- **Qualified, but execution never claimed it (`qualified` with a null `execution_received_at`).** The handover was committed, so the job existed; the likeliest cause is no worker on the `execution` queue, and the next likeliest is a delivery whose failure exhausted the queue's retries. Start the worker, or re-dispatch — the job re-checks eligibility and claims at most once, so dispatching it twice is harmless:
 
   ```php
   ExecuteFactoryRequest::dispatch($id);
   ```
+
+- **Interrupted mid-preparation (`preparing`).** See [Interrupted preparation](#interrupted-preparation) below. This one has external resources attached to it, and re-dispatching does **not** resume it.
 
 #### What the new handover boundaries can leave behind
 
 Each handover commits atomically, so neither can leave a request without its job. What remains an operator's problem is what happens to a job *after* it is committed:
 
 ```php
-// Qualified work the execution entry point never acknowledged.
+// Qualified work execution never claimed — usually: no worker on "execution".
 FactoryRequest::where('status', 'qualified')->whereNull('execution_received_at')->pluck('id');
 
 // Recorded requests still waiting for a qualification worker.
 FactoryRequest::where('status', 'received')->pluck('id');
+
+// Preparations that were interrupted, and still own external resources.
+FactoryRequest::where('status', 'preparing')->pluck('id', 'workspace_id');
 ```
 
 ```sh
 php artisan queue:monitor default        # queue depth, per queue name
+php artisan queue:monitor execution
 php artisan queue:failed                 # jobs the queue gave up on
 ```
 
@@ -853,6 +1001,53 @@ A long list under either query with an empty `jobs` table means jobs were consum
 `php artisan queue:retry` re-pushes the stored job payload, so the job returns with the claim ID it already carried. By that point the request is `failed`, and the claim guard accepts only `received`, the same claim still in `qualifying`, or a `qualifying` claim older than the lease. A `failed` request matches none of them, so the retried job logs that the request is not claimable and returns successfully. **The queue reports the retry as a success and the request stays `failed`.** This is the guard working as intended — it is what stops a duplicate delivery from overwriting a decision — but it means `queue:retry` alone is not a recovery path for qualification. `tests/Feature/Qualification/QualifyFactoryRequestTest.php` asserts both this and the reset below.
 
 The limitation is deliberate rather than accidental: making `failed` claimable would also make it claimable by any stale duplicate still sitting in the queue.
+
+#### Interrupted preparation
+
+A worker killed abruptly — SIGKILL, an OOM, a host reboot — mid-preparation leaves the request `preparing`. **This is an acceptable, observable interrupted state, and it requires a human.**
+
+Nothing reclaims it. There is no execution claim lease, no expiry, no takeover, no abandoned-workspace scanner, no automatic redispatch and no automatic environment rebuild. Re-dispatching `ExecuteFactoryRequest` for it does nothing at all: the claim requires the request to be `qualified` with no workspace association, and a `preparing` request is neither.
+
+What is preserved, deliberately:
+
+- its `workspace_id` and `workspace_path`, so the workspace can be found;
+- its `source_commit`, if acquisition got that far;
+- the workspace directory, the checkout, the `factory/{workspace-id}` working branch and every file in it;
+- whatever containers, networks and volumes provisioning had created, running or not;
+- any retained provisioning diagnostics inside the workspace.
+
+Find them:
+
+```php
+// Preparations that were interrupted, with where to look.
+FactoryRequest::where('status', 'preparing')
+    ->get(['id', 'workspace_id', 'workspace_path', 'source_commit', 'execution_received_at']);
+```
+
+Then inspect the workspace and its environment ([Failure inspection](#failure-inspection)), and decide. The usual decisions are: release the environment and remove the workspace, then reset the request to `qualified` and re-dispatch; or leave it and resubmit the work as a new request. Both are explicit, and neither is a command the Factory ships.
+
+Resetting one, when you have established that nothing is still running against it:
+
+```php
+// php artisan tinker — one request, chosen deliberately, after releasing its
+// environment with "php artisan factory:workspace:release <workspace-id>" and
+// removing its workspace directory by hand.
+FactoryRequest::whereKey($id)
+    ->where('status', 'preparing')
+    ->update([
+        'status' => 'qualified',
+        'execution_received_at' => null,
+        'workspace_id' => null,
+        'workspace_path' => null,
+        'source_commit' => null,
+        'workspace_environment' => null,
+        'execution_failure' => null,
+    ]);
+
+ExecuteFactoryRequest::dispatch($id);
+```
+
+Clearing `workspace_id` and `execution_received_at` is what makes the request claimable again; leaving the workspace behind while clearing them is what orphans it, which is why the release comes first. A `failed` preparation is reset the same way, with `where('status', 'failed')`.
 
 ##### The smallest safe reset
 
@@ -897,14 +1092,17 @@ Qualification:
 | `FACTORY_QUALIFICATION_TIMEOUT` | `60` | Seconds to wait for the provider. |
 | `FACTORY_QUALIFICATION_JOB_TIMEOUT` | `120` | Per-attempt limit for the whole job. |
 | `FACTORY_QUALIFICATION_TRIES` | `3` | Bounded retries for technical failures. |
-| `FACTORY_QUALIFICATION_LEASE` | `900` | Seconds before an abandoned claim may be reclaimed. |
-| `DB_QUEUE_RETRY_AFTER` | `150` | Seconds before the database queue redelivers a reserved job. |
+| `FACTORY_QUALIFICATION_LEASE` | `7200` | Seconds before an abandoned qualification claim may be reclaimed. |
+| `DB_QUEUE_RETRY_AFTER` | `5700` | Seconds before the database queue redelivers a reserved job. |
 
-Execution entry point:
+Execution and workspace preparation:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `FACTORY_EXECUTION_QUEUE` | `default` | Queue the execution entry point is dispatched onto. |
+| `FACTORY_EXECUTION_QUEUE` | `execution` | Queue execution is dispatched onto. Needs its own worker. |
+| `FACTORY_EXECUTION_JOB_TIMEOUT` | `5400` | Per-attempt limit for the whole of workspace preparation. |
+
+Execution gets **one attempt**, and that is not configurable. Preparation clones repositories and builds containers, so an automatic second attempt would do both again; see [Single-attempt execution](#single-attempt-execution). It reuses the existing workspace settings — `FACTORY_WORKSPACE_ROOT`, `FACTORY_GIT_TIMEOUT` and the three `FACTORY_DEVCONTAINER_*` timeouts — unchanged, and introduces no workspace configuration of its own.
 
 Queue backend:
 
@@ -912,7 +1110,7 @@ Queue backend:
 | --- | --- | --- |
 | `QUEUE_CONNECTION` | `database` | Must be a `database` connection on the same database as factory requests, with `after_commit` false. Anything else is refused; see [The internal queue requirement](#the-internal-queue-requirement). |
 
-`FACTORY_QUALIFICATION_TIMEOUT`, `FACTORY_QUALIFICATION_JOB_TIMEOUT`, `DB_QUEUE_RETRY_AFTER` and `FACTORY_QUALIFICATION_LEASE` must keep the order described under [Timeouts](#timeouts): provider timeout < job timeout < queue retry-after < claim lease. Both queue variables take effect as defaults at dispatch, and Laravel's own `->onQueue()` still overrides either at the call site.
+`FACTORY_QUALIFICATION_TIMEOUT`, `FACTORY_QUALIFICATION_JOB_TIMEOUT`, `FACTORY_EXECUTION_JOB_TIMEOUT`, `DB_QUEUE_RETRY_AFTER` and `FACTORY_QUALIFICATION_LEASE` must keep the order described under [Timeouts](#timeouts), and `php artisan factory:doctor` checks it. All three queue variables take effect as defaults at dispatch, and Laravel's own `->onQueue()` still overrides any of them at the call site.
 
 Every value above is read from the environment through `config/factory.php`, with the defaults shown. A three-field classification does not need a large model, so the cheapest text model the provider offers is the default: both the provider and the model stay configuration, not code — the application contains no provider interface, model-selection logic or HTTP client of its own.
 
@@ -924,8 +1122,11 @@ The one qualification setting that is **not** an environment variable is the ret
 php artisan test                                  # everything
 php artisan test --testsuite=Feature              # HTTP, queue, pipeline, execution
 php artisan test tests/Feature/Pipeline           # handovers, end to end and transactional
-php artisan test tests/Feature/Execution          # the execution entry point
+php artisan test tests/Feature/Execution          # claiming, preparing and failing
+php artisan test tests/Feature/Workspaces         # the Workspace Manager itself
 ```
+
+The execution tests stand the Workspace Manager in for a recording double (`tests/Doubles/RecordingWorkspaceManager.php`), because what they are about is the pipeline's side of the boundary: the atomic claim, the reserved workspace identity, which repository and reference were asked for, the order of the guarded writes, and what the request records afterwards. Whether Git and the Dev Container CLI do what they are asked is the Workspace Manager's own question, answered by its own tests against a real repository, a real checkout and a faked Dev Container CLI. Nothing in the suite needs GitHub access, Docker, a network or a paid AI provider.
 
 Application tests fake the provider with the SDK's own agent fakes and never make a live call. They verify what the application does with a response — not how well a model classifies.
 
@@ -939,37 +1140,105 @@ FACTORY_LIVE_AI_EVALUATION=true php artisan test --testsuite=Evaluation
 
 Without that flag these tests skip themselves. There is no benchmarking framework, and the application never branches on the examples.
 
-### The execution entry point
+### Execution and workspace preparation
 
-`App\Jobs\ExecuteFactoryRequest` is where qualified work arrives. **It performs no work.** Step 0 ends at the handover, and this job exists to prove the handover happened and can be consumed.
+`App\Jobs\ExecuteFactoryRequest` is where qualified work arrives and acquires somewhere to work. It claims the request, checks out its registered repository at the effective reference the request was admitted against, provisions the development environment that checkout declares, and records the result. Then it stops.
 
-It takes nothing but a request ID, like qualification, and is independently dispatchable and testable:
+**It runs no strategy.** It calls no AI, writes no source, runs no development command, publishes no branch, opens no pull request and creates no further work. The milestone ends at a prepared environment.
+
+It takes nothing but a request ID, and is independently dispatchable and testable:
 
 ```php
 ExecuteFactoryRequest::dispatch($factoryRequest->id);
 ```
 
-On delivery it re-checks eligibility against the persisted row, because the message proves only that something once dispatched it:
+**Nothing comes from the message.** A strategy identifier, a repository credential, a Git reference or natural-language instructions arriving through the queue payload would be a second, unvalidated route into execution; only what qualification committed to the database is authoritative. The one thing the message carries besides the request ID is the workspace identifier this delivery would reserve, which the job generates for itself — an internal token, not work information, fixed at construction so that a redelivery and the failure callback agree on it.
 
-1. The request exists.
-2. Its status is `qualified`.
-3. Its persisted `strategy` is one the Factory supports.
-4. Its persisted `qualification_result` is an acceptance.
-5. Receipt is recorded.
+#### What it does, in order
 
-A delivery that fails any check is logged and acknowledged — redelivery cannot make any of those true, so retrying would only repeat the rejection.
+The order is the design. Everything cheap and reversible happens before anything expensive and external.
 
-**Nothing comes from the message.** A strategy identifier, instructions or context arriving through the queue payload would be a second, unvalidated route into execution. Only what qualification committed to the database is authoritative.
+1. **Eligibility.** The request exists, is `qualified`, carries a supported strategy, and carries a decision that is an acceptance. A delivery failing any of these is logged and acknowledged — redelivery cannot make them true.
+2. **Claim**, atomically. One conditional `UPDATE` moves the request to `preparing`, records `execution_received_at` and reserves a `workspace_id`. Nothing external has happened yet; not even a directory exists.
+3. **Preflight the repository**, from persisted registry facts alone: the association exists, the registration is enabled, it has a recorded successful verification, it has a stored credential, and the persisted effective reference is syntactically valid. No GitHub call, no clone, no credential decryption, no AI.
+4. **Record the workspace location** — derived from the identifier and the configured root — *before* the workspace exists.
+5. **Acquire the source** through the existing Workspace Manager, under the reserved identifier and at the persisted reference, then **record the exact commit** before anything is provisioned from it.
+6. **Provision the environment** through the existing Workspace Manager, then **record it** and transition `preparing → prepared`.
 
-#### What receipt means
+Steps 5 and 6 are the Workspace Manager's existing operations, unchanged: authenticated clone, repository identity confirmation, exact reference resolution, independent working copy, `factory/{workspace-id}` working branch, checkout verification, the Development Environment Contract, `devcontainer up`, container confirmation and readiness verification. Nothing is duplicated here, and **every accepted request gets the identical process** — there are no strategy-dependent workspace profiles.
 
-Receipt is a single nullable timestamp, `execution_received_at`, written by a conditional `UPDATE` that requires the request to still be `qualified` and the column to still be null. So:
+#### Execution ownership
 
-- It is written **once**. A redelivered execution message keeps the original timestamp and is not a second execution start.
-- The request stays `qualified`. There is no `executing`, no `completed`, and no status after `qualified` in this milestone — introducing one would claim work that has not happened.
-- It says the handover was **consumed**, not that the requested work was performed, started or finished.
+The reserved `workspace_id` is the ownership token. Every write after the claim is a conditional `UPDATE` requiring both that token *and* the request still being `preparing`:
 
-There is no Execution entity, no execution history table and no strategy handler framework. The eight strategies remain classified and unimplemented; this job calls no AI, generates no plan, reads no repository, changes no file, runs no command, deploys nothing and creates no further requests.
+- only the attempt that claimed the request can record its location, its commit, its environment or its failure;
+- a stale delivery cannot overwrite a prepared request, and cannot reach a request it does not own at all;
+- a failure callback belonging to an exhausted duplicate finds the guard unsatisfied and writes nothing.
+
+No database transaction is held open across a clone or a container build. The claim is one statement; each later write is one statement.
+
+#### Duplicate execution protection
+
+The claim requires the request to be `qualified`, to have **no execution receipt**, and to have **no workspace association**; `workspace_id` also carries a unique index. Together:
+
+- a redelivery of the same message finds the request `preparing` and does nothing — no second workspace, no second clone, no second build;
+- two deliveries racing each other resolve in the database: exactly one claims, and the loser stops before any external operation;
+- a request whose handover was already consumed by the **previous milestone's placeholder** entry point — `qualified`, with an `execution_received_at` and no workspace — is deliberately *not* claimable. Those are not quietly picked up and prepared behind an operator's back;
+- a historical request with no repository targeting never becomes executable: the preflight refuses it.
+
+#### Single-attempt execution
+
+`$tries = 1`. Workspace preparation is expensive and has external side effects, so **nothing is retried automatically** — not a failed clone, not a failed build, not a failed readiness check. A failure records a guarded `execution_failure`, moves the request to `failed`, and reports the job to Laravel's ordinary failed-job handling, where `php artisan queue:failed` finds it.
+
+`FACTORY_EXECUTION_JOB_TIMEOUT` bounds the whole attempt. When Laravel invokes the failure callback after a timeout, the failure is recorded only if ownership can still be established — so a timeout on one request can never invalidate another's live preparation.
+
+There is no automatic recovery of any kind: no scheduled recovery, no abandoned-workspace scanner, no automatic redispatch, no expiring execution claim, no automatic environment rebuild, no automatic re-ingestion and no mechanical recovery command. See [Manual recovery](#manual-recovery) and [Interrupted preparation](#interrupted-preparation).
+
+#### Workspace lifecycle
+
+**A successfully prepared environment is left running.** It is not released after preparation: the next milestone consumes it through an execution strategy, and releasing it would mean rebuilding it. It stays until something explicitly releases it.
+
+A failed or interrupted preparation is preserved too. Nothing deletes a source checkout, a local branch, a container, a volume or a diagnostics file on failure — that is the evidence. There is no retention policy, no expiry and no scheduled cleanup.
+
+Inspect and release with the existing administrative facilities, which treat a request's workspace exactly like any other:
+
+```sh
+php artisan factory:workspace:release <workspace-id>   # containers only; the checkout survives
+```
+
+The workspace identifier is the one on the request (`workspace_id`, served over the status endpoint); the directory is under the configured workspace root. Removing the directory itself is a separate, manual act — see [Removing a workspace](#removing-a-workspace). A Factory Request's workspace is **not** a temporary repository-verification workspace: verification removes its own, and nothing removes these.
+
+#### Reconstructing a prepared workspace
+
+Strategy execution may run in a different process from preparation, so both objects the Workspace Manager returns can be rebuilt from the persisted request alone:
+
+```php
+$request = FactoryRequest::findOrFail($id);
+
+$workspace = $request->acquiredWorkspace();   // ?Workspace
+$prepared  = $request->preparedWorkspace();   // ?PreparedWorkspace
+```
+
+They use the original persisted repository association, workspace identity, source commit and environment metadata, and nothing else. The repository's *current* default branch is never substituted, no new workspace is allocated, and nothing is reprovisioned. That is the whole mechanism: two methods on the model, no workspace repository and no resource discovery framework.
+
+`preparedWorkspace()` returns null unless preparation actually completed — a request that failed halfway has a workspace and no environment, and inventing one would be claiming a container exists. And **`prepared` records successful historical preparation; it does not guarantee that the environment is still running.** A container can be released, stopped or lost afterwards. Future strategy execution must check current availability before use; nothing here does it for you, and nothing reprovisions a missing container.
+
+#### Operational failure records
+
+A preparation failure reuses the existing `failed` status and records `execution_failure` **separately** from `qualification_result`. The accepted decision and the selected strategy are never cleared.
+
+| Field | Served over the API | Meaning |
+| --- | --- | --- |
+| `phase` | yes | Where preparation got to. |
+| `type` | yes | Which named failure, machine-readable. |
+| `message` | yes | A sentence the Factory wrote itself. |
+| `failed_at` | yes | When. |
+| `container_id` | no | The development container, when one existed. |
+| `diagnostics_path` | no | Where the retained subprocess output is. |
+
+No credential, no raw authentication output and no unrestricted subprocess output reaches the record. The Workspace Manager classifies failures by *how* a command failed rather than by what it printed, and this inherits that; its one group of messages that names a path on the Factory host is substituted rather than forwarded, because the record is served to callers. The full explanation still reaches the application log and the failed-jobs table.
+
+Administrative disabling is a gate on *beginning* work, not a kill switch: a repository disabled after a preparation has started does not terminate it, and nothing monitors the registration for one.
 
 ## Execution outcomes and results
 
@@ -1014,7 +1283,7 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Commit the request and its qualification job as a single database transaction, with no dispatch-after-commit and no outbox.
 - Commit an accepted decision, its strategy, its result and the execution job as a single database transaction.
 - Refuse, loudly and before writing anything, a queue configuration that cannot provide that guarantee.
-- Hand accepted work to an execution entry point that validates eligibility from the persisted request and records receipt once.
+- Hand accepted work to an execution entry point that validates eligibility from the persisted request.
 - Keep denied, failed, stale-claimed and duplicate work out of execution entirely.
 - Expose `execution_received_at` over the read-only status endpoint.
 - Verify both handovers against the actual database queue and actual transaction boundaries.
@@ -1101,7 +1370,25 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Preserve requests recorded before targeting became mandatory: null targeting fields, untouched payloads and decisions, not executable, and never automatically migrated, requalified or rescheduled.
 - Verify all of the above with automated tests that need no live GitHub access, no Docker and no paid AI services.
 
-**Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `qualified`. The execution entry point receives work and records that it did; it performs none of it. A request carries a target, and nothing in this milestone acquires source or prepares an environment for it.
+**Done — pipeline integration and workspace preparation:**
+
+- Extend the lifecycle with `preparing` and `prepared`, owned by execution, while preserving `denied` and `failed` and keeping every execution state out of qualification's claim guard.
+- Associate a request with exactly one workspace through six nullable columns on the request itself — a unique workspace ULID, its resolved host path, the acquired commit, non-sensitive environment metadata, a preparation timestamp and a structured operational failure — with no workspace entity, execution entity or execution history table.
+- Extend the existing `ExecuteFactoryRequest` job rather than adding a parallel entry point, keeping the request ID as its only authoritative input and accepting no strategy, credential, reference or instruction through the message.
+- Claim the request atomically with one conditional `UPDATE` that requires it to be `qualified`, unclaimed and workspace-less, moves it to `preparing`, records the receipt and reserves the workspace identifier — before any external operation.
+- Guard every later preparation write by that same identifier and the expected status, so a stale delivery cannot overwrite a prepared request or reach another request's state, and hold no transaction open across a clone or a container build.
+- Refuse unavailable repositories from persisted registry facts alone — association, enabled, verified, credentialled, valid effective reference — with no GitHub call, no comprehensive re-verification and no AI, and never make a historical untargeted request executable.
+- Extend the Workspace Manager's allocation and checkout to accept an explicitly reserved, ULID-validated workspace identifier, while administrative checkout and prepare keep generating their own, and never reuse, repair or overwrite an existing workspace directory.
+- Acquire the persisted repository at the persisted effective reference — never the repository's current default branch — through the existing Workspace Manager, persisting the resolved location before the workspace exists and the exact source commit before provisioning begins.
+- Provision through the repository's own Dev Container definition with the existing contract checks and readiness verification, then record the environment and transition `preparing → prepared` under the same ownership guard, leaving the environment running.
+- Reconstruct the existing `Workspace` and `PreparedWorkspace` objects from the persisted request alone, in a different process, without re-reading the registry, allocating anything or reprovisioning a missing container.
+- Record sanitised operational failures — phase, type, explanation, timestamp, plus container identity and diagnostics path for operators only — separately from `qualification_result`, never clearing the accepted decision or the selected strategy.
+- Give execution one attempt, its own `execution` queue, an explicit job timeout, and no automatic retry, reclaim, redispatch, expiry, rebuild or cleanup of any kind; preserve interrupted preparations and their resources for manual intervention.
+- Extend the read-only status endpoint with the workspace identifier, source commit, working branch, claim and preparation timestamps and a whitelisted failure summary, exposing no host path, container configuration, raw environment metadata, credential or subprocess diagnostics, and triggering nothing by being read.
+- Check the extended timeout chain in `php artisan factory:doctor` without provisioning a workspace or consuming a queue job.
+- Verify all of the above with automated tests that need no live GitHub access, no Docker and no paid AI services.
+
+**Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `prepared`. A qualified request acquires a complete development environment and stops there; nothing reads the source, writes a file, runs a development command, publishes a branch or opens a pull request on a request's behalf.
 
 ## What we are not building yet
 
@@ -1115,14 +1402,15 @@ The following are not current requirements:
 - A GitHub SDK, a hand-rolled API client or a generic Git-provider abstraction. The repository registry shells out to the GitHub CLI for the one question it asks, and GitHub is the only supported provider.
 - A workspace provider interface, a pluggable Git implementation or configurable command templates. The Workspace Manager runs Git, and Git is the only supported tool.
 - A container runtime abstraction, a custom container orchestration framework, a Docker Compose orchestrator, a Kubernetes integration, a container pool or a custom environment definition format. The Factory runs the standard Dev Container CLI against Docker, and the Development Containers Specification is the only supported environment definition.
-- Workspace database persistence, a workspace lifecycle state machine, automatic workspace recovery or scheduled container cleanup. A prepared workspace is a plain object, and releasing an environment is an explicit operator decision.
+- A workspace entity, a workspace lifecycle state machine, an execution entity, an execution history table, a workspace repository, a resource discovery framework, workspace pooling, repository mirrors, shared checkouts, automatic workspace recovery, expiring execution claims, distributed locking or scheduled container cleanup. A workspace is a plain object plus six columns on the request that owns it, and releasing an environment is an explicit operator decision.
 - A credential entity, a credential provider framework, an external secrets manager or custom cryptography. A credential is a column on a repository.
 - A generic verification framework, a pluggable check registry, a verification history table, a repository health score or a repository status enum. Verification is a fixed sequence of the operations the Factory actually performs, and its result is two columns.
 - Scheduled verification, repository health monitoring, automatic disabling, automatic credential renewal or repository metadata synchronisation. Re-verification is an administrator's decision; see [Verification is a point-in-time statement](#verification-is-a-point-in-time-statement).
 - A comprehensive API, administration dashboard or custom development platform.
 - Automatic deployment of changes to the running Factory.
 - A targeting entity, a repository selection abstraction, multi-repository requests, cross-repository coordination or repository auto-registration through intake. A Factory Request names one repository by ID, and that is a column and an ordinary relationship.
-- Automatic recovery: scheduled recovery commands, periodic scans for expired claims, re-ingestion of abandoned requests or redispatch of failed work. Recovery beyond Laravel's bounded retries is an explicit operator decision; see [Manual recovery](#manual-recovery).
+- Automatic recovery: scheduled recovery commands, periodic scans for expired claims, abandoned-workspace scanners, re-ingestion of abandoned requests, redispatch of failed work or automatic environment rebuilding. Recovery beyond Laravel's bounded retries is an explicit operator decision; see [Manual recovery](#manual-recovery) and [Interrupted preparation](#interrupted-preparation).
+- Strategy-dependent workspace profiles, continuous monitoring of a repository's administrative state during preparation, or a second message broker, queue abstraction or scheduling system for execution. Every accepted request gets the same preparation, on Laravel's own queue.
 
 These are deferred decisions, not permanent prohibitions. Add them only when a concrete requirement warrants the additional complexity. Any future self-improvement capability must distinguish proposing Factory code changes from authorising and activating those changes.
 
@@ -1145,16 +1433,25 @@ itself](#developing-the-factory-itself).
 ```sh
 composer setup                 # install, key, migrate, build
 php artisan migrate            # if the database already exists
-php artisan queue:work         # intake, qualification and execution handovers
 php artisan test               # full test suite
 php artisan factory:doctor     # host readiness diagnostics
 ```
 
+Two workers, in separate processes — execution has its own queue, and a
+workspace preparation can hold a worker for the better part of an hour:
+
+```sh
+php artisan queue:work --queue=default      # intake and qualification
+php artisan queue:work --queue=execution    # workspace preparation
+```
+
 Set `FACTORY_INTAKE_TOKEN` in `.env` before using the HTTP endpoint; without it the endpoint refuses every request. Set `OPENAI_API_KEY` before qualifying anything; without it qualification fails the request as a configuration error.
 
-A worker must be running, on every queue in use, or committed handovers are never consumed — see [Queues and workers](#queues-and-workers). `QUEUE_CONNECTION` must stay a `database` connection on the application's own database; intake refuses to accept work on any other backend.
+A worker must be running, on every queue in use, or committed handovers are never consumed — see [Queues and workers](#queues-and-workers). The `execution` queue is the one most easily forgotten, because it is not the connection's default. `QUEUE_CONNECTION` must stay a `database` connection on the application's own database; intake refuses to accept work on any other backend.
 
-Changing `FACTORY_QUALIFICATION_JOB_TIMEOUT` means changing `DB_QUEUE_RETRY_AFTER` with it — see [Timeouts](#timeouts). Recovering interrupted or failed qualification is a manual operator step; see [Manual recovery](#manual-recovery).
+Workspace preparation also needs the host tools `factory:doctor` reports on — Git, the GitHub CLI, Docker and the Dev Container CLI — and a writable `FACTORY_WORKSPACE_ROOT`, because the execution worker clones repositories and builds containers there.
+
+Changing `FACTORY_EXECUTION_JOB_TIMEOUT` or `FACTORY_QUALIFICATION_JOB_TIMEOUT` means changing `DB_QUEUE_RETRY_AFTER` with it — see [Timeouts](#timeouts). Recovering interrupted or failed qualification and preparation is a manual operator step; see [Manual recovery](#manual-recovery) and [Interrupted preparation](#interrupted-preparation).
 
 ## Factory host readiness
 
@@ -1825,10 +2122,35 @@ There is no pooling, no mirror, no shared object store and no dependency cache.
 Every workspace is a fresh, ordinary, independent clone, and two workspaces of
 the same repository share nothing.
 
-Workspaces are not persisted. There is no `workspaces` table and no lifecycle
-state machine; a `Workspace` is a plain PHP object that lives as long as the
-operation holding it. Persistence will be considered when workspaces are
-associated with Factory Requests.
+There is no `workspaces` table and no workspace lifecycle state machine; a
+`Workspace` is a plain PHP object. What *is* persisted is the association
+between one Factory Request and one workspace, recorded on the request — see
+[Persistent workspace association](#persistent-workspace-association) — which is
+enough to rebuild both objects in a later process.
+
+### Reserved workspace identities
+
+The identifier is normally generated by the Workspace Manager itself, and the
+administrative commands keep working that way. A caller that has already
+**reserved** one may supply it instead:
+
+```php
+$workspaces->checkout($repository, $reference, $workspaceId);
+$workspaces->prepare($repository, $reference, $workspaceId);
+```
+
+That is what Factory Request execution does. It reserves the identifier in the
+same conditional `UPDATE` that claims the request — before anything external
+happens — so a duplicate delivery can never allocate a second workspace. A
+supplied identifier is still only ever a ULID: it is validated by the same rule
+that validates a generated one, because it becomes a path segment under the
+root and a Docker label value. A host path is never accepted in its place, and
+a reserved identifier confers no new powers — an existing directory is refused
+exactly as before, and nothing is reused, repaired or overwritten.
+
+`App\Workspaces\Workspace::pathFor()` is the single answer to "where does this
+identifier live", so allocation, release, removal and the execution pipeline
+cannot disagree about it across separate processes.
 
 ### Supported Git references
 
@@ -2334,10 +2656,18 @@ php artisan factory:workspace:release 01MAZS6N2DV7AYRV7DTE7RMKFW
 
 It takes a workspace identifier and nothing else — not a host path, not a
 container ID, not a name pattern — because the invocation that releases an
-environment is almost never the one that provisioned it and there is no
-workspace database between them. The identifier resolves to a directory under
-the configured root, and that path together with the `factory.workspace` label
-is what proves which Docker resources may be touched.
+environment is almost never the one that provisioned it. The identifier
+resolves to a directory under the configured root, and that path together with
+the `factory.workspace` label is what proves which Docker resources may be
+touched.
+
+For an environment a Factory Request prepared, the identifier is the one on the
+request: `workspace_id`, which the status endpoint serves. Releasing it is the
+same act for the same reasons — nothing distinguishes a request's workspace
+from one an operator prepared by hand, and in particular a request's workspace
+is **not** a temporary repository-verification workspace that something will
+clean up. Nothing releases these automatically; see
+[Workspace lifecycle](#workspace-lifecycle).
 
 What it removes, and only when ownership is **proven**:
 

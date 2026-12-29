@@ -126,6 +126,96 @@ class WorkspaceManagerTest extends TestCase
 
     /*
     |--------------------------------------------------------------------------
+    | A reserved workspace identity
+    |--------------------------------------------------------------------------
+    |
+    | Factory Request execution reserves a workspace identifier in the same
+    | conditional UPDATE that claims the request, before anything external
+    | happens, and then asks for a checkout under that identifier. The
+    | administrative commands keep generating their own.
+    |
+    */
+
+    public function test_a_caller_may_supply_a_workspace_identifier_it_has_reserved(): void
+    {
+        $reserved = (string) Str::ulid();
+
+        $workspace = $this->manager()->checkout($this->repository, 'main', $reserved);
+
+        $this->assertSame($reserved, $workspace->id);
+        $this->assertSame($this->workspaceRoot.'/'.$reserved, $workspace->path);
+        $this->assertSame('factory/'.$reserved, $workspace->branch);
+        $this->assertSame($workspace->branch, $this->inCheckout($workspace->repositoryPath, ['rev-parse', '--abbrev-ref', 'HEAD']));
+    }
+
+    public function test_a_reserved_identifier_resolves_to_the_same_place_in_a_later_process(): void
+    {
+        $reserved = (string) Str::ulid();
+
+        $workspace = $this->manager()->checkout($this->repository, 'main', $reserved);
+
+        // What a separate process has to go on: the identifier alone.
+        $this->assertSame($workspace->path, Workspace::pathFor($reserved));
+        $this->assertSame($workspace->repositoryPath, Workspace::repositoryPathFor(Workspace::pathFor($reserved)));
+    }
+
+    #[DataProvider('unusableWorkspaceIdentifiers')]
+    public function test_a_supplied_identifier_that_is_not_a_ulid_is_refused(string $identifier): void
+    {
+        try {
+            $this->manager()->checkout($this->repository, 'main', $identifier);
+            $this->fail('A workspace identifier that is not a ULID should have been refused.');
+        } catch (WorkspaceException $e) {
+            $this->assertStringContainsString('No workspace', $e->getMessage());
+        }
+
+        // Nothing was created anywhere, least of all outside the root.
+        $this->assertSame([], array_values(array_diff(scandir($this->workspaceRoot), ['.', '..'])));
+    }
+
+    public static function unusableWorkspaceIdentifiers(): array
+    {
+        return [
+            'a host path' => ['/etc'],
+            'a traversal' => ['../../etc'],
+            'a relative path segment' => ['..'],
+            'lowercase' => [strtolower('01JF8Z4K3M7Q0X9V2T6B5N1C4D')],
+            'too short' => ['01JF8Z4K3M7Q0X9V2T6B5N1C'],
+            'not ULID alphabet' => ['01JF8Z4K3M7Q0X9V2T6B5N1CIL'],
+            'empty' => [''],
+        ];
+    }
+
+    /** A reserved identifier never repairs, reuses or overwrites a workspace. */
+    public function test_a_reserved_identifier_does_not_reuse_an_existing_workspace(): void
+    {
+        $reserved = '01JF8Z4K3M7Q0X9V2T6B5N1C4D';
+
+        mkdir($this->workspaceRoot.'/'.$reserved, 0o700);
+        file_put_contents($this->workspaceRoot.'/'.$reserved.'/evidence', 'untouched');
+
+        try {
+            $this->manager()->checkout($this->repository, 'main', $reserved);
+            $this->fail('An existing workspace directory should never be reused.');
+        } catch (WorkspaceException $e) {
+            $this->assertStringContainsString('already exists', $e->getMessage());
+        }
+
+        $this->assertSame('untouched', file_get_contents($this->workspaceRoot.'/'.$reserved.'/evidence'));
+    }
+
+    public function test_an_administrative_checkout_still_generates_its_own_identifier(): void
+    {
+        $first = $this->checkout();
+        $second = $this->checkout();
+
+        $this->assertNotSame($first->id, $second->id);
+        $this->assertTrue(Workspace::isWorkspaceId($first->id));
+        $this->assertTrue(Workspace::isWorkspaceId($second->id));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | The workspace root belongs to the sysadmin
     |--------------------------------------------------------------------------
     */

@@ -9,9 +9,11 @@ namespace App\Workspaces;
  * nothing else: it is created only once the clone, the reference resolution
  * and the working branch have all succeeded and been verified, so every field
  * on it describes something that exists on disk. It is deliberately a plain
- * object rather than an Eloquent model — nothing persists a workspace in this
- * milestone, and nothing tracks its lifecycle. Associating workspaces with
- * Factory Requests is where persistence will earn its place.
+ * object rather than an Eloquent model: there is no "workspaces" table and no
+ * workspace state machine. What persists is the association between one
+ * factory request and one workspace, recorded on the request itself, which is
+ * enough to rebuild this object in a later process — the FactoryRequest model's
+ * "acquiredWorkspace" does exactly that, and nothing here knows about it.
  *
  * A Workspace says nothing about a development environment. A checkout that
  * has also been provisioned is described by a PreparedWorkspace, which carries
@@ -65,6 +67,33 @@ final readonly class Workspace
     public static function isWorkspaceId(string $id): bool
     {
         return preg_match('/^[0-9A-HJKMNP-TV-Z]{26}$/', $id) === 1;
+    }
+
+    /**
+     * Where one workspace identifier resolves to under the configured root.
+     *
+     * The single answer to that question, so allocation, release, removal and
+     * the execution pipeline cannot disagree about it — including across
+     * separate processes, which is the whole reason a request persists its
+     * workspace identifier rather than a path a caller supplied. The ID is
+     * validated first: it becomes a path segment, and nothing but a ULID this
+     * Factory generated may do that.
+     *
+     * @throws WorkspaceException
+     */
+    public static function pathFor(string $workspaceId): string
+    {
+        if (! self::isWorkspaceId($workspaceId)) {
+            throw WorkspaceException::unknownWorkspace($workspaceId);
+        }
+
+        return self::root().DIRECTORY_SEPARATOR.$workspaceId;
+    }
+
+    /** The source checkout inside one workspace, by the one convention there is. */
+    public static function repositoryPathFor(string $workspacePath): string
+    {
+        return $workspacePath.DIRECTORY_SEPARATOR.'repository';
     }
 
     /**

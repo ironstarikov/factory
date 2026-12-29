@@ -4,6 +4,7 @@ namespace Tests\Feature\Pipeline;
 
 use App\Enums\FactoryRequestStatus;
 use App\Enums\QualificationStrategy;
+use App\Jobs\ExecuteFactoryRequest;
 use App\Jobs\QualifyFactoryRequest;
 use App\Jobs\RecordIncomingFactoryRequest;
 use App\Models\FactoryRequest;
@@ -11,25 +12,37 @@ use App\Qualification\RequestQualificationAgent;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Tests\Concerns\InspectsTheDatabaseQueue;
+use Tests\Concerns\PreparesWorkspacesForExecution;
 use Tests\Concerns\TargetsARepository;
 use Tests\TestCase;
 
 /**
- * Step 0 end to end, over the real database queue.
+ * The pipeline end to end, over the real database queue.
  *
- * A submission arrives, is recorded, is qualified on a worker, is handed to the
- * execution entry point, and the status endpoint reports what happened — with
- * the provider faked and nothing but Laravel's own queue in between.
+ * A submission arrives, is recorded, is qualified on a worker, is handed to
+ * execution on its own queue, acquires a development environment, and the
+ * status endpoint reports what happened — with the provider faked, the
+ * Workspace Manager stood in for, and nothing but Laravel's own queue in
+ * between.
  */
 class PipelineTest extends TestCase
 {
-    use InspectsTheDatabaseQueue, RefreshDatabase, TargetsARepository;
+    use InspectsTheDatabaseQueue, PreparesWorkspacesForExecution, RefreshDatabase, TargetsARepository;
 
     protected function setUp(): void
     {
         parent::setUp();
 
         config()->set('factory.intake.token', 'test-token');
+
+        $this->prepareExecutionWorkspaces();
+    }
+
+    protected function tearDown(): void
+    {
+        $this->discardExecutionWorkspaces();
+
+        parent::tearDown();
     }
 
     public function test_an_http_submission_is_recorded_and_its_qualification_queued(): void
@@ -71,10 +84,22 @@ class PipelineTest extends TestCase
 
         $request = FactoryRequest::sole();
 
-        $this->assertSame(FactoryRequestStatus::Qualified, $request->status);
+        // Prepared: the request has a development environment. It does not
+        // have an answer to the question it asked — no strategy has run.
+        $this->assertSame(FactoryRequestStatus::Prepared, $request->status);
         $this->assertSame(QualificationStrategy::FixBug->value, $request->strategy);
         $this->assertNotNull($request->execution_received_at);
+        $this->assertNotNull($request->workspace_prepared_at);
         RequestQualificationAgent::assertPromptedTimes(1);
+
+        // One workspace, acquired from the persisted association at the
+        // effective reference settled at admission.
+        $this->assertSame([[
+            'repository_id' => $this->registeredRepository()->id,
+            'reference' => 'main',
+            'workspace_id' => $request->workspace_id,
+        ]], $this->workspaces->checkouts);
+        $this->assertSame([$request->workspace_id], $this->workspaces->provisioned);
 
         // Both handovers were consumed and nothing is left behind them.
         $this->assertSame(0, DB::table('jobs')->count());
@@ -84,11 +109,46 @@ class PipelineTest extends TestCase
             'id' => $id,
             'repository_id' => $this->registeredRepository()->id,
             'target_ref' => 'main',
-            'status' => 'qualified',
+            'status' => 'prepared',
             'strategy' => 'FixBug',
             'qualification_result' => ['accepted' => true, 'strategy' => 'FixBug'],
+            'workspace_id' => $request->workspace_id,
+            'source_commit' => $request->source_commit,
+            'working_branch' => 'factory/'.$request->workspace_id,
             'execution_received_at' => $request->execution_received_at->toIso8601String(),
+            'workspace_prepared_at' => $request->workspace_prepared_at->toIso8601String(),
+            'execution_failure' => null,
         ]);
+    }
+
+    /**
+     * Execution has a queue of its own, and a worker that is not listening on
+     * it leaves the handover committed and unconsumed.
+     *
+     * That is the documented quiet failure mode, and it is quiet in exactly
+     * one direction: the request stays `qualified`, the job stays in the
+     * table, and nothing acquires a workspace behind anyone's back.
+     */
+    public function test_the_execution_handover_waits_for_a_worker_on_the_execution_queue(): void
+    {
+        RequestQualificationAgent::fake([$this->acceptance()]);
+
+        $this->submit(['request' => 'Fix the session expiration bug'])->assertCreated();
+
+        $this->workTheQueue('default');
+
+        $request = FactoryRequest::sole();
+
+        $this->assertSame(FactoryRequestStatus::Qualified, $request->status);
+        $this->assertNull($request->workspace_id);
+        $this->assertSame([], $this->workspaces->checkouts);
+        $this->assertSame('execution', $this->assertQueuedOnce(ExecuteFactoryRequest::class)->queue);
+
+        // And it is still there to be consumed once a worker turns up.
+        $this->workTheQueue();
+
+        $this->assertSame(FactoryRequestStatus::Prepared, $request->refresh()->status);
+        $this->assertSame(0, DB::table('jobs')->count());
     }
 
     public function test_a_queued_submission_follows_the_same_pipeline(): void
@@ -103,8 +163,9 @@ class PipelineTest extends TestCase
 
         $request = FactoryRequest::sole();
 
-        $this->assertSame(FactoryRequestStatus::Qualified, $request->status);
+        $this->assertSame(FactoryRequestStatus::Prepared, $request->status);
         $this->assertNotNull($request->execution_received_at);
+        $this->assertNotNull($request->workspace_prepared_at);
         $this->assertSame(0, DB::table('jobs')->count());
     }
 

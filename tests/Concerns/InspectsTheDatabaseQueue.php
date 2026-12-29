@@ -54,10 +54,16 @@ trait InspectsTheDatabaseQueue
      * Every handover in the pipeline is exercised this way: the worker pops the
      * row the transaction committed, runs the job, and whatever that job
      * dispatches is popped on the next pass.
+     *
+     * Both queues are named, because execution has one of its own: a worker
+     * listening only on `default` would leave the execution handover committed
+     * and unconsumed, which is precisely the quiet failure the README warns
+     * operators about.
      */
-    protected function workTheQueue(): void
+    protected function workTheQueue(string $queues = 'default,execution'): void
     {
         $this->artisan('queue:work', [
+            '--queue' => $queues,
             '--stop-when-empty' => true,
             '--sleep' => 0,
             '--tries' => 1,

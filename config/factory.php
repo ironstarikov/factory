@@ -136,13 +136,13 @@ return [
     | A ceiling is not a budget: an environment that reaches one has almost
     | certainly stalled rather than merely been slow.
     |
-    | Workspace preparation is not queued in this milestone; it runs from an
-    | administrative command only. Whenever it is queued, the job's own timeout
-    | must exceed the provisioning timeout below, and the queue's retry-after
-    | (or an SQS visibility timeout) must exceed the job timeout — the same
-    | ordering the qualification chain documents further down. A worker killed
-    | halfway through a container build leaves containers behind that nothing
-    | will release on its own.
+    | Workspace preparation runs both from an administrative command and on the
+    | execution queue, so the timeouts below sit inside the execution job's own
+    | wall-clock limit: that limit must exceed them, and the queue's retry-after
+    | (or an SQS visibility timeout) must exceed it in turn — see the ordering
+    | documented further down. A worker killed halfway through a container build
+    | leaves containers behind that nothing will release on its own, and the
+    | request that owns them stays "preparing" for an operator to deal with.
     |
     */
 
@@ -202,7 +202,7 @@ return [
         // qualification leaves the request in "qualifying"; once the claim is
         // this old, a new attempt may reclaim it, so an interrupted
         // qualification is recoverable by re-dispatching the job.
-        'lease' => env('FACTORY_QUALIFICATION_LEASE', 900),
+        'lease' => env('FACTORY_QUALIFICATION_LEASE', 7200),
     ],
 
     /*
@@ -210,15 +210,41 @@ return [
     | Execution
     |--------------------------------------------------------------------------
     |
-    | The execution entry point receives qualified work. It performs no work in
-    | this milestone: it validates eligibility against the persisted request and
-    | records that the handover was consumed.
+    | The execution entry point receives qualified work and acquires a complete,
+    | independent development environment for it: it claims the request, checks
+    | out its registered repository at the effective reference the request was
+    | admitted against, and provisions the environment that checkout declares.
+    | It runs no strategy.
+    |
+    | Execution gets a queue of its own, defaulting to "execution", because a
+    | preparation can occupy a worker for the better part of an hour and intake
+    | and qualification must not queue behind one. That means a worker has to be
+    | running on it — see the README for the startup commands.
+    |
+    | The job timeout bounds the *whole* attempt: source acquisition,
+    | configuration interpretation, provisioning and readiness verification
+    | together. It is therefore necessarily larger than any one of the Git and
+    | Dev Container timeouts above — a single subprocess timeout is not the
+    | preparation time budget — and it must stay below the queue's retry-after,
+    | or the backend will redeliver a preparation that is still running.
+    |
+    | Ninety minutes is the default. It is an operational ceiling, not a promise
+    | that every supported repository can prepare within it: a repository whose
+    | own build and preparation hooks take longer than this is a repository an
+    | operator has to raise the limit for, deliberately.
+    |
+    | One attempt only, which is not configurable. Preparation clones
+    | repositories and builds containers, so an automatic retry would repeat
+    | both; recovery is an explicit administrative decision.
     |
     */
 
     'execution' => [
         // Queue that the execution entry point is dispatched onto.
-        'queue' => env('FACTORY_EXECUTION_QUEUE', 'default'),
+        'queue' => env('FACTORY_EXECUTION_QUEUE', 'execution'),
+
+        // Per-attempt limit for the whole of workspace preparation.
+        'job_timeout' => env('FACTORY_EXECUTION_JOB_TIMEOUT', 5400),
     ],
 
     /*
@@ -249,28 +275,41 @@ return [
     | Timeout ordering
     |--------------------------------------------------------------------------
     |
-    | The four values above and the queue's own retry-after are one chain, and
+    | The job timeouts above and the queue's own retry-after are one chain, and
     | the defaults keep it in order:
     |
     |   provider timeout (60)
-    |     < job timeout (120)
-    |       < queue retry-after (150, "queue.connections.*.retry_after")
-    |         < claim lease (900)
+    |     < qualification job timeout (120)
+    |       < execution job timeout (5400)
+    |         < queue retry-after (5700, "queue.connections.*.retry_after")
+    |           < qualification claim lease (7200)
     |
     | Each step exists for a reason. A provider slower than its timeout must
     | surface as an error the attempt can retry, not as a worker killed
     | mid-flight. A queue backend that leases work redelivers a reserved job
     | once its retry-after elapses whether or not the original worker is still
-    | running, so a retry-after shorter than the job timeout duplicates slow
-    | attempts. The claim lease is last because it only protects a request
-    | whose worker never came back; it must outlive every attempt plus its
-    | backoff, or a live attempt's claim could be taken from under it.
+    | running, so a retry-after shorter than the longest job timeout duplicates
+    | slow attempts — and for execution a duplicate delivery means a second
+    | worker starting on work with live external side effects. The claim lease
+    | is last because it only protects a request whose worker never came back;
+    | it must outlive every attempt plus its backoff, or a live attempt's claim
+    | could be taken from under it.
     |
-    | None of this is enforced in code: these are configuration defaults, and
-    | an operator who changes one is expected to keep the ordering. Raising
-    | FACTORY_QUALIFICATION_JOB_TIMEOUT means raising DB_QUEUE_RETRY_AFTER (or
-    | the equivalent for whichever backend is in use, including an SQS queue's
-    | visibility timeout) by at least as much.
+    | The retry-after is a property of the *connection*, not of one queue, so
+    | raising it for execution raises it for intake and qualification too. On a
+    | shared connection that is the trade: a short-lived qualification job whose
+    | worker is killed mid-attempt is not redelivered for an hour and a half,
+    | rather than within a few minutes. The alternative is a second queue
+    | connection pointed at the same database with its own retry-after, which is
+    | an operator's decision and not a default. Nothing is lost either way — the
+    | job stays reserved in the table — only the time before it is picked up
+    | again.
+    |
+    | None of this is enforced at runtime: these are configuration defaults, and
+    | an operator who changes one is expected to keep the ordering.
+    | "php artisan factory:doctor" asserts it without provisioning a workspace
+    | or consuming a queue job, so an incompatible configuration is a failed
+    | check rather than a preparation redelivered halfway through a build.
     |
     */
 

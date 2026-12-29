@@ -451,7 +451,7 @@ class QualifyFactoryRequestTest extends TestCase
         $factoryRequest = FactoryRequest::factory()->create([
             'status' => FactoryRequestStatus::Qualifying,
             'qualification_claim_id' => 'abandoned-claim',
-            'qualification_started_at' => now()->subSeconds(1000),
+            'qualification_started_at' => now()->subSeconds((int) config('factory.qualification.lease') + 60),
         ]);
 
         $this->runJob(new QualifyFactoryRequest($factoryRequest->id));

@@ -8,8 +8,12 @@ use App\Jobs\QualifyFactoryRequest;
 use App\Models\FactoryRequest;
 use App\Models\Repository;
 use App\Qualification\RequestQualificationAgent;
+use App\Workspaces\PreparedWorkspace;
+use App\Workspaces\Workspace;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Laravel\Ai\Exceptions\AiException;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -207,7 +211,12 @@ class FactoryRequestStatusTest extends TestCase
             'status',
             'strategy',
             'qualification_result',
+            'workspace_id',
+            'source_commit',
+            'working_branch',
             'execution_received_at',
+            'workspace_prepared_at',
+            'execution_failure',
             'created_at',
             'updated_at',
         ], array_keys($response->json()));
@@ -279,6 +288,193 @@ class FactoryRequestStatusTest extends TestCase
             'target_ref' => null,
             'status' => 'received',
         ]);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Workspace preparation
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_it_reports_a_request_whose_environment_is_being_prepared(): void
+    {
+        $request = $this->preparing();
+
+        $this->read($request->id)->assertOk()->assertJson([
+            'status' => 'preparing',
+            'strategy' => 'FixBug',
+            'workspace_id' => $request->workspace_id,
+            'working_branch' => 'factory/'.$request->workspace_id,
+            'source_commit' => null,
+            'workspace_prepared_at' => null,
+            'execution_failure' => null,
+        ]);
+    }
+
+    public function test_it_reports_a_prepared_request_with_its_commit_and_working_branch(): void
+    {
+        $request = $this->preparing();
+
+        $request->recordAcquiredSource($request->workspace_id, str_repeat('a1b2', 10));
+        $request->recordPreparedWorkspace($request->workspace_id, FactoryRequest::environmentOf($this->environment($request)));
+
+        $response = $this->read($request->id)->assertOk();
+
+        $response->assertJson([
+            'status' => 'prepared',
+            'workspace_id' => $request->workspace_id,
+            'source_commit' => str_repeat('a1b2', 10),
+            'working_branch' => 'factory/'.$request->workspace_id,
+            // The qualification decision is exactly as qualification left it.
+            'strategy' => 'FixBug',
+            'qualification_result' => ['accepted' => true, 'strategy' => 'FixBug'],
+        ]);
+
+        $this->assertNotNull($response->json('workspace_prepared_at'));
+    }
+
+    /**
+     * Prepared says an environment was acquired. The response must not read as
+     * though the requested engineering objective has been achieved — there is
+     * no result, no outcome and no completion field anywhere in it.
+     */
+    public function test_a_prepared_request_reports_no_engineering_result(): void
+    {
+        $request = $this->preparing();
+        $request->recordAcquiredSource($request->workspace_id, str_repeat('a1b2', 10));
+        $request->recordPreparedWorkspace($request->workspace_id, FactoryRequest::environmentOf($this->environment($request)));
+
+        $body = $this->read($request->id)->assertOk()->json();
+
+        foreach (['result', 'outcome', 'completed_at', 'pull_request', 'changes'] as $absent) {
+            $this->assertArrayNotHasKey($absent, $body);
+        }
+    }
+
+    /**
+     * The host filesystem, the container and the retained subprocess output
+     * are all operator-facing. The record holds them; the response does not.
+     */
+    public function test_it_never_exposes_host_paths_container_identity_or_diagnostics(): void
+    {
+        $request = $this->preparing();
+
+        $prepared = $this->environment($request);
+        $request->recordAcquiredSource($request->workspace_id, str_repeat('a1b2', 10));
+        $request->recordPreparedWorkspace($request->workspace_id, FactoryRequest::environmentOf($prepared));
+
+        $body = $this->read($request->id)->assertOk()->getContent();
+
+        $this->assertStringNotContainsString($request->workspace_path, $body);
+        $this->assertStringNotContainsString($prepared->containerId, $body);
+        $this->assertStringNotContainsString($prepared->configPath, $body);
+        $this->assertStringNotContainsString('vscode', $body);
+        $this->assertStringNotContainsString('/workspaces/repository', $body);
+        $this->assertStringNotContainsString('workspace_path', $body);
+        $this->assertStringNotContainsString('workspace_environment', $body);
+    }
+
+    public function test_it_reports_a_sanitised_execution_failure(): void
+    {
+        $request = $this->preparing();
+
+        $request->recordExecutionFailure($request->workspace_id, [
+            'phase' => 'environment',
+            'type' => 'build_failed',
+            'message' => 'The development environment\'s container image could not be built.',
+            'failed_at' => now()->toIso8601String(),
+            'container_id' => str_repeat('f', 64),
+            'diagnostics_path' => '/var/lib/factory/workspaces/X/diagnostics/provision.log',
+        ]);
+
+        $response = $this->read($request->id)->assertOk();
+
+        $response->assertJson([
+            'status' => 'failed',
+            // Preparation failing is not the Factory changing its mind: the
+            // acceptance and the strategy are untouched.
+            'strategy' => 'FixBug',
+            'qualification_result' => ['accepted' => true, 'strategy' => 'FixBug'],
+            'execution_failure' => [
+                'phase' => 'environment',
+                'type' => 'build_failed',
+            ],
+        ]);
+
+        $this->assertSame(
+            ['phase', 'type', 'message', 'failed_at'],
+            array_keys($response->json('execution_failure')),
+        );
+
+        $body = $response->getContent();
+
+        $this->assertStringNotContainsString(str_repeat('f', 64), $body);
+        $this->assertStringNotContainsString('/var/lib/factory', $body);
+        $this->assertStringNotContainsString('provision.log', $body);
+    }
+
+    /**
+     * Polling is not a trigger. Reading a `preparing` request does not check
+     * on its environment, provision anything, or recover anything.
+     */
+    public function test_reading_a_preparing_request_touches_no_environment(): void
+    {
+        Process::preventStrayProcesses();
+        Process::fake();
+
+        $request = $this->preparing();
+        $before = $request->fresh()->getAttributes();
+
+        $this->read($request->id)->assertOk()->assertJson(['status' => 'preparing']);
+        $this->read($request->id)->assertOk();
+
+        $this->assertSame($before, $request->fresh()->getAttributes());
+
+        Process::assertNothingRan();
+    }
+
+    /** A request claimed for execution, with its workspace reserved. */
+    private function preparing(): FactoryRequest
+    {
+        $request = FactoryRequest::factory()->create([
+            'status' => FactoryRequestStatus::Qualified,
+            'strategy' => QualificationStrategy::FixBug->value,
+            'qualification_result' => [
+                'accepted' => true,
+                'strategy' => QualificationStrategy::FixBug->value,
+                'reason' => 'The request falls within exactly one supported strategy.',
+            ],
+        ]);
+
+        $request->claimForExecution((string) Str::ulid());
+        $request->recordWorkspaceLocation($request->workspace_id, '/var/lib/factory/workspaces/'.$request->workspace_id);
+
+        return $request;
+    }
+
+    /** A prepared environment for one request, as provisioning would report it. */
+    private function environment(FactoryRequest $request): PreparedWorkspace
+    {
+        $workspace = new Workspace(
+            id: $request->workspace_id,
+            repositoryId: (string) $request->repository_id,
+            path: (string) $request->workspace_path,
+            repositoryPath: Workspace::repositoryPathFor((string) $request->workspace_path),
+            reference: (string) $request->target_ref,
+            commit: str_repeat('a1b2', 10),
+            branch: (string) $request->workingBranch(),
+        );
+
+        return new PreparedWorkspace(
+            workspace: $workspace,
+            containerId: str_repeat('e', 64),
+            containerWorkspaceFolder: '/workspaces/repository',
+            remoteUser: 'vscode',
+            configPath: $workspace->repositoryPath.'/.devcontainer/devcontainer.json',
+            idLabels: ['factory.workspace' => $workspace->id],
+            composeProject: 'factory-'.strtolower($workspace->id),
+            readiness: ['the development container is running'],
+        );
     }
 
     public function test_an_unknown_id_is_a_not_found(): void

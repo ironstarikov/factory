@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Execution\ExecutionFailure;
 use App\Models\FactoryRequest;
 use Illuminate\Http\JsonResponse;
 use Symfony\Component\HttpFoundation\Response;
@@ -23,6 +24,13 @@ use Symfony\Component\HttpFoundation\Response;
  * status poll serves nobody — and every internal column, including the
  * qualification claim identifier and the queue submission ID, which are
  * mechanics of how the Factory works rather than facts about the request.
+ *
+ * Workspace preparation adds its own withholdings, for the same reason and one
+ * more. A caller is told that an environment was prepared, at which commit and
+ * on which working branch; it is not told where that environment is on the
+ * Factory host, what container it runs in, how that container is configured, or
+ * what any subprocess printed. None of that is a fact about the caller's
+ * request, and all of it describes the installation.
  */
 class FactoryRequestStatusController extends Controller
 {
@@ -59,11 +67,48 @@ class FactoryRequestStatusController extends Controller
             'strategy' => $request->strategy,
             'qualification_result' => $request->qualification_result,
 
-            // Null until the execution entry point has received the request.
-            // It says the handover was consumed — not that the requested work
-            // has started, progressed or finished. Execution is not
-            // implemented, and a received request stays `qualified`.
+            // Workspace preparation. The workspace identifier is reserved by
+            // the claim, so it appears as soon as a request becomes
+            // `preparing`; the commit appears once source acquisition has
+            // succeeded; the preparation timestamp only once the whole
+            // environment is ready.
+            //
+            // The working branch is derived from the workspace identifier by
+            // the Factory's own naming convention — it is the one branch this
+            // request's work may ever use, and it exists locally only: nothing
+            // in preparation pushes anything.
+            //
+            // What is deliberately absent: `workspace_path`, which is an
+            // absolute path on the Factory host, and `workspace_environment`,
+            // which is the container identity, mount point, development user
+            // and Dev Container identity labels of the environment. Those are
+            // for an operator at a terminal, not for a caller.
+            'workspace_id' => $request->workspace_id,
+            'source_commit' => $request->source_commit,
+            'working_branch' => $request->workingBranch(),
+
+            // When execution claimed the request. It says preparation began,
+            // not that it finished, and never that the requested engineering
+            // objective has been achieved.
             'execution_received_at' => $request->execution_received_at?->toIso8601String(),
+
+            // When source acquisition, environment provisioning and readiness
+            // verification all completed. A `prepared` request has an
+            // environment — it does not have an answer to the question it
+            // asked, and no strategy has run against it.
+            //
+            // It is also a record of what happened, not a promise about now: a
+            // prepared environment can be released, stopped or lost
+            // afterwards, and reading this endpoint deliberately does not go
+            // and check. Nothing here provisions, reprovisions, recovers or
+            // probes anything.
+            'workspace_prepared_at' => $request->workspace_prepared_at?->toIso8601String(),
+
+            // Null unless preparation failed operationally. Sanitised to four
+            // fields — the phase, a stable type, a sentence and a timestamp —
+            // by a whitelist, so the container identity and diagnostics path
+            // the record also carries for operators stay out of the response.
+            'execution_failure' => ExecutionFailure::sanitised($request->execution_failure),
 
             'created_at' => $request->created_at?->toIso8601String(),
             'updated_at' => $request->updated_at?->toIso8601String(),

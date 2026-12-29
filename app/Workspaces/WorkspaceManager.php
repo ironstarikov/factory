@@ -90,10 +90,13 @@ class WorkspaceManager
      * @param  Repository  $repository  An existing registered repository, enabled or not.
      * @param  string|null  $reference  A branch, a tag or a full commit ID; its
      *                                  registered default branch when omitted.
+     * @param  string|null  $workspaceId  A workspace identifier the caller has
+     *                                    already reserved; a freshly generated
+     *                                    one when omitted.
      *
      * @throws WorkspaceException
      */
-    public function checkout(Repository $repository, ?string $reference = null): Workspace
+    public function checkout(Repository $repository, ?string $reference = null, ?string $workspaceId = null): Workspace
     {
         // Everything that can be settled without touching the filesystem is
         // settled first, so a bad request never leaves a workspace behind.
@@ -108,10 +111,10 @@ class WorkspaceManager
 
         $reference = $this->requestedReference($repository, $reference);
 
-        [$id, $path] = $this->allocate();
+        [$id, $path] = $this->allocate($workspaceId);
 
         try {
-            $repositoryPath = $path.DIRECTORY_SEPARATOR.'repository';
+            $repositoryPath = Workspace::repositoryPathFor($path);
 
             $this->cloneRepository($repository, $repositoryPath);
 
@@ -153,12 +156,18 @@ class WorkspaceManager
      * @param  Repository  $repository  An existing registered repository, enabled or not.
      * @param  string|null  $reference  A branch, a tag or a full commit ID; its
      *                                  registered default branch when omitted.
+     * @param  string|null  $workspaceId  A workspace identifier the caller has
+     *                                    already reserved; a freshly generated
+     *                                    one when omitted.
      *
      * @throws WorkspaceException
      */
-    public function prepare(Repository $repository, ?string $reference = null): PreparedWorkspace
-    {
-        return $this->provision($this->checkout($repository, $reference));
+    public function prepare(
+        Repository $repository,
+        ?string $reference = null,
+        ?string $workspaceId = null,
+    ): PreparedWorkspace {
+        return $this->provision($this->checkout($repository, $reference, $workspaceId));
     }
 
     /**
@@ -752,25 +761,37 @@ class WorkspaceManager
      *
      * The root is the sysadmin's: it must already exist, be a directory and be
      * writable, and none of those is repaired here. Inside it, the directory is
-     * named after a freshly generated ULID and nothing else — not the
-     * repository, not the reference, not anything a request supplied — so no
-     * caller can influence a path, collide with another workspace, or reach
-     * outside the root.
+     * named after a ULID and nothing else — not the repository, not the
+     * reference, not anything a request supplied — so no caller can influence a
+     * path, collide with another workspace, or reach outside the root.
      *
+     * The identifier is normally generated here. A caller that has already
+     * *reserved* one may supply it instead, which is what the execution
+     * pipeline does: a request records its workspace identifier in the same
+     * conditional UPDATE that claims the request, before anything external
+     * happens, so that a duplicate delivery cannot allocate a second workspace.
+     * A supplied identifier is still only ever a ULID — it is validated as one
+     * here, by the same rule that validates a generated one, and a host path
+     * is never accepted in its place.
+     *
+     * @param  string|null  $reserved  A workspace identifier already reserved by the caller.
      * @return array{0: string, 1: string} The workspace ID and its absolute path.
      *
      * @throws WorkspaceException
      */
-    private function allocate(): array
+    private function allocate(?string $reserved = null): array
     {
         $root = Workspace::root();
-        $id = (string) Str::ulid();
+        $id = $reserved ?? (string) Str::ulid();
 
         // The ULID alphabet contains no separator and no dot, so this holds by
-        // construction; it is asserted because the consequence of it not
-        // holding would be a path outside the root.
-        if (preg_match('/^[0-9A-HJKMNP-TV-Z]{26}$/', $id) !== 1) {
-            throw WorkspaceException::allocationFailed($root);
+        // construction for a generated identifier; it is asserted because the
+        // consequence of it not holding would be a path outside the root, and
+        // because a reserved identifier arrives from a persisted column.
+        if (! Workspace::isWorkspaceId($id)) {
+            throw $reserved === null
+                ? WorkspaceException::allocationFailed($root)
+                : WorkspaceException::unknownWorkspace($id);
         }
 
         $path = $root.DIRECTORY_SEPARATOR.$id;

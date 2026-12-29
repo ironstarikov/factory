@@ -239,6 +239,7 @@ class FactoryDoctor extends Command
         $this->checkDatabase();
         $this->checkQueue();
         $this->checkQualificationTimeouts();
+        $this->checkExecutionTimeouts();
         $this->checkAiProvider();
     }
 
@@ -309,6 +310,61 @@ class FactoryDoctor extends Command
         }
 
         $this->reportPass('Qualification timeouts', sprintf('%d < %d < %d < %d', $provider, $job, $retryAfter, $lease));
+    }
+
+    /**
+     * The execution job's own place in that chain.
+     *
+     * Two inequalities, and both are about something expensive going wrong
+     * silently. A job timeout that does not comfortably exceed the subprocess
+     * timeouts it contains kills a preparation partway through a container
+     * build; a retry-after below the job timeout hands a preparation that is
+     * still running to a second worker, which is a duplicate clone and a
+     * duplicate build.
+     *
+     * Configuration only: nothing here provisions a workspace, consumes a queue
+     * job, or so much as looks at Docker. An incompatible configuration should
+     * be a failed check, not something discovered an hour into a build.
+     */
+    private function checkExecutionTimeouts(): void
+    {
+        $job = (int) config('factory.execution.job_timeout');
+        $git = (int) config('factory.git.timeout');
+        $provision = (int) config('factory.devcontainer.provision_timeout');
+        $retryAfter = (int) config('queue.connections.'.config('queue.default').'.retry_after');
+
+        // Source acquisition and provisioning are sequential, so the budget the
+        // job has to cover is at least their sum — not the larger of the two.
+        $subprocesses = $git + $provision;
+
+        if ($job <= $subprocesses) {
+            $this->reportFail('Execution timeouts', sprintf(
+                'The execution job timeout of %ds does not cover the operations it contains: source acquisition (%ds) '
+                    .'and environment provisioning (%ds) run one after the other, so it must exceed their sum of %ds. '
+                    .'Raise FACTORY_EXECUTION_JOB_TIMEOUT.',
+                $job,
+                $git,
+                $provision,
+                $subprocesses,
+            ));
+
+            return;
+        }
+
+        if ($job >= $retryAfter) {
+            $this->reportFail('Execution timeouts', sprintf(
+                'The queue redelivers a reserved job after %ds, which is not longer than the %ds an execution attempt '
+                    .'may run. A preparation still in progress would be handed to a second worker. Raise the '
+                    .'retry-after of the [%s] queue connection above the execution job timeout.',
+                $retryAfter,
+                $job,
+                (string) config('queue.default'),
+            ));
+
+            return;
+        }
+
+        $this->reportPass('Execution timeouts', sprintf('%d + %d < %d < %d', $git, $provision, $job, $retryAfter));
     }
 
     private function checkAiProvider(): void

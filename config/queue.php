@@ -31,17 +31,23 @@ return [
     | redelivers a reserved job once "retry_after" has elapsed, whether or not
     | the original worker is still running it. It must therefore be longer than
     | the longest job this application runs, or a slow attempt is duplicated
-    | while it is still working. The Factory's longest job is qualification, at
-    | "factory.qualification.job_timeout" seconds per attempt, so the defaults
-    | here keep the required ordering:
+    | while it is still working. The Factory's longest job is workspace
+    | preparation, at "factory.execution.job_timeout" seconds per attempt — it
+    | clones a repository and builds a development container, so a duplicate
+    | delivery of one is a second worker starting work with live external side
+    | effects. The defaults here keep the required ordering:
     |
     |   AI provider timeout (60)
-    |     < job timeout (120)
-    |       < queue retry-after (150)
-    |         < qualification claim lease (900)
+    |     < qualification job timeout (120)
+    |       < execution job timeout (5400)
+    |         < queue retry-after (5700)
+    |           < qualification claim lease (7200)
     |
-    | Operators who raise FACTORY_QUALIFICATION_JOB_TIMEOUT must raise the
-    | retry-after of the backend they actually use by at least as much.
+    | Operators who raise FACTORY_EXECUTION_JOB_TIMEOUT or
+    | FACTORY_QUALIFICATION_JOB_TIMEOUT must raise the retry-after of the
+    | backend they actually use by at least as much. The retry-after belongs to
+    | the whole connection, so a long one applies to intake and qualification
+    | as well; see the note in config/factory.php.
     |
     */
 
@@ -58,7 +64,7 @@ return [
             'queue' => env('DB_QUEUE', 'default'),
             // Longer than the qualification job timeout (120s) so a slow
             // attempt is never redelivered while it is still running.
-            'retry_after' => (int) env('DB_QUEUE_RETRY_AFTER', 150),
+            'retry_after' => (int) env('DB_QUEUE_RETRY_AFTER', 5700),
             'after_commit' => false,
         ],
 
@@ -66,7 +72,7 @@ return [
             'driver' => 'beanstalkd',
             'host' => env('BEANSTALKD_QUEUE_HOST', 'localhost'),
             'queue' => env('BEANSTALKD_QUEUE', 'default'),
-            'retry_after' => (int) env('BEANSTALKD_QUEUE_RETRY_AFTER', 150),
+            'retry_after' => (int) env('BEANSTALKD_QUEUE_RETRY_AFTER', 5700),
             'block_for' => 0,
             'after_commit' => false,
         ],
@@ -89,7 +95,7 @@ return [
             'driver' => 'redis',
             'connection' => env('REDIS_QUEUE_CONNECTION', 'default'),
             'queue' => env('REDIS_QUEUE', 'default'),
-            'retry_after' => (int) env('REDIS_QUEUE_RETRY_AFTER', 150),
+            'retry_after' => (int) env('REDIS_QUEUE_RETRY_AFTER', 5700),
             'block_for' => null,
             'after_commit' => false,
         ],

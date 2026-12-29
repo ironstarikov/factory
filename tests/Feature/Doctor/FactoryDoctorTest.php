@@ -6,6 +6,7 @@ use Illuminate\Process\Exceptions\ProcessTimedOutException;
 use Illuminate\Process\ProcessResult;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Facades\Queue;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Process\Exception\ProcessTimedOutException as SymfonyTimeoutException;
 use Symfony\Component\Process\Process as SymfonyProcess;
@@ -333,7 +334,12 @@ class FactoryDoctorTest extends TestCase
 
     public function test_a_timeout_chain_that_is_out_of_order_fails_its_check(): void
     {
-        config()->set('factory.qualification.job_timeout', 600);
+        // A qualification attempt allowed to outlive the queue's retry-after,
+        // which is the inversion the chain exists to rule out.
+        config()->set(
+            'factory.qualification.job_timeout',
+            (int) config('queue.connections.database.retry_after') + 1,
+        );
 
         Process::fake($this->healthyHost());
 
@@ -341,6 +347,63 @@ class FactoryDoctorTest extends TestCase
             ->expectsOutputToContain('Qualification timeouts')
             ->expectsOutputToContain('out of order')
             ->assertFailed();
+    }
+
+    /**
+     * The execution job has to be able to contain the operations it runs.
+     *
+     * Source acquisition and provisioning happen one after the other, so a job
+     * timeout below their sum would kill a preparation partway through a
+     * container build however generous each individual subprocess timeout is.
+     */
+    public function test_an_execution_timeout_that_cannot_contain_preparation_fails_its_check(): void
+    {
+        config()->set('factory.execution.job_timeout', (int) config('factory.devcontainer.provision_timeout'));
+
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('Execution timeouts')
+            ->expectsOutputToContain('run one after the other')
+            ->assertFailed();
+    }
+
+    public function test_a_retry_after_below_the_execution_timeout_fails_its_check(): void
+    {
+        config()->set('queue.connections.database.retry_after', (int) config('factory.execution.job_timeout'));
+
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('Execution timeouts')
+            ->expectsOutputToContain('handed to a second worker')
+            ->assertFailed();
+    }
+
+    /**
+     * The whole point of diagnosing this ahead of time: finding an
+     * incompatible execution timeout must not cost a clone, a container or a
+     * consumed queue job.
+     */
+    public function test_the_execution_timeout_check_provisions_nothing_and_consumes_no_job(): void
+    {
+        config()->set('queue.connections.database.retry_after', 60);
+
+        Process::fake($this->healthyHost());
+        Queue::fake();
+
+        $this->artisan('factory:doctor')->assertFailed();
+
+        // No workspace was allocated under the root, and nothing was built,
+        // run or dispatched to find the answer.
+        $this->assertSame([], glob($this->workspace.'/*'));
+
+        Queue::assertNothingPushed();
+
+        Process::assertDidntRun(fn ($process) => (bool) preg_match(
+            '/devcontainer (up|exec)|docker (run|build)|queue:work/',
+            (string) $process->command,
+        ));
     }
 
     public function test_a_missing_ai_provider_key_fails_its_check(): void

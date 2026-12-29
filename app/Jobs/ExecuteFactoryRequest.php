@@ -4,48 +4,116 @@ namespace App\Jobs;
 
 use App\Enums\FactoryRequestStatus;
 use App\Enums\QualificationStrategy;
+use App\Execution\ExecutionFailure;
+use App\Execution\PreparationNotRecorded;
+use App\Intake\UnavailableRepositoryException;
 use App\Models\FactoryRequest;
+use App\Models\Repository;
+use App\Workspaces\GitReference;
+use App\Workspaces\Workspace;
+use App\Workspaces\WorkspaceException;
+use App\Workspaces\WorkspaceManager;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+use Throwable;
 
 /**
- * The execution entry point: where qualified work arrives.
+ * The execution entry point: where qualified work acquires somewhere to work.
  *
- * It performs no execution. Step 0 ends at the handover, and this job exists to
- * prove the handover happened and can be consumed — it records receipt on the
- * request and stops. It does not call AI, plan, read a repository, change a
- * file, run a command, deploy anything, or create further work. Nothing about
- * the request's status changes: a received request is still `qualified`,
- * because the requested work has not been performed.
+ * It claims one accepted, qualified request, acquires its registered
+ * repository's source at the effective reference qualification was admitted
+ * against, provisions the development environment that checkout declares, and
+ * records the result on the request. Then it stops. **It runs no strategy.**
+ * It calls no AI, writes no source, runs no development command, publishes no
+ * branch and creates no further work — `prepared` means the Factory has an
+ * environment for this request, and says nothing about the engineering
+ * objective the request asked for.
  *
  * Like qualification, it takes nothing but a request ID:
  *
  *   ExecuteFactoryRequest::dispatch($factoryRequest->id);
  *
- * Everything it needs to know it reads from the persisted request. The queue
- * payload is never a source of work information: a strategy identifier,
- * instructions or context arriving through the message would be a second,
- * unvalidated route into execution, and only what qualification committed is
- * authoritative.
+ * Everything it acts on it reads from the persisted request. The queue payload
+ * is never a source of work information: a strategy identifier, a repository
+ * credential, a Git reference or natural-language instructions arriving through
+ * the message would be a second, unvalidated route into execution, and only
+ * what qualification committed is authoritative. The one thing the message does
+ * carry is the workspace identifier this delivery would reserve, which the job
+ * generates for itself — an internal token, not work information, and fixed at
+ * construction so that a redelivery and the failure callback agree on it.
  *
  * Eligibility is re-checked on delivery, because the message proves only that
  * something once dispatched it. A request that no longer exists, is not
  * `qualified`, carries an unsupported strategy or carries a decision that is
  * not an acceptance is rejected and acknowledged: redelivery cannot make any of
  * those true, so retrying would only repeat the same rejection.
+ *
+ * The order of what follows is the whole design:
+ *
+ * 1. **Claim**, atomically, reserving a workspace identifier. Nothing external
+ *    has happened yet, and a duplicate delivery stops here.
+ * 2. **Preflight** the repository, from persisted registry facts alone.
+ * 3. **Record** where the workspace will be, before it exists.
+ * 4. **Acquire** the source, then record the exact commit — before provisioning.
+ * 5. **Provision** the environment, then record it and become `prepared`.
+ *
+ * Every write after the claim is guarded by the reserved identifier and by the
+ * request still being `preparing`, so only the attempt that claimed the request
+ * can record anything about it, and a stale delivery cannot overwrite a
+ * prepared request or touch another request's state.
+ *
+ * One attempt, no automatic retries, and no automatic recovery of any kind. A
+ * clone, a build or a readiness check that failed is not retried: it has
+ * external side effects and repeating it would multiply them. A worker killed
+ * abruptly leaves the request `preparing`, which is an observable interrupted
+ * state requiring an operator — nothing reclaims it, nothing expires the claim
+ * and nothing rebuilds the environment.
  */
 class ExecuteFactoryRequest implements ShouldQueue
 {
     use Queueable;
 
+    /**
+     * One attempt. Workspace preparation clones repositories and builds
+     * containers; an automatic second attempt would do both again.
+     */
+    public int $tries = 1;
+
+    /**
+     * Wall-clock limit for the whole attempt, read by the worker from here.
+     *
+     * It bounds the *sum* of source acquisition, configuration interpretation,
+     * provisioning and readiness verification, so it is necessarily larger than
+     * any one of their subprocess timeouts, and it must stay below the queue's
+     * retry-after.
+     */
+    public int $timeout;
+
+    /**
+     * The workspace this delivery would reserve, and its ownership token.
+     *
+     * Generated when the job is **constructed**, not when it runs, and
+     * serialised with the message — exactly like the qualification claim ID. A
+     * redelivery of the same message therefore carries the same token, so the
+     * failure callback can establish ownership, and the claim's "no workspace
+     * association" guard is what actually stops a second workspace from being
+     * allocated.
+     */
+    public readonly string $workspaceId;
+
     public function __construct(
         public readonly string $factoryRequestId,
+        ?string $workspaceId = null,
     ) {
+        $this->workspaceId = $workspaceId ?? (string) Str::ulid();
+        $this->timeout = (int) config('factory.execution.job_timeout');
+
         $this->onQueue(config('factory.execution.queue'));
     }
 
-    public function handle(): void
+    public function handle(WorkspaceManager $workspaces): void
     {
         $request = FactoryRequest::find($this->factoryRequestId);
 
@@ -61,23 +129,306 @@ class ExecuteFactoryRequest implements ShouldQueue
             return;
         }
 
-        if (! $request->recordExecutionReceipt()) {
-            // Either a redelivery of a receipt already recorded, or the request
-            // moved out of `qualified` between the checks above and the write.
-            // Both mean this delivery must do nothing.
+        if (! $request->claimForExecution($this->workspaceId)) {
+            // Either a redelivery of a claim already made, or the request moved
+            // out of `qualified` between the checks above and the write. Both
+            // mean this delivery must do nothing — and in particular must not
+            // allocate a workspace of its own.
             Log::info('Ignored a duplicate execution delivery for a factory request.', [
                 'factory_request_id' => $request->id,
+                'status' => $request->status->value,
+                'workspace_id' => $request->workspace_id,
                 'execution_received_at' => $request->execution_received_at?->toIso8601String(),
             ]);
 
             return;
         }
 
-        Log::info('Execution received a qualified factory request.', [
+        Log::info('Claimed a qualified factory request for workspace preparation.', [
             'factory_request_id' => $request->id,
             'strategy' => $request->strategy,
+            'workspace_id' => $this->workspaceId,
+        ]);
+
+        $this->prepare($request, $workspaces);
+    }
+
+    /**
+     * Acquire and provision this request's development environment.
+     *
+     * Reached only by the attempt that claimed the request. Every failure in
+     * here is operational: it is recorded under `execution_failure`, the
+     * qualification decision and the selected strategy are left alone, and the
+     * job is reported as failed so that it appears in the failed-jobs table
+     * rather than being quietly acknowledged.
+     */
+    private function prepare(FactoryRequest $request, WorkspaceManager $workspaces): void
+    {
+        try {
+            $repository = $this->admittedRepository($request);
+
+            $workspace = $this->acquire($request, $repository, $workspaces);
+
+            $this->provision($request, $workspace, $workspaces);
+        } catch (WorkspaceException $exception) {
+            $this->failPreparation(
+                $request,
+                // The fallback phase covers only the failures the Workspace
+                // Manager raises before it has entered a stage of its own, and
+                // all of those happen while claiming the workspace directory.
+                ExecutionFailure::fromWorkspace($exception, ExecutionFailure::WORKSPACE_ALLOCATION),
+                $exception,
+            );
+        } catch (UnavailableRepositoryException $exception) {
+            $this->failPreparation(
+                $request,
+                ExecutionFailure::repositoryUnavailable($exception->reason, $exception->getMessage()),
+                $exception,
+            );
+        } catch (PreparationNotRecorded $exception) {
+            // The environment, or the checkout, is real and the request does
+            // not say so. Nothing is deleted and nothing is recorded over the
+            // top of whoever did move the request: this is reported, loudly,
+            // and left for an operator.
+            Log::error('A factory request could not record its workspace preparation.', [
+                'factory_request_id' => $request->id,
+                'workspace_id' => $this->workspaceId,
+                'status' => $request->fresh()?->status->value,
+                'reason' => $exception->getMessage(),
+            ]);
+
+            $this->fail($exception);
+        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Repository availability preflight
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * The registered repository this request was admitted against, if the
+     * Factory may still work on it.
+     *
+     * Persisted facts only, and the same ones intake and qualification already
+     * ask for: an association, an effective reference, a registration that is
+     * enabled, a recorded successful verification and a stored credential. No
+     * GitHub call, no clone, no credential decryption and no AI — the Workspace
+     * Manager performs the identity and access checks itself, with the
+     * repository's own credential, and duplicating them here would cost a round
+     * trip to learn nothing new. Comprehensive repository verification is not
+     * repeated either: it is an onboarding decision, not a per-request one.
+     *
+     * Administrative availability is a gate on *beginning* work. A repository
+     * disabled after this point does not terminate a preparation already under
+     * way, and nothing monitors it for one.
+     *
+     * @throws UnavailableRepositoryException
+     */
+    private function admittedRepository(FactoryRequest $request): Repository
+    {
+        $repositoryId = (string) $request->repository_id;
+        $repository = $request->repository()->first();
+
+        if ($repository === null) {
+            // Either a request recorded before repository targeting became
+            // mandatory, or one whose registration has since been removed.
+            // Neither becomes executable by being delivered.
+            throw UnavailableRepositoryException::notRegistered($repositoryId);
+        }
+
+        if (! $repository->enabled) {
+            throw UnavailableRepositoryException::disabled($repositoryId);
+        }
+
+        if (! $repository->hasBeenVerified()) {
+            throw UnavailableRepositoryException::notVerified($repositoryId);
+        }
+
+        if (! $repository->hasCredentials()) {
+            throw UnavailableRepositoryException::withoutCredentials($repositoryId);
+        }
+
+        // The effective reference was validated at admission and is immutable,
+        // so this is a guard rather than a decision; it is asked because the
+        // alternative is handing an unusable value to Git.
+        if (! GitReference::isValid((string) $request->target_ref)) {
+            throw UnavailableRepositoryException::unusableDefaultBranch($repositoryId);
+        }
+
+        return $repository;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Source acquisition
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Acquire the request's registered repository at its effective reference.
+     *
+     * The reference is passed explicitly and comes from the request, never from
+     * the repository's *current* default branch: a request admitted against
+     * `main` stays admitted against `main` however the registration changes
+     * afterwards.
+     *
+     * The workspace location is persisted before anything creates it, and the
+     * acquired commit before anything is provisioned from it. A guarded write
+     * that does not apply stops preparation where it stands — the workspace is
+     * kept exactly as it is, for an operator to inspect.
+     *
+     * @throws WorkspaceException
+     * @throws PreparationNotRecorded
+     */
+    private function acquire(
+        FactoryRequest $request,
+        Repository $repository,
+        WorkspaceManager $workspaces,
+    ): Workspace {
+        $path = Workspace::pathFor($this->workspaceId);
+
+        if (! $request->recordWorkspaceLocation($this->workspaceId, $path)) {
+            throw PreparationNotRecorded::workspaceLocation();
+        }
+
+        $workspace = $workspaces->checkout($repository, (string) $request->target_ref, $this->workspaceId);
+
+        if (! $request->recordAcquiredSource($this->workspaceId, $workspace->commit)) {
+            throw PreparationNotRecorded::acquiredSource($workspace->commit);
+        }
+
+        Log::info('Acquired the source for a factory request.', [
+            'factory_request_id' => $request->id,
+            'workspace_id' => $workspace->id,
+            'source_commit' => $workspace->commit,
+            'branch' => $workspace->branch,
+        ]);
+
+        return $workspace;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Environment provisioning
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Provision the environment the acquired checkout declares, and record it.
+     *
+     * The same Workspace Manager operation the administrative prepare command
+     * uses, with the same Development Environment Contract checks and the same
+     * readiness verification. Every accepted request gets the identical
+     * process: there are no strategy-dependent workspace profiles.
+     *
+     * The environment is deliberately left running afterwards. Releasing it is
+     * an explicit act — the next milestone consumes it, or an operator releases
+     * it with "php artisan factory:workspace:release".
+     *
+     * @throws WorkspaceException
+     * @throws PreparationNotRecorded
+     */
+    private function provision(
+        FactoryRequest $request,
+        Workspace $workspace,
+        WorkspaceManager $workspaces,
+    ): void {
+        $prepared = $workspaces->provision($workspace);
+
+        if (! $request->recordPreparedWorkspace($this->workspaceId, FactoryRequest::environmentOf($prepared))) {
+            throw PreparationNotRecorded::preparedEnvironment($prepared);
+        }
+
+        Log::info('Prepared a development environment for a factory request.', [
+            'factory_request_id' => $request->id,
+            'workspace_id' => $workspace->id,
+            'container_id' => $prepared->shortContainerId(),
+            'source_commit' => $workspace->commit,
         ]);
     }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Failure
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Record one operational preparation failure, and report the job failed.
+     *
+     * The write is guarded by the same ownership token as every other
+     * preparation write, so it cannot mark a prepared request as failed and
+     * cannot reach a request this attempt does not own. Nothing is cleaned up:
+     * the checkout, the working branch, the container and any retained
+     * diagnostics are all left where they are.
+     */
+    private function failPreparation(
+        FactoryRequest $request,
+        ExecutionFailure $failure,
+        Throwable $exception,
+    ): void {
+        $recorded = $request->recordExecutionFailure(
+            $this->workspaceId,
+            $failure->toArray(now()->toIso8601String()),
+        );
+
+        Log::error('Workspace preparation failed for a factory request.', [
+            'factory_request_id' => $request->id,
+            'workspace_id' => $this->workspaceId,
+            'phase' => $failure->phase,
+            'type' => $failure->type,
+            'container_id' => $failure->containerId,
+            'diagnostics_path' => $failure->diagnosticsPath,
+            'recorded' => $recorded,
+            // The Workspace Manager writes its own sentences and forwards no
+            // subprocess output, so this is safe to log in full — including the
+            // host paths the API representation withholds.
+            'reason' => $exception->getMessage(),
+        ]);
+
+        $this->fail($exception);
+    }
+
+    /**
+     * Mark the request failed once the queue has given up on this job.
+     *
+     * Reached after a timeout, after an uncaught failure, and after this job
+     * failed itself above. The write is the same guarded one, which is what
+     * makes it safe to call blindly: an exhausted duplicate delivery, a
+     * callback for a request that has since been prepared, and a second call
+     * after {@see self::failPreparation()} already recorded the specific
+     * failure all find the guard unsatisfied and write nothing.
+     */
+    public function failed(?Throwable $exception): void
+    {
+        $request = FactoryRequest::find($this->factoryRequestId);
+
+        if ($request === null) {
+            return;
+        }
+
+        $failure = ExecutionFailure::fromThrowable($exception);
+
+        if (! $request->recordExecutionFailure($this->workspaceId, $failure->toArray(now()->toIso8601String()))) {
+            return;
+        }
+
+        Log::error('An execution attempt failed and recorded an operational failure.', [
+            'factory_request_id' => $request->id,
+            'workspace_id' => $this->workspaceId,
+            'phase' => $failure->phase,
+            'type' => $failure->type,
+            'exception' => $exception === null ? null : $exception::class,
+        ]);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Eligibility
+    |--------------------------------------------------------------------------
+    */
 
     /**
      * Whether the persisted request really is accepted, qualified work.

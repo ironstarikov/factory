@@ -2,18 +2,21 @@
 
 namespace Tests\Feature\Configuration;
 
+use App\Jobs\ExecuteFactoryRequest;
 use App\Jobs\QualifyFactoryRequest;
 use Illuminate\Support\Env;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
- * The timeout chain that spans the AI provider, the job, the queue backend and
- * the qualification claim.
+ * The timeout chain that spans the AI provider, the two queued jobs, the queue
+ * backend and the qualification claim.
  *
  * Nothing in the application enforces the ordering at runtime — these are
  * configuration defaults — so it is asserted here instead, including for the
- * leasing backends an operator may switch to.
+ * leasing backends an operator may switch to. "php artisan factory:doctor"
+ * asserts the same chain against whatever an installation is actually
+ * configured with.
  */
 class TimeoutConfigurationTest extends TestCase
 {
@@ -21,8 +24,50 @@ class TimeoutConfigurationTest extends TestCase
     {
         $this->assertSame(60, (int) config('factory.qualification.timeout'));
         $this->assertSame(120, (int) config('factory.qualification.job_timeout'));
-        $this->assertSame(150, (int) config('queue.connections.database.retry_after'));
-        $this->assertSame(900, (int) config('factory.qualification.lease'));
+        $this->assertSame(5400, (int) config('factory.execution.job_timeout'));
+        $this->assertSame(5700, (int) config('queue.connections.database.retry_after'));
+        $this->assertSame(7200, (int) config('factory.qualification.lease'));
+    }
+
+    /**
+     * The execution job is the longest-running thing the Factory queues, and
+     * the timeout that bounds it has to contain the whole of preparation.
+     *
+     * Source acquisition and provisioning run one after the other, so the
+     * budget is their sum rather than the larger of the two: a single
+     * subprocess timeout is not the preparation time budget.
+     */
+    public function test_the_execution_job_timeout_contains_the_whole_of_preparation(): void
+    {
+        $execution = (int) config('factory.execution.job_timeout');
+        $git = (int) config('factory.git.timeout');
+        $provision = (int) config('factory.devcontainer.provision_timeout');
+
+        $this->assertGreaterThan($git + $provision, $execution);
+
+        // Longer than every other job, and still shorter than a redelivery.
+        $this->assertGreaterThan((int) config('factory.qualification.job_timeout'), $execution);
+        $this->assertLessThan((int) config('queue.connections.database.retry_after'), $execution);
+    }
+
+    public function test_execution_has_a_queue_of_its_own_and_one_attempt(): void
+    {
+        $this->assertSame('execution', (string) config('factory.execution.queue'));
+
+        // Intake and qualification stay where they were.
+        $this->assertSame('default', (string) config('factory.intake.queue'));
+        $this->assertSame('default', (string) config('factory.qualification.queue'));
+
+        // One attempt, and deliberately not configurable: preparation clones
+        // repositories and builds containers.
+        $this->assertSame(1, (new ExecuteFactoryRequest('01ARZ3NDEKTSV4RRFFQ69G5FAV'))->tries);
+    }
+
+    public function test_the_execution_job_reads_its_per_attempt_timeout_from_configuration(): void
+    {
+        config(['factory.execution.job_timeout' => 4321]);
+
+        $this->assertSame(4321, (new ExecuteFactoryRequest('01ARZ3NDEKTSV4RRFFQ69G5FAV'))->timeout);
     }
 
     /**
@@ -73,11 +118,13 @@ class TimeoutConfigurationTest extends TestCase
     {
         $providerTimeout = (int) config('factory.qualification.timeout');
         $jobTimeout = (int) config('factory.qualification.job_timeout');
+        $executionTimeout = (int) config('factory.execution.job_timeout');
         $retryAfter = (int) config('queue.connections.database.retry_after');
         $lease = (int) config('factory.qualification.lease');
 
         $this->assertLessThan($jobTimeout, $providerTimeout);
-        $this->assertLessThan($retryAfter, $jobTimeout);
+        $this->assertLessThan($executionTimeout, $jobTimeout);
+        $this->assertLessThan($retryAfter, $executionTimeout);
         $this->assertLessThan($lease, $retryAfter);
     }
 
@@ -91,6 +138,8 @@ class TimeoutConfigurationTest extends TestCase
     {
         $retryAfter = (int) config("queue.connections.{$connection}.retry_after");
 
+        // Against the longest job, not merely against qualification's.
+        $this->assertGreaterThan((int) config('factory.execution.job_timeout'), $retryAfter);
         $this->assertGreaterThan((int) config('factory.qualification.job_timeout'), $retryAfter);
         $this->assertLessThan((int) config('factory.qualification.lease'), $retryAfter);
     }
@@ -125,6 +174,7 @@ class TimeoutConfigurationTest extends TestCase
         return [
             'provider timeout' => ['factory', 'FACTORY_QUALIFICATION_TIMEOUT', 'qualification.timeout'],
             'job timeout' => ['factory', 'FACTORY_QUALIFICATION_JOB_TIMEOUT', 'qualification.job_timeout'],
+            'execution job timeout' => ['factory', 'FACTORY_EXECUTION_JOB_TIMEOUT', 'execution.job_timeout'],
             'claim lease' => ['factory', 'FACTORY_QUALIFICATION_LEASE', 'qualification.lease'],
             'git timeout' => ['factory', 'FACTORY_GIT_TIMEOUT', 'git.timeout'],
             'environment provisioning' => ['factory', 'FACTORY_DEVCONTAINER_PROVISION_TIMEOUT', 'devcontainer.provision_timeout'],

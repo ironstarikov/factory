@@ -644,7 +644,12 @@ class RepositoryTargetingTest extends TestCase
         $recorded = FactoryRequest::sole();
 
         $this->assertSame('main', $recorded->target_ref);
-        $this->assertFalse(array_key_exists('source_commit', $recorded->getAttributes()));
+
+        // The column exists — workspace preparation fills it in — and intake
+        // leaves it alone: a reference is what was asked for, and the commit it
+        // resolves to is a fact about a checkout that does not exist yet.
+        $this->assertNull($recorded->source_commit);
+        $this->assertNull($recorded->workspace_id);
     }
 
     /** A repository that is deleted cannot take its historical requests with it. */

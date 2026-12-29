@@ -20,6 +20,28 @@ use RuntimeException;
  */
 class WorkspaceException extends RuntimeException
 {
+    /**
+     * Which named failure this is, as a stable machine-readable slug.
+     *
+     * The snake_case name of the constructor that built it, and nothing
+     * cleverer: it exists because a caller that has to *record* a failure —
+     * Factory Request execution does — needs to distinguish an authentication
+     * rejection from a clone that failed, or a reference that does not exist
+     * from a working branch that could not be created, and {@see self::$phase}
+     * is deliberately too coarse for that. Reading the sentence instead would
+     * make every message a public contract.
+     */
+    public ?string $type = null;
+
+    /**
+     * Whether this failure's own message names a path on the Factory host.
+     *
+     * Those messages are written for an administrator at a terminal. Anything
+     * that serves a failure to a caller — the status endpoint does — must
+     * substitute its own sentence rather than forward one of these.
+     */
+    public bool $namesHostPath = false;
+
     /** The workspace this failed in, once one has been allocated. */
     public ?string $workspaceId = null;
 
@@ -98,13 +120,41 @@ class WorkspaceException extends RuntimeException
 
     /*
     |--------------------------------------------------------------------------
+    | Building one
+    |--------------------------------------------------------------------------
+    |
+    | Every named constructor below goes through one of these two, which do
+    | nothing but attach the classification. They are private: the type is a
+    | property of which failure this is, not something a caller may assert.
+    |
+    */
+
+    private static function because(string $type, string $message): self
+    {
+        $exception = new self($message);
+        $exception->type = $type;
+
+        return $exception;
+    }
+
+    /** The same, for a message that names a path on the Factory host. */
+    private static function becauseOfAHostPath(string $type, string $message): self
+    {
+        $exception = self::because($type, $message);
+        $exception->namesHostPath = true;
+
+        return $exception;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Repository identity and credentials
     |--------------------------------------------------------------------------
     */
 
     public static function missingCredentials(string $repository): self
     {
-        return new self(sprintf(
+        return self::because('missing_credentials', sprintf(
             'No credential is stored for [%s]. Supply one with "php artisan factory:repository:credentials".',
             $repository,
         ));
@@ -112,7 +162,7 @@ class WorkspaceException extends RuntimeException
 
     public static function identityNotConfirmed(string $repository, string $because): self
     {
-        return new self(sprintf(
+        return self::because('identity_not_confirmed', sprintf(
             'The registered identity of [%s] could not be confirmed with GitHub. %s',
             $repository,
             $because,
@@ -121,7 +171,7 @@ class WorkspaceException extends RuntimeException
 
     public static function identityMismatch(string $repository, int $registered, int $actual): self
     {
-        return new self(sprintf(
+        return self::because('identity_mismatch', sprintf(
             'GitHub repository [%s] now has ID %d, but it is registered here as %d. The repository has been replaced, '
                 .'transferred or re-created, so the registered credential may no longer belong to it. Review the registration; '
                 .'the Factory never synchronises repository metadata on its own.',
@@ -133,7 +183,7 @@ class WorkspaceException extends RuntimeException
 
     public static function renamed(string $registered, string $actual): self
     {
-        return new self(sprintf(
+        return self::because('renamed', sprintf(
             'The repository registered as [%s] is now called [%s] on GitHub. Registering it again will not repair this: '
                 .'"php artisan factory:repository:add" is inert for a repository that is already registered, so the stored '
                 .'name, credential and state are kept as they are. The Factory never synchronises repository metadata on '
@@ -145,7 +195,7 @@ class WorkspaceException extends RuntimeException
 
     public static function sourceLocationChanged(string $repository): self
     {
-        return new self(sprintf(
+        return self::because('source_location_changed', sprintf(
             'GitHub reports a different clone URL for [%s] than the one registered here. The registered source location '
                 .'is no longer authoritative, so nothing was cloned.',
             $repository,
@@ -154,7 +204,7 @@ class WorkspaceException extends RuntimeException
 
     public static function unsafeCloneUrl(string $repository): self
     {
-        return new self(sprintf(
+        return self::because('unsafe_clone_url', sprintf(
             'The registered clone URL for [%s] is not the canonical credential-free HTTPS GitHub URL for that repository, '
                 .'so it was refused. Expected "%s".',
             $repository,
@@ -170,7 +220,7 @@ class WorkspaceException extends RuntimeException
 
     public static function workspaceRootNotAbsolute(string $root): self
     {
-        return new self(sprintf(
+        return self::becauseOfAHostPath('workspace_root_not_absolute', sprintf(
             'The configured workspace root [%s] is not an absolute path. Set FACTORY_WORKSPACE_ROOT to an absolute path.',
             $root,
         ));
@@ -178,7 +228,7 @@ class WorkspaceException extends RuntimeException
 
     public static function workspaceRootMissing(string $root): self
     {
-        return new self(sprintf(
+        return self::becauseOfAHostPath('workspace_root_missing', sprintf(
             'The configured workspace root [%s] does not exist. Create it as the sysadmin and give it to the Factory '
                 .'identity; the Factory never creates or repairs it.',
             $root,
@@ -187,12 +237,12 @@ class WorkspaceException extends RuntimeException
 
     public static function workspaceRootNotADirectory(string $root): self
     {
-        return new self(sprintf('The configured workspace root [%s] is not a directory.', $root));
+        return self::becauseOfAHostPath('workspace_root_not_a_directory', sprintf('The configured workspace root [%s] is not a directory.', $root));
     }
 
     public static function workspaceRootNotWritable(string $root): self
     {
-        return new self(sprintf(
+        return self::becauseOfAHostPath('workspace_root_not_writable', sprintf(
             'The workspace root [%s] is not writable by this identity. Check its owner and mode.',
             $root,
         ));
@@ -200,7 +250,7 @@ class WorkspaceException extends RuntimeException
 
     public static function workspaceExists(string $path): self
     {
-        return new self(sprintf(
+        return self::becauseOfAHostPath('workspace_exists', sprintf(
             'The workspace directory [%s] already exists. Nothing was reused or overwritten.',
             $path,
         ));
@@ -208,7 +258,7 @@ class WorkspaceException extends RuntimeException
 
     public static function allocationFailed(string $path): self
     {
-        return new self(sprintf('The workspace directory [%s] could not be created.', $path));
+        return self::becauseOfAHostPath('allocation_failed', sprintf('The workspace directory [%s] could not be created.', $path));
     }
 
     /*
@@ -219,12 +269,12 @@ class WorkspaceException extends RuntimeException
 
     public static function gitMissing(): self
     {
-        return new self('Git is not installed, or is not on the PATH of this process.');
+        return self::because('git_missing', 'Git is not installed, or is not on the PATH of this process.');
     }
 
     public static function authenticationFailed(string $repository): self
     {
-        return new self(sprintf(
+        return self::because('authentication_failed', sprintf(
             'GitHub rejected the registered credential for [%s] during the clone. Check that the token is current and '
                 .'grants "Contents: Read" for that repository.',
             $repository,
@@ -233,12 +283,12 @@ class WorkspaceException extends RuntimeException
 
     public static function cloneFailed(string $repository): self
     {
-        return new self(sprintf('The repository [%s] could not be cloned.', $repository));
+        return self::because('clone_failed', sprintf('The repository [%s] could not be cloned.', $repository));
     }
 
     public static function timedOut(string $operation, int $seconds): self
     {
-        return new self(sprintf(
+        return self::because('timed_out', sprintf(
             '%s did not finish within %d seconds. Raise FACTORY_GIT_TIMEOUT if the repository is genuinely this large.',
             $operation,
             $seconds,
@@ -253,7 +303,7 @@ class WorkspaceException extends RuntimeException
 
     public static function invalidReference(string $reference): self
     {
-        return new self(sprintf(
+        return self::because('invalid_reference', sprintf(
             'The Git reference [%s] is not a usable branch name, tag name or full commit ID. %s',
             $reference,
             GitReference::REQUIREMENT,
@@ -262,7 +312,7 @@ class WorkspaceException extends RuntimeException
 
     public static function referenceNotFound(string $reference): self
     {
-        return new self(sprintf(
+        return self::because('reference_not_found', sprintf(
             'No branch, tag or commit [%s] exists in the cloned repository. Nothing was checked out, and the default '
                 .'branch was deliberately not used instead.',
             $reference,
@@ -271,7 +321,7 @@ class WorkspaceException extends RuntimeException
 
     public static function ambiguousReference(string $reference): self
     {
-        return new self(sprintf(
+        return self::because('ambiguous_reference', sprintf(
             'The reference [%s] is both a branch and a tag in this repository, and they point at different commits. '
                 .'Ask for one of them explicitly, as "refs/heads/…" or "refs/tags/…" is not supported here.',
             $reference,
@@ -280,12 +330,12 @@ class WorkspaceException extends RuntimeException
 
     public static function branchCreationFailed(string $branch): self
     {
-        return new self(sprintf('The working branch [%s] could not be created.', $branch));
+        return self::because('branch_creation_failed', sprintf('The working branch [%s] could not be created.', $branch));
     }
 
     public static function checkoutNotUsable(string $because): self
     {
-        return new self(sprintf('The prepared checkout did not verify: %s.', $because));
+        return self::because('checkout_not_usable', sprintf('The prepared checkout did not verify: %s.', $because));
     }
 
     /*
@@ -296,7 +346,7 @@ class WorkspaceException extends RuntimeException
 
     public static function missingDevContainerDefinition(string $relative): self
     {
-        return new self(sprintf(
+        return self::because('missing_dev_container_definition', sprintf(
             'The acquired checkout has no [%s]. A repository the Factory can work on declares its own development '
                 .'environment: the Factory installs no language runtimes, dependencies or services of its own.',
             $relative,
@@ -305,7 +355,7 @@ class WorkspaceException extends RuntimeException
 
     public static function unreadableDevContainerDefinition(string $relative): self
     {
-        return new self(sprintf(
+        return self::because('unreadable_dev_container_definition', sprintf(
             'The Dev Container definition [%s] exists but could not be read by this identity.',
             $relative,
         ));
@@ -313,7 +363,7 @@ class WorkspaceException extends RuntimeException
 
     public static function definitionOutsideWorkspace(string $relative): self
     {
-        return new self(sprintf(
+        return self::because('definition_outside_workspace', sprintf(
             'The Dev Container definition [%s] resolves to a path outside the acquired checkout, so it was refused. '
                 .'Only a definition the Factory itself acquired is provisioned.',
             $relative,
@@ -322,7 +372,7 @@ class WorkspaceException extends RuntimeException
 
     public static function invalidConfiguration(string $because): self
     {
-        return new self(sprintf(
+        return self::because('invalid_configuration', sprintf(
             'The repository\'s Dev Container definition could not be used: %s. It must be a valid Dev Container '
                 .'definition — JSON with comments is accepted — naming an image, a Dockerfile or a Docker Compose service.',
             $because,
@@ -331,7 +381,7 @@ class WorkspaceException extends RuntimeException
 
     public static function unsupportedConfiguration(string $because): self
     {
-        return new self(sprintf(
+        return self::because('unsupported_configuration', sprintf(
             'The repository\'s Dev Container definition is outside the Development Environment Contract: %s. Nothing '
                 .'was built.',
             $because,
@@ -340,7 +390,7 @@ class WorkspaceException extends RuntimeException
 
     public static function unsupportedEnvironment(string $because): self
     {
-        return new self(sprintf(
+        return self::because('unsupported_environment', sprintf(
             'The development environment that was created is outside the Development Environment Contract: %s. It was '
                 .'left in place for inspection and has not been released.',
             $because,
@@ -355,7 +405,7 @@ class WorkspaceException extends RuntimeException
 
     public static function devContainerCliMissing(): self
     {
-        return new self(
+        return self::because('dev_container_cli_missing',
             'The Dev Container CLI (devcontainer) is not installed, or is not on the PATH of this process. Install it '
                 .'with "npm install -g @devcontainers/cli" and confirm it with "php artisan factory:doctor".'
         );
@@ -363,12 +413,12 @@ class WorkspaceException extends RuntimeException
 
     public static function dockerMissing(): self
     {
-        return new self('Docker is not installed, or is not on the PATH of this process.');
+        return self::because('docker_missing', 'Docker is not installed, or is not on the PATH of this process.');
     }
 
     public static function dockerDaemonUnavailable(): self
     {
-        return new self(
+        return self::because('docker_daemon_unavailable',
             'The Docker daemon is not reachable by this identity. Start Docker and confirm that the identity running '
                 .'the Factory may use its socket; "php artisan factory:doctor" reports both.'
         );
@@ -376,7 +426,7 @@ class WorkspaceException extends RuntimeException
 
     public static function buildFailed(): self
     {
-        return new self(
+        return self::because('build_failed',
             'The development environment\'s container image could not be built. The build is the repository\'s own — '
                 .'its Dockerfile, features or Compose services — and nothing was rebuilt or retried. Read the retained '
                 .'provisioning diagnostics reported below.'
@@ -385,7 +435,7 @@ class WorkspaceException extends RuntimeException
 
     public static function environmentPreparationFailed(): self
     {
-        return new self(
+        return self::because('environment_preparation_failed',
             'The repository\'s own environment preparation failed, so the development environment is not ready. The '
                 .'lifecycle hooks in its Dev Container definition are where dependencies, configuration and development '
                 .'services are installed; the Factory runs them and does not substitute for them. Read the retained '
@@ -395,7 +445,7 @@ class WorkspaceException extends RuntimeException
 
     public static function provisioningFailed(): self
     {
-        return new self(
+        return self::because('provisioning_failed',
             'The development environment could not be provisioned. Read the retained provisioning diagnostics reported '
                 .'below; nothing was rebuilt, replaced or retried.'
         );
@@ -403,7 +453,7 @@ class WorkspaceException extends RuntimeException
 
     public static function invalidProvisioningResponse(string $because): self
     {
-        return new self(sprintf(
+        return self::because('invalid_provisioning_response', sprintf(
             'The Dev Container CLI reported success but %s, so the result was refused. No development environment is '
                 .'considered prepared.',
             $because,
@@ -412,7 +462,7 @@ class WorkspaceException extends RuntimeException
 
     public static function containerNotRunning(string $containerId): self
     {
-        return new self(sprintf(
+        return self::because('container_not_running', sprintf(
             'The development container %s is not running, so the environment is not prepared. A container existing is '
                 .'not a prepared environment.',
             substr($containerId, 0, 12),
@@ -421,7 +471,7 @@ class WorkspaceException extends RuntimeException
 
     public static function containerIdentityNotConfirmed(string $because): self
     {
-        return new self(sprintf(
+        return self::because('container_identity_not_confirmed', sprintf(
             'The development container could not be confirmed as this workspace\'s: %s. Nothing was removed.',
             $because,
         ));
@@ -429,7 +479,7 @@ class WorkspaceException extends RuntimeException
 
     public static function readinessCheckFailed(string $because): self
     {
-        return new self(sprintf(
+        return self::because('readiness_check_failed', sprintf(
             'The development environment came up but did not pass readiness verification: %s. It was left running for '
                 .'inspection, and no prepared workspace was returned.',
             $because,
@@ -444,7 +494,7 @@ class WorkspaceException extends RuntimeException
 
     public static function invalidCommand(): self
     {
-        return new self(
+        return self::because('invalid_command',
             'A development command must be a non-empty list of non-empty arguments. Commands are passed to the '
                 .'development environment as argument arrays, never as host shell strings.'
         );
@@ -452,7 +502,7 @@ class WorkspaceException extends RuntimeException
 
     public static function commandExecutionFailed(string $because): self
     {
-        return new self(sprintf(
+        return self::because('command_execution_failed', sprintf(
             'A development command could not be run inside the prepared environment: %s. This is an infrastructure '
                 .'failure, not a command result.',
             $because,
@@ -467,7 +517,7 @@ class WorkspaceException extends RuntimeException
 
     public static function unknownWorkspace(string $workspaceId): self
     {
-        return new self(sprintf(
+        return self::because('unknown_workspace', sprintf(
             'No workspace [%s] exists under the configured workspace root. Release is addressed by workspace '
                 .'identifier only; host paths and container identifiers are not accepted in its place.',
             $workspaceId,
@@ -476,7 +526,7 @@ class WorkspaceException extends RuntimeException
 
     public static function releaseFailed(string $because): self
     {
-        return new self(sprintf(
+        return self::because('release_failed', sprintf(
             'The development environment could not be released: %s. The source checkout, its working branch and every '
                 .'file in it are untouched.',
             $because,
@@ -491,7 +541,7 @@ class WorkspaceException extends RuntimeException
 
     public static function notAFactoryBranch(string $branch): self
     {
-        return new self(sprintf(
+        return self::because('not_a_factory_branch', sprintf(
             'Only a workspace\'s own Factory working branch may be published, and [%s] is not one. No other branch, '
                 .'and in particular no default branch, is ever pushed.',
             $branch,
@@ -500,7 +550,7 @@ class WorkspaceException extends RuntimeException
 
     public static function branchNotAtCommit(string $branch): self
     {
-        return new self(sprintf(
+        return self::because('branch_not_at_commit', sprintf(
             'The working branch [%s] no longer points at the commit the workspace was prepared at, so nothing was '
                 .'published.',
             $branch,
@@ -509,7 +559,7 @@ class WorkspaceException extends RuntimeException
 
     public static function publishRejected(string $branch): self
     {
-        return new self(sprintf(
+        return self::because('publish_rejected', sprintf(
             'GitHub refused to create the remote branch [%s]. Either the registered credential may not write to this '
                 .'repository — it needs "Contents: Read and write" — or a ruleset or branch protection forbids it, or '
                 .'a branch of that name already exists on the remote. Nothing was forced, overwritten or retried.',
@@ -519,7 +569,7 @@ class WorkspaceException extends RuntimeException
 
     public static function branchAlreadyExisted(string $branch, string $commit): self
     {
-        return new self(sprintf(
+        return self::because('branch_already_existed', sprintf(
             'The remote already has a branch [%s] pointing at %s, so the push updated nothing and this verification '
                 .'did not create it. A branch the Factory did not create is never claimed and never deleted. Establish '
                 .'where that branch came from before verifying again.',
@@ -530,7 +580,7 @@ class WorkspaceException extends RuntimeException
 
     public static function publishUncertain(string $branch, string $commit): self
     {
-        return new self(sprintf(
+        return self::because('publish_uncertain', sprintf(
             'The push of the temporary verification branch [%s] at commit %s did not complete cleanly, and the remote '
                 .'could not then be read to establish what happened. Check the remote for that branch and remove it '
                 .'yourself if it is there; nothing was retried.',
@@ -541,7 +591,7 @@ class WorkspaceException extends RuntimeException
 
     public static function remoteNotReadable(string $branch): self
     {
-        return new self(sprintf(
+        return self::because('remote_not_readable', sprintf(
             'The remote could not be queried for the branch [%s], so what is published there is unknown.',
             $branch,
         ));
@@ -549,7 +599,7 @@ class WorkspaceException extends RuntimeException
 
     public static function publishedBranchMissing(string $branch): self
     {
-        return new self(sprintf(
+        return self::because('published_branch_missing', sprintf(
             'The push of [%s] reported success, but the remote has no such branch. Publishing is therefore not '
                 .'established.',
             $branch,
@@ -558,7 +608,7 @@ class WorkspaceException extends RuntimeException
 
     public static function publishedBranchMismatch(string $branch, string $expected, string $actual): self
     {
-        return new self(sprintf(
+        return self::because('published_branch_mismatch', sprintf(
             'The remote branch [%s] points at %s, not at the %s this verification published. It was left exactly as '
                 .'it is: a branch the Factory cannot prove it created is never deleted.',
             $branch,
@@ -569,7 +619,7 @@ class WorkspaceException extends RuntimeException
 
     public static function remoteBranchRemains(string $branch, string $commit): self
     {
-        return new self(sprintf(
+        return self::because('remote_branch_remains', sprintf(
             'The temporary verification branch [%s], published at commit %s, could not be deleted and is still on the '
                 .'remote. Delete it yourself once you have established why — "git push origin --delete %s" with a '
                 .'credential that may write. Nothing was retried, and the verification was not recorded.',
@@ -581,7 +631,7 @@ class WorkspaceException extends RuntimeException
 
     public static function remoteBranchMoved(string $branch, string $commit): self
     {
-        return new self(sprintf(
+        return self::because('remote_branch_moved', sprintf(
             'The temporary verification branch [%s] no longer points at the commit %s this verification published, so '
                 .'it was deliberately not deleted: something else has written to it. Investigate it manually.',
             $branch,
@@ -597,12 +647,12 @@ class WorkspaceException extends RuntimeException
 
     public static function workspaceNotRemovable(string $because): self
     {
-        return new self(sprintf('The workspace directory could not be removed: %s. Nothing was deleted.', $because));
+        return self::becauseOfAHostPath('workspace_not_removable', sprintf('The workspace directory could not be removed: %s. Nothing was deleted.', $because));
     }
 
     public static function workspaceNotRemoved(string $path): self
     {
-        return new self(sprintf(
+        return self::becauseOfAHostPath('workspace_not_removed', sprintf(
             'The workspace directory [%s] could not be removed in full, and what is left of it is still on disk. '
                 .'Check what holds it open and remove it yourself.',
             $path,
@@ -617,7 +667,7 @@ class WorkspaceException extends RuntimeException
 
     public static function operationTimedOut(string $operation, int $seconds, string $variable): self
     {
-        return new self(sprintf(
+        return self::because('operation_timed_out', sprintf(
             '%s did not finish within %d seconds. Raise %s if this environment legitimately takes this long; nothing '
                 .'was retried.',
             $operation,
