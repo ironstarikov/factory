@@ -244,6 +244,47 @@ class WorkspaceManagerTest extends TestCase
         $this->assertDirectoryDoesNotExist($e->workspacePath.'/repository/.git/refs/heads/factory');
     }
 
+    /*
+    |--------------------------------------------------------------------------
+    | "HEAD" is not a reference the Factory resolves
+    |--------------------------------------------------------------------------
+    |
+    | A clone records "refs/remotes/origin/HEAD" as a symbolic reference to
+    | whichever branch the remote calls default. Resolving an explicit "HEAD"
+    | through it would quietly hand back the default branch for a reference
+    | that names nothing — the silent fallback reference resolution refuses
+    | everywhere else.
+    |
+    */
+
+    public function test_an_explicit_head_reference_does_not_resolve_through_the_origin_head_alias(): void
+    {
+        // The alias exists in the clone, so this is a real resolution the
+        // Factory has to refuse rather than a name that happens to be absent.
+        $e = $this->failureFrom('HEAD');
+
+        $this->assertStringContainsString('No branch, tag or commit [HEAD]', $e->getMessage());
+        $this->assertStringContainsString('the default branch was deliberately not used', $e->getMessage());
+    }
+
+    public function test_the_origin_head_alias_really_is_present_in_the_clone_that_refused_it(): void
+    {
+        // Without this, the test above would pass for the wrong reason: a
+        // reference that resolves to nothing is refused everywhere, and the
+        // behaviour under test is refusing one that *would* have resolved.
+        $e = $this->failureFrom('HEAD');
+
+        $this->assertSame(
+            'refs/remotes/origin/main',
+            $this->inCheckout($e->workspacePath.'/repository', ['symbolic-ref', 'refs/remotes/origin/HEAD']),
+        );
+    }
+
+    public function test_an_ordinary_branch_still_resolves_through_its_remote_tracking_reference(): void
+    {
+        $this->assertSame($this->commits['second'], $this->checkout('feature/widget')->commit);
+    }
+
     #[DataProvider('unusableReferences')]
     public function test_a_reference_that_git_must_never_interpret_is_refused(string $reference): void
     {
@@ -350,6 +391,31 @@ class WorkspaceManagerTest extends TestCase
         $this->assertStringContainsString('is now called [ironstarikov/renamed]', $e->getMessage());
         $this->assertSame('ironstarikov/factory', $this->repository->fresh()->name);
         $this->assertNothingWasAllocated();
+
+        // Registration is inert for a repository that is already registered,
+        // so the recovery it suggests must not be to register it again.
+        $this->assertStringContainsString('Registering it again will not repair this', $e->getMessage());
+        $this->assertStringNotContainsString('Re-register it', $e->getMessage());
+    }
+
+    public function test_re_registering_a_renamed_repository_really_does_not_repair_it(): void
+    {
+        $this->fakeGitHubAndClone($this->repository, [
+            'full_name' => 'ironstarikov/renamed',
+            'clone_url' => 'https://github.com/ironstarikov/renamed.git',
+        ]);
+
+        // The recovery the message used to suggest, carried out: the stored
+        // record is unchanged afterwards, which is why the message changed.
+        $this->artisan('factory:repository:add', ['repository' => 'ironstarikov/renamed'])
+            ->expectsQuestion(
+                'GitHub personal access token for [ironstarikov/renamed]',
+                'github_pat_11ABCDEFG0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789',
+            )
+            ->expectsOutputToContain('already registered; nothing was changed');
+
+        $this->assertSame('ironstarikov/factory', $this->repository->fresh()->name);
+        $this->assertStringContainsString('is now called [ironstarikov/renamed]', $this->failureFrom()->getMessage());
     }
 
     #[DataProvider('unsafeCloneUrls')]

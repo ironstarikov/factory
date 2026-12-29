@@ -26,16 +26,47 @@ class WorkspaceException extends RuntimeException
     /** Where that workspace is, so an operator can inspect what was left behind. */
     public ?string $workspacePath = null;
 
+    /** The source checkout inside it, which is what dev container tooling is pointed at. */
+    public ?string $repositoryPath = null;
+
+    /** The development container, when one was created before the failure. */
+    public ?string $containerId = null;
+
+    /** Where sanitised subprocess output was retained, when any was worth keeping. */
+    public ?string $diagnosticsPath = null;
+
     /**
      * Record which allocated workspace the failure happened in.
      *
      * Failed workspaces are kept, so saying where one is is the difference
      * between a report an operator can act on and one they cannot.
      */
-    public function inWorkspace(string $id, string $path): self
+    public function inWorkspace(string $id, string $path, ?string $repositoryPath = null): self
     {
         $this->workspaceId = $id;
         $this->workspacePath = $path;
+        $this->repositoryPath = $repositoryPath;
+
+        return $this;
+    }
+
+    /**
+     * Record the development container the failure concerns, if one exists.
+     *
+     * A failed environment is preserved, so naming the container is what lets
+     * an operator inspect it — and, once they have, release it deliberately.
+     */
+    public function withContainer(?string $containerId): self
+    {
+        $this->containerId = $containerId;
+
+        return $this;
+    }
+
+    /** Record where the subprocess output behind this failure was retained. */
+    public function withDiagnostics(?string $path): self
+    {
+        $this->diagnosticsPath = $path;
 
         return $this;
     }
@@ -78,8 +109,10 @@ class WorkspaceException extends RuntimeException
     public static function renamed(string $registered, string $actual): self
     {
         return new self(sprintf(
-            'The repository registered as [%s] is now called [%s] on GitHub. Re-register it under its current name; '
-                .'the Factory never synchronises repository metadata on its own.',
+            'The repository registered as [%s] is now called [%s] on GitHub. Registering it again will not repair this: '
+                .'"php artisan factory:repository:add" is inert for a repository that is already registered, so the stored '
+                .'name, credential and state are kept as they are. The Factory never synchronises repository metadata on '
+                .'its own, and correcting a registration whose identity has moved is an administrative decision.',
             $registered,
             $actual,
         ));
@@ -229,5 +262,217 @@ class WorkspaceException extends RuntimeException
     public static function checkoutNotUsable(string $because): self
     {
         return new self(sprintf('The prepared checkout did not verify: %s.', $because));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | The development environment contract
+    |--------------------------------------------------------------------------
+    */
+
+    public static function missingDevContainerDefinition(string $relative): self
+    {
+        return new self(sprintf(
+            'The acquired checkout has no [%s]. A repository the Factory can work on declares its own development '
+                .'environment: the Factory installs no language runtimes, dependencies or services of its own.',
+            $relative,
+        ));
+    }
+
+    public static function unreadableDevContainerDefinition(string $relative): self
+    {
+        return new self(sprintf(
+            'The Dev Container definition [%s] exists but could not be read by this identity.',
+            $relative,
+        ));
+    }
+
+    public static function definitionOutsideWorkspace(string $relative): self
+    {
+        return new self(sprintf(
+            'The Dev Container definition [%s] resolves to a path outside the acquired checkout, so it was refused. '
+                .'Only a definition the Factory itself acquired is provisioned.',
+            $relative,
+        ));
+    }
+
+    public static function invalidConfiguration(string $because): self
+    {
+        return new self(sprintf(
+            'The repository\'s Dev Container definition could not be used: %s. It must be a valid Dev Container '
+                .'definition — JSON with comments is accepted — naming an image, a Dockerfile or a Docker Compose service.',
+            $because,
+        ));
+    }
+
+    public static function unsupportedConfiguration(string $because): self
+    {
+        return new self(sprintf(
+            'The repository\'s Dev Container definition is outside the Development Environment Contract: %s. Nothing '
+                .'was built.',
+            $because,
+        ));
+    }
+
+    public static function unsupportedEnvironment(string $because): self
+    {
+        return new self(sprintf(
+            'The development environment that was created is outside the Development Environment Contract: %s. It was '
+                .'left in place for inspection and has not been released.',
+            $because,
+        ));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Environment provisioning
+    |--------------------------------------------------------------------------
+    */
+
+    public static function devContainerCliMissing(): self
+    {
+        return new self(
+            'The Dev Container CLI (devcontainer) is not installed, or is not on the PATH of this process. Install it '
+                .'with "npm install -g @devcontainers/cli" and confirm it with "php artisan factory:doctor".'
+        );
+    }
+
+    public static function dockerMissing(): self
+    {
+        return new self('Docker is not installed, or is not on the PATH of this process.');
+    }
+
+    public static function dockerDaemonUnavailable(): self
+    {
+        return new self(
+            'The Docker daemon is not reachable by this identity. Start Docker and confirm that the identity running '
+                .'the Factory may use its socket; "php artisan factory:doctor" reports both.'
+        );
+    }
+
+    public static function buildFailed(): self
+    {
+        return new self(
+            'The development environment\'s container image could not be built. The build is the repository\'s own — '
+                .'its Dockerfile, features or Compose services — and nothing was rebuilt or retried. Read the retained '
+                .'provisioning diagnostics reported below.'
+        );
+    }
+
+    public static function environmentPreparationFailed(): self
+    {
+        return new self(
+            'The repository\'s own environment preparation failed, so the development environment is not ready. The '
+                .'lifecycle hooks in its Dev Container definition are where dependencies, configuration and development '
+                .'services are installed; the Factory runs them and does not substitute for them. Read the retained '
+                .'provisioning diagnostics reported below.'
+        );
+    }
+
+    public static function provisioningFailed(): self
+    {
+        return new self(
+            'The development environment could not be provisioned. Read the retained provisioning diagnostics reported '
+                .'below; nothing was rebuilt, replaced or retried.'
+        );
+    }
+
+    public static function invalidProvisioningResponse(string $because): self
+    {
+        return new self(sprintf(
+            'The Dev Container CLI reported success but %s, so the result was refused. No development environment is '
+                .'considered prepared.',
+            $because,
+        ));
+    }
+
+    public static function containerNotRunning(string $containerId): self
+    {
+        return new self(sprintf(
+            'The development container %s is not running, so the environment is not prepared. A container existing is '
+                .'not a prepared environment.',
+            substr($containerId, 0, 12),
+        ));
+    }
+
+    public static function containerIdentityNotConfirmed(string $because): self
+    {
+        return new self(sprintf(
+            'The development container could not be confirmed as this workspace\'s: %s. Nothing was removed.',
+            $because,
+        ));
+    }
+
+    public static function readinessCheckFailed(string $because): self
+    {
+        return new self(sprintf(
+            'The development environment came up but did not pass readiness verification: %s. It was left running for '
+                .'inspection, and no prepared workspace was returned.',
+            $because,
+        ));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Development commands
+    |--------------------------------------------------------------------------
+    */
+
+    public static function invalidCommand(): self
+    {
+        return new self(
+            'A development command must be a non-empty list of non-empty arguments. Commands are passed to the '
+                .'development environment as argument arrays, never as host shell strings.'
+        );
+    }
+
+    public static function commandExecutionFailed(string $because): self
+    {
+        return new self(sprintf(
+            'A development command could not be run inside the prepared environment: %s. This is an infrastructure '
+                .'failure, not a command result.',
+            $because,
+        ));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Environment release
+    |--------------------------------------------------------------------------
+    */
+
+    public static function unknownWorkspace(string $workspaceId): self
+    {
+        return new self(sprintf(
+            'No workspace [%s] exists under the configured workspace root. Release is addressed by workspace '
+                .'identifier only; host paths and container identifiers are not accepted in its place.',
+            $workspaceId,
+        ));
+    }
+
+    public static function releaseFailed(string $because): self
+    {
+        return new self(sprintf(
+            'The development environment could not be released: %s. The source checkout, its working branch and every '
+                .'file in it are untouched.',
+            $because,
+        ));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Timeouts
+    |--------------------------------------------------------------------------
+    */
+
+    public static function operationTimedOut(string $operation, int $seconds, string $variable): self
+    {
+        return new self(sprintf(
+            '%s did not finish within %d seconds. Raise %s if this environment legitimately takes this long; nothing '
+                .'was retried.',
+            $operation,
+            $seconds,
+            $variable,
+        ));
     }
 }

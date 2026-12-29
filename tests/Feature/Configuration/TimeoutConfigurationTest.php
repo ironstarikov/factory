@@ -41,6 +41,34 @@ class TimeoutConfigurationTest extends TestCase
         $this->assertGreaterThan((int) config('factory.repositories.timeout'), $git);
     }
 
+    /**
+     * Provisioning a development environment is in a different league again:
+     * it builds or pulls an image, installs the repository's features and runs
+     * the repository's own preparation. It gets three timeouts of its own, and
+     * none of them is the Doctor's, the registry's or Git's.
+     */
+    public function test_development_environments_get_timeouts_of_their_own(): void
+    {
+        $provision = (int) config('factory.devcontainer.provision_timeout');
+        $command = (int) config('factory.devcontainer.command_timeout');
+        $release = (int) config('factory.devcontainer.release_timeout');
+
+        $this->assertSame(1800, $provision);
+        $this->assertSame(900, $command);
+        $this->assertSame(120, $release);
+
+        // Independently configurable, and ordered by what each actually bounds:
+        // a container build, a test suite, and stopping a container.
+        $this->assertGreaterThan($command, $provision);
+        $this->assertGreaterThan($release, $command);
+
+        // Not the Doctor's, which bounds a version banner, and not Git's,
+        // which bounds a clone.
+        $this->assertGreaterThan((int) config('factory.doctor.timeout'), $provision);
+        $this->assertGreaterThan((int) config('factory.git.timeout'), $provision);
+        $this->assertNotSame((int) config('factory.doctor.timeout'), $release);
+    }
+
     public function test_the_queue_cannot_redeliver_a_job_before_its_attempt_times_out(): void
     {
         $providerTimeout = (int) config('factory.qualification.timeout');
@@ -99,6 +127,9 @@ class TimeoutConfigurationTest extends TestCase
             'job timeout' => ['factory', 'FACTORY_QUALIFICATION_JOB_TIMEOUT', 'qualification.job_timeout'],
             'claim lease' => ['factory', 'FACTORY_QUALIFICATION_LEASE', 'qualification.lease'],
             'git timeout' => ['factory', 'FACTORY_GIT_TIMEOUT', 'git.timeout'],
+            'environment provisioning' => ['factory', 'FACTORY_DEVCONTAINER_PROVISION_TIMEOUT', 'devcontainer.provision_timeout'],
+            'development commands' => ['factory', 'FACTORY_DEVCONTAINER_COMMAND_TIMEOUT', 'devcontainer.command_timeout'],
+            'environment release' => ['factory', 'FACTORY_DEVCONTAINER_RELEASE_TIMEOUT', 'devcontainer.release_timeout'],
             'database retry-after' => ['queue', 'DB_QUEUE_RETRY_AFTER', 'connections.database.retry_after'],
             'redis retry-after' => ['queue', 'REDIS_QUEUE_RETRY_AFTER', 'connections.redis.retry_after'],
             'beanstalkd retry-after' => ['queue', 'BEANSTALKD_QUEUE_RETRY_AFTER', 'connections.beanstalkd.retry_after'],

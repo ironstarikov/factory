@@ -116,6 +116,50 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Development environments
+    |--------------------------------------------------------------------------
+    |
+    | A workspace's development environment is provisioned from the acquired
+    | repository's own ".devcontainer/devcontainer.json", through the standard
+    | Dev Container CLI, and every one of those operations is bounded here.
+    |
+    | These are deliberately not the Doctor's timeouts, and deliberately not
+    | the Git one either. Provisioning builds or pulls an image, installs the
+    | repository's features and then runs its own preparation hooks —
+    | dependencies, local configuration, development databases — which can take
+    | far longer than any metadata request or clone, so half an hour is the
+    | default ceiling. A development command gets fifteen minutes, which is a
+    | test suite rather than a greeting. Release only stops and removes
+    | containers, which is quick, and the same value bounds every short Docker
+    | inspection the Factory makes.
+    |
+    | A ceiling is not a budget: an environment that reaches one has almost
+    | certainly stalled rather than merely been slow.
+    |
+    | Workspace preparation is not queued in this milestone; it runs from an
+    | administrative command only. Whenever it is queued, the job's own timeout
+    | must exceed the provisioning timeout below, and the queue's retry-after
+    | (or an SQS visibility timeout) must exceed the job timeout — the same
+    | ordering the qualification chain documents further down. A worker killed
+    | halfway through a container build leaves containers behind that nothing
+    | will release on its own.
+    |
+    */
+
+    'devcontainer' => [
+        // Seconds "devcontainer up", and the configuration read that precedes
+        // it, may take.
+        'provision_timeout' => env('FACTORY_DEVCONTAINER_PROVISION_TIMEOUT', 1800),
+
+        // Seconds one "devcontainer exec" command may take.
+        'command_timeout' => env('FACTORY_DEVCONTAINER_COMMAND_TIMEOUT', 900),
+
+        // Seconds one Docker inspection, stop or removal may take.
+        'release_timeout' => env('FACTORY_DEVCONTAINER_RELEASE_TIMEOUT', 120),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Qualification
     |--------------------------------------------------------------------------
     |

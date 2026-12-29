@@ -12,7 +12,7 @@ use Illuminate\Support\Str;
 use Throwable;
 
 /**
- * The Factory's one way of obtaining a working copy of a registered
+ * The Factory's one way of obtaining somewhere to work on a registered
  * repository.
  *
  * Given a registered repository and, optionally, a Git reference, it allocates
@@ -21,6 +21,14 @@ use Throwable;
  * local working branch there. What it returns is a Workspace describing a
  * checkout that has been verified to exist; what it never returns is a
  * Workspace for a preparation that failed.
+ *
+ * On top of that it offers the three operations a development environment
+ * needs — provision, execute, release — and one convenience that combines
+ * acquisition with provisioning. Those are delegated to App\Workspaces\
+ * DevContainers, because Git and the Dev Container CLI have nothing in common
+ * beyond both being subprocesses, and because the two lifecycles are genuinely
+ * separate: a checkout outlives every environment provisioned from it, and
+ * releasing an environment never touches the source.
  *
  * It is deliberately concrete. There is no workspace provider interface and no
  * repository host abstraction: GitHub is the only supported host, Git is the
@@ -71,7 +79,10 @@ class WorkspaceManager
         '-c', 'advice.detachedHead=false',
     ];
 
-    public function __construct(private readonly GitHub $github) {}
+    public function __construct(
+        private readonly GitHub $github,
+        private readonly DevContainers $devContainers,
+    ) {}
 
     /**
      * Prepare a workspace containing a checkout of one registered repository.
@@ -116,6 +127,89 @@ class WorkspaceManager
             commit: $commit,
             branch: $branch,
         );
+    }
+
+    /**
+     * Acquire a repository's source and provision its development environment.
+     *
+     * The one operation onboarding and execution will call when what they need
+     * is somewhere to work, rather than merely somewhere to read. It is a
+     * composition of the two steps and nothing more: a checkout, then the
+     * environment that checkout declares.
+     *
+     * A failure in either half leaves everything it produced in place. In
+     * particular, a workspace whose source was acquired and whose environment
+     * then failed keeps its checkout, its working branch and the container's
+     * remains, because that is what there is to inspect.
+     *
+     * @param  Repository  $repository  An existing registered repository, enabled or not.
+     * @param  string|null  $reference  A branch, a tag or a full commit ID; its
+     *                                  registered default branch when omitted.
+     *
+     * @throws WorkspaceException
+     */
+    public function prepare(Repository $repository, ?string $reference = null): PreparedWorkspace
+    {
+        return $this->provision($this->checkout($repository, $reference));
+    }
+
+    /**
+     * Provision the development environment an already-acquired checkout
+     * declares.
+     *
+     * Separate from checkout on purpose: repository verification acquires
+     * source before it knows whether an environment can be built from it, and
+     * a workspace may legitimately be provisioned again after its environment
+     * has been released.
+     *
+     * @throws WorkspaceException
+     */
+    public function provision(Workspace $workspace): PreparedWorkspace
+    {
+        return $this->devContainers->provision($workspace);
+    }
+
+    /**
+     * Run one command inside a prepared development environment.
+     *
+     * The command is an argument array. A non-zero exit code comes back as a
+     * result, because a test command reporting failing tests is an engineering
+     * answer rather than an infrastructure failure.
+     *
+     * @param  array<int, string>  $command
+     * @param  int|null  $timeout  Seconds; the configured command timeout when omitted.
+     *
+     * @throws WorkspaceException
+     */
+    public function execute(PreparedWorkspace $prepared, array $command, ?int $timeout = null): CommandResult
+    {
+        return $this->devContainers->execute($prepared, $command, $timeout);
+    }
+
+    /**
+     * Release the container resources of one workspace's environment.
+     *
+     * Addressed by workspace identifier, including when a PreparedWorkspace is
+     * at hand, because releasing usually happens in a later process than
+     * provisioning and both paths must prove ownership the same way. The
+     * checkout, the working branch, local commits, generated files and the
+     * workspace directory itself all survive.
+     *
+     * @throws WorkspaceException
+     */
+    public function release(PreparedWorkspace|Workspace|string $workspace): EnvironmentRelease
+    {
+        return $this->devContainers->release(match (true) {
+            $workspace instanceof PreparedWorkspace => $workspace->workspaceId(),
+            $workspace instanceof Workspace => $workspace->id,
+            default => $workspace,
+        });
+    }
+
+    /** Where sanitised diagnostics from the last failed provisioning were retained. */
+    public function diagnosticsPath(): ?string
+    {
+        return $this->devContainers->diagnosticsPath();
     }
 
     /*
@@ -196,7 +290,7 @@ class WorkspaceManager
      */
     private function allocate(): array
     {
-        $root = $this->workspaceRoot();
+        $root = Workspace::root();
         $id = (string) Str::ulid();
 
         // The ULID alphabet contains no separator and no dot, so this holds by
@@ -223,30 +317,6 @@ class WorkspaceManager
         @chmod($path, 0o700);
 
         return [$id, $path];
-    }
-
-    /** @throws WorkspaceException */
-    private function workspaceRoot(): string
-    {
-        $configured = (string) config('factory.workspace.root');
-
-        if (! str_starts_with($configured, DIRECTORY_SEPARATOR)) {
-            throw WorkspaceException::workspaceRootNotAbsolute($configured);
-        }
-
-        if (! file_exists($configured)) {
-            throw WorkspaceException::workspaceRootMissing($configured);
-        }
-
-        if (! is_dir($configured)) {
-            throw WorkspaceException::workspaceRootNotADirectory($configured);
-        }
-
-        if (! is_writable($configured)) {
-            throw WorkspaceException::workspaceRootNotWritable($configured);
-        }
-
-        return rtrim(realpath($configured) ?: $configured, DIRECTORY_SEPARATOR);
     }
 
     /*
@@ -368,7 +438,7 @@ class WorkspaceManager
                 ?? throw WorkspaceException::referenceNotFound($reference);
         }
 
-        $branch = $this->revParse($repositoryPath, 'refs/remotes/origin/'.$reference);
+        $branch = $this->remoteBranch($repositoryPath, $reference);
         $tag = $this->revParse($repositoryPath, 'refs/tags/'.$reference);
 
         if ($branch !== null && $tag !== null && $branch !== $tag) {
@@ -376,6 +446,36 @@ class WorkspaceManager
         }
 
         return $branch ?? $tag ?? throw WorkspaceException::referenceNotFound($reference);
+    }
+
+    /**
+     * The commit a remote-tracking branch of that name points at.
+     *
+     * A clone records "refs/remotes/origin/HEAD" as a symbolic reference to
+     * whichever branch the remote calls its default. It is an alias, not a
+     * branch, and resolving an explicit "HEAD" through it would quietly hand
+     * back the default branch for a reference that names nothing — exactly the
+     * silent fallback reference resolution refuses everywhere else. Symbolic
+     * remote references are therefore not branches here. A genuine tag called
+     * "HEAD" still resolves, because that is a real reference someone created.
+     *
+     * @throws WorkspaceException
+     */
+    private function remoteBranch(string $repositoryPath, string $reference): ?string
+    {
+        $candidate = 'refs/remotes/origin/'.$reference;
+
+        $symbolic = $this->run(
+            ['-C', $repositoryPath, 'symbolic-ref', '--quiet', '--end-of-options', $candidate],
+            null,
+            'Resolving the Git reference',
+        );
+
+        if ($symbolic->successful() && trim($symbolic->output()) !== '') {
+            return null;
+        }
+
+        return $this->revParse($repositoryPath, $candidate);
     }
 
     /**

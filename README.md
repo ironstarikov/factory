@@ -15,7 +15,9 @@ This project is in the initial design and development stage. The first implement
 | Pipeline and execution handoff | **Implemented** |
 | Factory host diagnostics (`factory:doctor`) | **Implemented** |
 | Repository registry and credentials | **Implemented** |
-| Repository verification, onboarding and workspace management | Not implemented |
+| Workspace source acquisition | **Implemented** |
+| Workspace development environments | **Implemented** |
+| Repository verification and onboarding | Not implemented |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -897,6 +899,21 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Distinguish every failure mode, preserve failed workspaces for inspection, report where they are, and never return a `Workspace` for a preparation that failed.
 - Verify all of the above with automated tests that make no live GitHub calls, using real local Git repositories for reference resolution, branch creation and checkout behaviour.
 
+**Done — workspace development environments:**
+
+- Provision the development environment a repository declares, with `php artisan factory:workspace:prepare <id> [--ref=]`, through the same Workspace Manager operation onboarding and execution will use.
+- Require, read and containment-check the repository's own `.devcontainer/devcontainer.json`, accepting the specification's JSON-with-comments dialect by never parsing the file in the Factory.
+- Interpret the definition with `devcontainer read-configuration` and refuse one outside the Development Environment Contract — a host `initializeCommand`, a privileged container, added capabilities, an unconfined profile, the Docker socket, a bind mount from outside the checkout, a published host port — before anything is built.
+- Provision with `devcontainer up` against the repository checkout, without forcing a rebuild, replacing a container or skipping a lifecycle hook, so the repository's own mandatory preparation completes before the environment is reported ready.
+- Validate the CLI's machine-readable outcome, then confirm the container with Docker — its identity labels, that it is running, and its actual host configuration, which is the only way to see what an image's metadata or a Compose file asked for.
+- Verify readiness inside the container with technology-independent checks: commands run, Git recognises the checkout, the development user can write to it, the Factory working branch is checked out and HEAD is still the acquired commit — without requiring a clean working directory, a successful build or a passing test suite.
+- Execute development commands with `devcontainer exec` as argument arrays, preserving standard output, standard error and the exit code, and treating a non-zero exit code as an engineering result rather than an infrastructure failure.
+- Keep every Factory credential out of the environment by reducing each subprocess to an allow-listed host environment, rather than by declining to pass a token.
+- Identify every environment by workspace, including a forced per-workspace Docker Compose project name, so simultaneous independent workspaces cannot share a container, a project, a network or a port.
+- Release an environment with `php artisan factory:workspace:release <workspace-id>`, removing only resources whose ownership is proven, preserving and reporting everything else, running no global Docker cleanup, and never touching the source checkout, its branch, its generated files or the workspace directory.
+- Distinguish every failure mode, preserve failed environments and their sanitised on-disk diagnostics for inspection, and never rebuild, retry or repair anything automatically.
+- Verify all of the above with automated tests that require no Docker, no Dev Container CLI, no GitHub access and no AI provider, and confirm it against real containers using the Factory's own repository.
+
 **Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `qualified`. The execution entry point receives work and records that it did; it performs none of it.
 
 ## What we are not building yet
@@ -910,6 +927,8 @@ The following are not current requirements:
 - A dedicated strategy-selection framework.
 - A GitHub SDK, a hand-rolled API client or a generic Git-provider abstraction. The repository registry shells out to the GitHub CLI for the one question it asks, and GitHub is the only supported provider.
 - A workspace provider interface, a pluggable Git implementation or configurable command templates. The Workspace Manager runs Git, and Git is the only supported tool.
+- A container runtime abstraction, a custom container orchestration framework, a Docker Compose orchestrator, a Kubernetes integration, a container pool or a custom environment definition format. The Factory runs the standard Dev Container CLI against Docker, and the Development Containers Specification is the only supported environment definition.
+- Workspace database persistence, a workspace lifecycle state machine, automatic workspace recovery or scheduled container cleanup. A prepared workspace is a plain object, and releasing an environment is an explicit operator decision.
 - A credential entity, a credential provider framework, an external secrets manager or custom cryptography. A credential is a column on a repository.
 - A comprehensive API, administration dashboard or custom development platform.
 - Automatic deployment of changes to the running Factory.
@@ -930,8 +949,8 @@ No deployment mechanism is mandated by this specification. The pipeline uses Lar
 ### Local setup
 
 These commands assume PHP, Composer and Node on the host. For a containerised
-environment that needs none of them, see [Development environment
-contract](#development-environment-contract).
+environment that needs none of them, see [Developing the Factory
+itself](#developing-the-factory-itself).
 
 ```sh
 composer setup                 # install, key, migrate, build
@@ -1043,8 +1062,9 @@ repository's behalf: it diagnoses a host.
 - **That the Factory can work with a particular repository.** Host readiness is
   not repository compatibility: whether a repository is registered, whether its
   credential still works, whether it can be cloned, whether its dev container
-  builds, and whether its test suite runs are questions for the registry and
-  for verification, not for the Doctor.
+  builds, and whether its test suite runs are questions for the registry,
+  [workspace preparation](#workspace-development-environments) and verification,
+  not for the Doctor.
 - **That external services are available.** The AI provider check confirms that
   a provider is configured and has a key; it makes no API call, so it says
   nothing about whether the provider will answer. The Docker check does talk to
@@ -1200,10 +1220,11 @@ Three different things, in order:
 3. **Enabling** — not implemented — makes a verified repository available for
    Factory work.
 
-Source acquisition sits between the first two: the Workspace Manager can clone
-a registered-but-disabled repository, which is exactly what verification will
-need, and succeeding at it enables nothing. See
-[Workspace management](#workspace-management).
+Workspace preparation sits between the first two: the Workspace Manager can
+clone **and fully provision** a registered-but-disabled repository, which is
+exactly what verification will need, and succeeding at it enables nothing. See
+[Workspace management](#workspace-management) and [Workspace development
+environments](#workspace-development-environments).
 
 A registered repository is therefore always disabled, and stays disabled in
 this milestone. **Successful registration is not proof of cloning, pushing or
@@ -1229,18 +1250,32 @@ without a shared account that can reach all of them.
 ## Workspace management
 
 A workspace is one independent working copy. The Workspace Manager
-(`App\Workspaces\WorkspaceManager`) is the Factory's only way of obtaining one,
-and it does exactly four things: allocate an isolated directory, clone a
-registered repository into it with that repository's own credential, resolve
-the requested Git reference to an exact commit, and create a local working
-branch there. It returns a `Workspace` describing the result, or it fails.
+(`App\Workspaces\WorkspaceManager`) is the Factory's only way of obtaining one.
 
-**A source checkout is not a prepared development environment.** What this
-milestone produces is a Git working copy at a known commit, on a known branch,
-with a clean working directory — and nothing else. No dev container is
-provisioned, no dependencies are installed, no setup script is run and no
-submodule is initialised. The two are deliberately separate: see
-[Development environment contract](#development-environment-contract).
+**Source acquisition** — this chapter — does exactly four things: allocate an
+isolated directory, clone a registered repository into it with that repository's
+own credential, resolve the requested Git reference to an exact commit, and
+create a local working branch there. It returns a `Workspace` describing the
+result, or it fails.
+
+**Environment provisioning** — [the next
+chapter](#workspace-development-environments) — turns that checkout into
+somewhere work can actually happen, using the repository's own Dev Container
+definition. `prepare()` is the two together, and
+`php artisan factory:workspace:prepare` is how an operator runs it.
+
+**Three things are deliberately kept apart**, and confusing them is the easiest
+mistake to make here:
+
+| | What it produces | How to get it |
+| --- | --- | --- |
+| **Source checkout** | A Git working copy at a known commit, on a known branch, with a clean working directory. Nothing is installed and nothing runs. | `factory:workspace:checkout` |
+| **Prepared development environment** | That checkout *plus* a running dev container built from the repository's own definition, with the repository's own preparation complete and verified. | `factory:workspace:prepare` |
+| **Repository verification** | A judgement that a repository may be *enabled* for ordinary Factory work. | **Not implemented** |
+
+A prepared environment establishes that the repository can be worked in. It
+does not establish that its checks pass, that the Factory may publish to it, or
+that it is enabled — nothing in this milestone enables anything.
 
 ### Workspace filesystem structure
 
@@ -1400,8 +1435,9 @@ This is an **administrative diagnostic and development tool**, not an execution
 entry point. It answers the question registration cannot: whether the Factory
 can actually get this repository's source with the credential registered for it.
 It calls the same Workspace Manager that onboarding and execution will call, it
-provisions no development environment, and workspace allocation is deliberately
-absent from the HTTP intake API.
+provisions no development environment — `factory:workspace:prepare` is the
+command that does — and workspace allocation is deliberately absent from the
+HTTP intake API.
 
 It works on **registered but disabled** repositories on purpose: repository
 verification has to acquire a repository's source before anything can decide
@@ -1491,14 +1527,13 @@ almost certainly stalled rather than merely been large, but a genuinely large
 repository on a slow link is a reason to raise it. The same value bounds the
 cheap local operations, which finish in milliseconds.
 
-### Current limitations
+### Source acquisition limitations
 
 - **Submodules are not initialised.** A repository that needs its submodules to
-  build will not build from a workspace as acquired here. That is
-  project-specific preparation, and it belongs to the repository's development
-  environment contract rather than to source acquisition.
-- **No setup script is executed.** Nothing project-provided runs during
-  acquisition.
+  build must initialise them from its own Dev Container lifecycle hooks; see
+  [Private submodules and registries](#private-submodules-and-registries).
+- **No setup script is executed during acquisition.** Nothing project-provided
+  runs until an environment is provisioned.
 - Abbreviated commit IDs, pull request references and arbitrary refspecs are not
   resolved.
 - Clones are full and independent: no shallow history, no `--reference`, no
@@ -1512,7 +1547,455 @@ cheap local operations, which finish in milliseconds.
   can be read. Registration proves metadata access; acquisition proves read
   access; write access remains unproven until something tries it.
 
-## Development environment contract
+## Workspace development environments
+
+A source checkout is somewhere to read. A **prepared workspace** is somewhere to
+work: the same checkout, plus a running development container built from the
+repository's own definition, with the repository's own preparation finished and
+the result verified.
+
+`App\Workspaces\DevContainers` provisions it, runs commands in it and releases
+it, through the standard [Dev Container CLI](https://github.com/devcontainers/cli)
+and Docker. `App\Workspaces\WorkspaceManager` is still the one entry point —
+`prepare()`, `provision()`, `execute()` and `release()` — so a caller never has
+to know which service does what.
+
+### The whole preparation process
+
+```text
+php artisan factory:workspace:prepare <repository-id> [--ref=]
+    │
+    ├─ 1  confirm the repository's current GitHub identity against its registration
+    ├─ 2  allocate {FACTORY_WORKSPACE_ROOT}/{workspace-id}/, mode 0700
+    ├─ 3  clone with the repository's own PAT, resolve the reference to a commit,
+    │     create and check out factory/{workspace-id}                 ← Workspace
+    │
+    ├─ 4  require, read and containment-check .devcontainer/devcontainer.json
+    ├─ 5  interpret it with "devcontainer read-configuration"
+    ├─ 6  refuse it if it is outside the Development Environment Contract
+    ├─ 7  "devcontainer up" — build, start, and run the repository's own
+    │     lifecycle hooks to completion
+    ├─ 8  validate the CLI's machine-readable outcome and container identity
+    ├─ 9  confirm the container with "docker inspect", including its host
+    │     configuration
+    └─ 10 readiness checks inside the container               ← PreparedWorkspace
+```
+
+Steps 1–3 are [source acquisition](#workspace-management) and are unchanged.
+A failure at any step produces a `WorkspaceException` and **never** a
+`PreparedWorkspace`; everything created up to that point is preserved.
+
+### The Development Environment Contract
+
+**The repository owns its development environment.** The Factory contains no
+language-specific, framework-specific or application-specific preparation logic
+at all: it does not detect languages, read dependency manifests, or install
+anything. It runs the repository's definition and waits.
+
+Every repository the Factory works on must therefore provide:
+
+```text
+.devcontainer/devcontainer.json
+```
+
+That one path, and only that one. The specification also allows a root
+`.devcontainer.json` and `.devcontainer/<name>/devcontainer.json` variants;
+neither is searched for, and the resolved path is passed to the CLI explicitly
+with `--config` so the CLI cannot pick a different one either. The file may be
+JSON **with comments and trailing commas** — the Factory never parses it, so the
+specification's own dialect is accepted in full.
+
+Image-based, Dockerfile-based and Docker Compose-based definitions are all
+supported through the existing tooling; the Factory implements no container
+orchestration of its own. See [What is verified and what is
+not](#what-is-verified-and-what-is-not) for which of those has actually been
+exercised against real containers.
+
+The repository is responsible for **all** of:
+
+- language runtimes and development tools;
+- dependencies, including private ones;
+- local application configuration;
+- supporting services;
+- development database preparation;
+- any other application-specific setup.
+
+And for one more thing, which is easy to miss: **the repository must make its
+mandatory preparation blocking.** `devcontainer up` returns as soon as the hooks
+it is told to wait for have finished, so a definition whose setup runs in a
+non-blocking hook will be reported ready before it is. The Factory's own
+definition does this with:
+
+```jsonc
+"postCreateCommand": "composer setup",
+"waitFor": "postCreateCommand"
+```
+
+There is no Factory-specific environment manifest, and there never will be one:
+the Dev Container definition *is* the contract.
+
+#### What the contract refuses
+
+A repository is trusted — an administrator registered it deliberately — and its
+lifecycle hooks run arbitrary code inside the container by design. That is what
+a development environment is. What is refused is the narrower set of requests
+that would take that code *out* of the container or hand it the host:
+
+| Refused | Why |
+| --- | --- |
+| `initializeCommand` | It runs on the Factory host, before anything is built |
+| `privileged: true`, `capAdd`, `securityOpt: …unconfined` | Container isolation is the only isolation there is |
+| A bind mount of the Docker socket | It hands the container the Factory host |
+| A bind mount from outside the acquired checkout | The Factory did not acquire it |
+| `appPort`, or `runArgs` publishing a host port | Independent workspaces would collide on it |
+| `runArgs` requesting the host network, PID or IPC namespace, a device, a user namespace, or a raw volume | Each is one of the above, spelled differently |
+
+These are checked **twice**:
+
+1. **Before anything is built**, against the configuration the CLI reports —
+   the repository's own and the configuration merged from its *features*.
+2. **After the container exists**, against what Docker actually created:
+   `HostConfig.Privileged`, `CapAdd`, `SecurityOpt`, `NetworkMode`,
+   `PortBindings` and every bind mount.
+
+The second pass is not redundant. Configuration inherited from an image's
+`devcontainer.metadata` label, and everything a Docker Compose file asks for,
+are invisible before the image exists; the container Docker created is
+authoritative about all of it. An environment refused at that point is **left
+running and reported**, because it has already been built and destroying the
+evidence is not a repair.
+
+**This is not a security sandbox, and nothing here claims otherwise.** See
+[Security boundaries and trust
+assumptions](#security-boundaries-and-trust-assumptions).
+
+### Readiness verification
+
+`devcontainer up` reporting success is not enough, and neither is a container
+existing. Before a `PreparedWorkspace` exists, the Factory confirms — from
+inside the container, with technology-independent commands:
+
+- the expected development container is running (`docker inspect`);
+- commands can execute inside it;
+- the source checkout is accessible and Git recognises it as a repository;
+- the development user can **write** to the source checkout — a temporary file
+  is created, read back and removed, which is the only way to find out whether
+  the mount is read-only or the development user's UID does not own the
+  checkout;
+- the Factory working branch `factory/{workspace-id}` is checked out;
+- `HEAD` is still the source commit the workspace was acquired at.
+
+Deliberately **not** checked:
+
+- **A clean working directory.** Repository-owned preparation legitimately
+  generates files — `vendor`, `.env`, a SQLite database, built assets — and
+  requiring cleanliness would reject every honest repository.
+- **The application's test suite.** A Factory Request may deliberately target an
+  application whose tests fail, so test results must never gate environment
+  readiness. Running the suite is a separate exercise, done with
+  `execute()` like any other command.
+- **Compilation, or a running web server.**
+
+### Workspace and container identification
+
+Every environment is identified by labels the Factory sets itself, passed to
+every CLI invocation as `--id-label`:
+
+| Label | Value |
+| --- | --- |
+| `factory.workspace` | The workspace ULID |
+| `devcontainer.local_folder` | The absolute host path of the checkout |
+
+Both are unique to one workspace by construction — the second contains the ULID
+as a path segment. Passing any `--id-label` *replaces* the labels the CLI would
+otherwise infer, so the folder label is supplied explicitly rather than lost,
+which keeps an environment discoverable by the convention the rest of the Dev
+Container ecosystem uses:
+
+```sh
+docker ps --filter label=factory.workspace=01MAZS6N2DV7AYRV7DTE7RMKFW
+```
+
+**Docker Compose project names are forced.** The CLI derives one from the
+workspace folder's basename, which is `repository` for every workspace the
+Factory allocates — so two workspaces of the same repository would silently
+share a Compose project, its networks and its volumes. Every invocation
+therefore runs with:
+
+```sh
+COMPOSE_PROJECT_NAME=factory-<lowercased workspace id>
+```
+
+That is also what makes targeted Compose cleanup possible: a resource carrying
+that exact project label belongs to one workspace and to no other.
+
+Isolation otherwise follows from the workspace layout: every workspace is an
+independent clone at an independent path, container identity is per workspace,
+no host port is published, and releasing one environment cannot reach another.
+A repository that cannot satisfy that — a fixed container name, a published host
+port, a mutable volume shared between checkouts — is incompatible with the
+contract. A repository needing a mutable volume should name it after
+`${devcontainerId}`, as the Factory's own definition does.
+
+### Running development commands
+
+```php
+$result = $workspaces->execute($prepared, ['php', 'artisan', 'test']);
+
+$result->exitCode;    // the command's own
+$result->output;      // standard output
+$result->errorOutput; // standard error
+$result->successful();
+```
+
+which becomes:
+
+```sh
+devcontainer exec --workspace-folder {checkout} --config {definition} \
+  --id-label factory.workspace={workspace-id} \
+  --id-label devcontainer.local_folder={checkout} \
+  -- php artisan test
+```
+
+Commands are **argument arrays, never host shell strings**, so no path, flag or
+filename can become an argument of its own however it is spelled. They run in
+the repository's configured development workspace, as the development user,
+against the exact environment identity provisioning established.
+
+**A non-zero exit code is a result, not a failure.** A test command that reports
+failing tests has done its job, and so has a linter that found problems; both
+come back as a `CommandResult` with that exit code intact. Only a failure of the
+machinery raises `WorkspaceException`: a missing CLI, an unreachable Docker
+daemon, an environment that is no longer there, or a command that overran its
+timeout. Nothing is ever retried automatically.
+
+There is no interactive terminal, no streaming event framework, no AI tool
+registry and no command scheduler. An operator who wants a shell should use the
+CLI directly with the labels above.
+
+### Releasing an environment
+
+```sh
+php artisan factory:workspace:release 01MAZS6N2DV7AYRV7DTE7RMKFW
+```
+
+It takes a workspace identifier and nothing else — not a host path, not a
+container ID, not a name pattern — because the invocation that releases an
+environment is almost never the one that provisioned it and there is no
+workspace database between them. The identifier resolves to a directory under
+the configured root, and that path together with the `factory.workspace` label
+is what proves which Docker resources may be touched.
+
+What it removes, and only when ownership is **proven**:
+
+- containers carrying this workspace's label *and* this workspace's checkout
+  path, stopped gracefully (`docker stop --time 10`) and then removed;
+- their **anonymous** volumes, which exist for one container and can belong to
+  nothing else (`docker rm --volumes`);
+- for a Compose environment, sibling containers, networks and volumes carrying
+  this workspace's exact Compose project label.
+
+What it **preserves and reports** instead:
+
+- any named volume whose exclusive use cannot be established — including the
+  `${devcontainerId}`-scoped dependency volumes a repository is encouraged to
+  use;
+- any container that answers the label filter but does not survive inspection;
+- anything whose removal failed.
+
+Nothing is removed on the strength of a name prefix, and no global Docker
+cleanup or pruning command is ever run. The output names every preserved
+resource by its exact identifier, so an operator can remove it deliberately.
+
+**Release never touches the source.** The checkout, its working branch, its
+local commits, every file the environment generated and the workspace directory
+itself all survive — releasing an environment and removing a workspace are
+different acts; see [Removing a workspace](#removing-a-workspace). Releasing a
+workspace whose environment is already gone removes nothing and succeeds, so
+repeating it is always safe.
+
+The same workspace can be provisioned again afterwards.
+
+### Security boundaries and trust assumptions
+
+**Factory credentials never reach a development environment.** The repository
+PAT reaches exactly one subprocess — the authenticated clone — and dev container
+provisioning and development command execution are not it.
+
+That is enforced by *restricting the inherited environment*, not by declining to
+pass a token. A queue worker's environment holds the application key, the AI
+provider key, the intake secret and the database credentials, and a
+devcontainer.json can ask for any host variable by name with `${localEnv:…}`.
+So every Dev Container and Docker subprocess runs with an **allow list**:
+
+```text
+PATH  HOME  USER  LOGNAME  TMPDIR  LANG  LC_ALL  LC_CTYPE  XDG_RUNTIME_DIR
+DOCKER_HOST  DOCKER_CONTEXT  DOCKER_CONFIG  DOCKER_CERT_PATH  DOCKER_TLS_VERIFY
+```
+
+Everything else present in the Factory process is removed by name — GitHub
+tokens, AI provider keys, `APP_KEY`, the intake token, database credentials, AWS
+credentials, the host SSH agent socket and askpass helpers among them. An allow
+list is used deliberately: a deny list is a promise to have thought of every
+secret an operator might ever export. `--remote-env`, `--secrets-file` and
+`--dotfiles-repository` are never passed.
+
+**What is still trusted, and must be stated plainly:**
+
+- **Docker daemon access.** The identity that runs the Factory can use the
+  Docker socket, which on a single-host installation is equivalent to root on
+  that host. Nothing in this milestone reduces that, and the checks above do not
+  constitute a sandbox. Run the Factory on a host whose only job is being the
+  Factory.
+- **Registered repositories are trusted.** A repository's lifecycle hooks run
+  arbitrary code inside a container, with network access, as a matter of design.
+  Registration is the trust decision; the Factory does not re-litigate it.
+- **Repository-controlled code is never executed to decide whether it is safe to
+  execute.** The contract checks read configuration; they never run a hook to
+  find out what it would do.
+- **Image and Compose configuration is only fully visible after the fact.** The
+  post-provisioning container inspection is what closes that gap, and it closes
+  it *after* the image has been built — which, for a Dockerfile-based
+  definition, means after the repository's build instructions have already run
+  inside the builder.
+- **Diagnostics are written to disk, and come from the repository's own build.**
+  No Factory credential can appear in them, but a repository's build output can
+  contain whatever that repository chose to echo.
+
+#### Private submodules and registries
+
+Out of scope for this milestone, and deliberately **not** solved by forwarding
+the repository PAT into the development environment. A repository needing
+private submodules or an authenticated package registry cannot currently be
+prepared by the Factory.
+
+### Failure inspection
+
+Every failure mode is distinguished:
+
+| Failure | Meaning |
+| --- | --- |
+| Missing Dev Container definition | The checkout has no `.devcontainer/devcontainer.json` |
+| Unreadable or out-of-workspace definition | It exists but cannot be read, or resolves outside the checkout |
+| Invalid or uninterpretable configuration | The CLI could not interpret or resolve the definition |
+| Unsupported configuration | The definition is outside the contract — nothing was built |
+| Unsupported environment | The container Docker created is outside the contract — it is still running |
+| Dev Container CLI unavailable | `devcontainer` is not on the PATH |
+| Docker unavailable | `docker` is not on the PATH |
+| Docker daemon unavailable | The daemon is not reachable, or this identity may not use its socket |
+| Container build failure | The repository's image could not be built |
+| Environment preparation failure | A repository lifecycle hook failed |
+| Provisioning timeout | `FACTORY_DEVCONTAINER_PROVISION_TIMEOUT` was exceeded |
+| Invalid provisioning response | The CLI reported success without a usable container or workspace folder |
+| Failed readiness verification | The environment came up but could not be worked in |
+| Command execution infrastructure failure | The environment was gone, or the daemon was unreachable |
+| Environment release failure | A container could not be removed |
+
+**Failed environments are preserved.** Nothing is rebuilt, replaced, retried or
+repaired, and no expensive operation is repeated on its own. A failure reports
+the workspace identifier, the host workspace and checkout paths, and the
+container identity if one was created:
+
+```text
+Could not prepare [owner/repository]. The repository's own environment preparation failed…
+
+  Workspace ...... 01MAZS6N2DV7AYRV7DTE7RMKFW
+  Container ...... 24d3b013018b
+
+  Host workspace      /srv/factory/workspaces/01MAZS6N2DV7AYRV7DTE7RMKFW
+  Host checkout       /srv/factory/workspaces/01MAZS6N2DV7AYRV7DTE7RMKFW/repository
+  Diagnostics         /srv/factory/workspaces/01MAZS6N2DV7AYRV7DTE7RMKFW/diagnostics/provision-20261229-143000.log
+```
+
+**Sanitised diagnostics are retained on disk.** Discarding every byte a container
+build printed makes troubleshooting impossible, and forwarding it into
+application logs or an API response publishes whatever the repository's build
+echoed. So failed provisioning output is written to a `0600` file inside the
+workspace — **outside the checkout**, bounded to the last 256 KiB — and only the
+path is ever reported. No message an operator reads ever quotes subprocess
+output: failures are classified by *how* a command failed.
+
+Inspecting a preserved environment is ordinary Docker:
+
+```sh
+docker ps -a --filter label=factory.workspace=01MAZS6N2DV7AYRV7DTE7RMKFW
+docker logs <container>
+docker inspect <container>
+devcontainer exec --workspace-folder "$CHECKOUT" \
+  --id-label factory.workspace=01MAZS6N2DV7AYRV7DTE7RMKFW -- bash
+```
+
+and releasing it is a deliberate act: `php artisan factory:workspace:release <id>`.
+
+### Environment timeouts
+
+| Setting | Default | Bounds |
+| --- | --- | --- |
+| `FACTORY_DEVCONTAINER_PROVISION_TIMEOUT` | 1800 s | `devcontainer read-configuration` and `devcontainer up`, including the image build and every lifecycle hook |
+| `FACTORY_DEVCONTAINER_COMMAND_TIMEOUT` | 900 s | One `devcontainer exec`; a caller may pass a tighter value per command |
+| `FACTORY_DEVCONTAINER_RELEASE_TIMEOUT` | 120 s | Each Docker inspection, stop or removal |
+
+These are independent of each other and of everything else: not the Doctor's,
+which bounds a version banner, and not `FACTORY_GIT_TIMEOUT`, which bounds a
+clone. Provisioning legitimately takes far longer than either, because it builds
+an image and then runs the repository's own dependency installation. Each is a
+ceiling, not a budget.
+
+**Queued preparation, when it arrives, will need its own ordering.** Workspace
+preparation runs only from an administrative command today. Whenever it is
+queued, the job's `timeout` must exceed the provisioning timeout, and the
+queue's `retry_after` (or an SQS visibility timeout) must exceed the job
+timeout — the same chain [Timeouts](#timeouts) documents for qualification. A
+worker killed halfway through a container build leaves containers behind that
+nothing releases on its own.
+
+### What is verified and what is not
+
+Verified against real Docker and the real Dev Container CLI, using the Factory's
+own repository:
+
+- Dockerfile-based definitions with features, lifecycle hooks and a named
+  volume.
+- Provisioning, readiness, command execution, host/container file visibility,
+  two simultaneous independent workspaces, and targeted release.
+
+**Not verified against real containers:**
+
+- **Docker Compose-based definitions.** Supported through the existing tooling
+  and handled by the release path, but not exercised end to end. In particular,
+  whether the CLI applies `--id-label` to Compose service containers is
+  untested; if it does not, release will find no container it can prove
+  ownership of and will report that rather than removing anything.
+- **Plain image-based definitions** beyond ad-hoc probing.
+- **Configuration inherited from an image's `devcontainer.metadata` label**,
+  which the post-provisioning container inspection is designed to catch.
+- **Acquiring the Factory's own source from GitHub during a live run**, which
+  needs an authorised PAT.
+
+### Environment limitations
+
+- A repository that needs private submodules or an authenticated package
+  registry cannot be prepared; see [Private submodules and
+  registries](#private-submodules-and-registries).
+- Nothing releases an environment automatically. There is no retention policy,
+  no scheduled cleanup and no container pool, so containers accumulate until an
+  operator releases them.
+- Named volumes are never removed automatically, by design.
+- Workspace preparation is not queued, is not associated with a Factory Request,
+  and is not integrated with the execution job.
+- There is no automatic recovery: a failed environment is not rebuilt and a
+  half-provisioned one is not repaired.
+- Preparation requires network access for the image, the repository's features
+  and its dependencies. There is no cache or offline mode.
+- The Factory never pushes, opens a pull request, or establishes that it could.
+
+## Developing the Factory itself
+
+This chapter is about working *on* the Factory, not about what the Factory does
+to a repository it has acquired. The Factory's own development environment is
+also the first repository that satisfies the [Development Environment
+Contract](#the-development-environment-contract), which is not a coincidence:
+it is the contract's reference implementation.
 
 The repository owns its development environment. A fresh checkout provisions a
 complete, isolated environment through the standard Dev Container CLI with no
@@ -1627,12 +2110,26 @@ model evaluation in `tests/Evaluation` skips itself unless
 ```sh
 docker stop   "$(docker ps     -q --filter "label=devcontainer.local_folder=$PWD")"
 docker rm -f  "$(docker ps -aq --filter "label=devcontainer.local_folder=$PWD")"
-docker volume ls -q --filter "name=dfp-node-modules-" | xargs -r docker volume rm
 ```
 
 Stopping is always safe: the workspace, `.env` and the SQLite database live in
 the host checkout, not in the container. Removing the container discards only
 installed tooling, which the next `devcontainer up` reinstalls.
+
+The `node_modules` volume outlives the container, and **it must be removed by
+its exact name, not by a prefix**: the volume is named after `${devcontainerId}`,
+which is unique per checkout, so `--filter "name=dfp-node-modules-"` matches
+every checkout's volume on the host and not only this one's. Find this
+checkout's volume through the container that mounts it, while the container
+still exists:
+
+```sh
+# Before removing the container: ask it which volumes it actually mounts.
+docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' \
+  "$(docker ps -aq --filter "label=devcontainer.local_folder=$PWD")"
+
+docker volume rm dfp-node-modules-<the id that printed>
+```
 
 ### Isolation between checkouts
 
