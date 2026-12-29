@@ -9,6 +9,7 @@ use Illuminate\Contracts\Queue\Job;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Tests\Concerns\TargetsARepository;
 use Tests\TestCase;
 
 /**
@@ -21,14 +22,14 @@ use Tests\TestCase;
  */
 class QueueIntakeIdempotenceTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, TargetsARepository;
 
     public function test_a_redelivered_submission_without_an_external_id_records_one_request(): void
     {
-        $job = new RecordIncomingFactoryRequest([
+        $job = new RecordIncomingFactoryRequest($this->targeted([
             'request' => 'Fix the session expiration bug',
             'context' => ['repository' => 'my-application'],
-        ]);
+        ]));
 
         // The worker recorded the request, then died before acknowledging it.
         $this->runJob($job);
@@ -45,10 +46,10 @@ class QueueIntakeIdempotenceTest extends TestCase
 
     public function test_a_redelivery_after_a_successful_write_changes_nothing_about_the_record(): void
     {
-        $job = new RecordIncomingFactoryRequest([
+        $job = new RecordIncomingFactoryRequest($this->targeted([
             'request' => 'Fix the session expiration bug',
             'context' => ['repository' => 'my-application'],
-        ]);
+        ]));
 
         $this->runJob($job);
 
@@ -63,7 +64,7 @@ class QueueIntakeIdempotenceTest extends TestCase
 
     public function test_submission_identity_survives_serialisation(): void
     {
-        $job = new RecordIncomingFactoryRequest(['request' => 'Fix the session expiration bug']);
+        $job = new RecordIncomingFactoryRequest($this->targeted(['request' => 'Fix the session expiration bug']));
 
         /** @var RecordIncomingFactoryRequest $restored */
         $restored = unserialize(serialize($job));
@@ -81,10 +82,10 @@ class QueueIntakeIdempotenceTest extends TestCase
 
     public function test_two_independently_created_jobs_with_identical_content_stay_independent(): void
     {
-        $envelope = [
+        $envelope = $this->targeted([
             'request' => 'Fix the session expiration bug',
             'context' => ['repository' => 'my-application'],
-        ];
+        ]);
 
         $this->runJob(new RecordIncomingFactoryRequest($envelope));
         $this->runJob(new RecordIncomingFactoryRequest($envelope));
@@ -97,7 +98,7 @@ class QueueIntakeIdempotenceTest extends TestCase
 
     public function test_concurrent_deliveries_of_the_same_submission_resolve_to_one_request(): void
     {
-        $job = new RecordIncomingFactoryRequest(['request' => 'Fix the session expiration bug']);
+        $job = new RecordIncomingFactoryRequest($this->targeted(['request' => 'Fix the session expiration bug']));
 
         $payload = IntakePayload::fromArray($job->envelope);
 
@@ -122,6 +123,8 @@ class QueueIntakeIdempotenceTest extends TestCase
                 'id' => (string) Str::ulid(),
                 'external_id' => null,
                 'submission_id' => $job->submissionId,
+                'repository_id' => $payload->repositoryId,
+                'target_ref' => 'main',
                 'payload' => json_encode($payload->originalPayload()),
                 'payload_hash' => $payload->hash(),
                 'status' => 'received',
@@ -146,12 +149,12 @@ class QueueIntakeIdempotenceTest extends TestCase
         $submissionId = (string) Str::ulid();
 
         $this->runJob(new RecordIncomingFactoryRequest(
-            ['request' => 'Fix the session expiration bug'],
+            $this->targeted(['request' => 'Fix the session expiration bug']),
             $submissionId,
         ));
 
         $conflicting = new RecordIncomingFactoryRequest(
-            ['request' => 'Delete the production database'],
+            $this->targeted(['request' => 'Delete the production database']),
             $submissionId,
         );
 
@@ -163,10 +166,10 @@ class QueueIntakeIdempotenceTest extends TestCase
 
     public function test_an_external_id_still_governs_deduplication_between_two_queued_jobs(): void
     {
-        $envelope = [
+        $envelope = $this->targeted([
             'request' => 'Fix the session expiration bug',
             'external_id' => 'submission-123',
-        ];
+        ]);
 
         // Two separate jobs, so two different submission IDs, but one caller
         // identity: the caller's external ID is what decides.
@@ -179,16 +182,16 @@ class QueueIntakeIdempotenceTest extends TestCase
 
     public function test_the_submission_id_stays_out_of_the_original_payload(): void
     {
-        $job = new RecordIncomingFactoryRequest([
+        $job = new RecordIncomingFactoryRequest($this->targeted([
             'request' => 'Fix the session expiration bug',
             'context' => ['repository' => 'my-application'],
-        ]);
+        ]));
 
         $this->runJob($job);
 
         $recorded = FactoryRequest::sole();
 
-        $this->assertSame(['request', 'context'], array_keys($recorded->payload));
+        $this->assertSame(['repository_id', 'request', 'context'], array_keys($recorded->payload));
         $this->assertStringNotContainsString($job->submissionId, json_encode($recorded->payload));
     }
 
@@ -196,9 +199,9 @@ class QueueIntakeIdempotenceTest extends TestCase
     {
         config()->set('factory.intake.token', 'test-token');
 
-        $this->postJson('/api/factory-requests', ['request' => 'Fix the session expiration bug'], [
-            'Authorization' => 'Bearer test-token',
-        ])->assertCreated();
+        $this->postJson('/api/factory-requests', $this->targeted([
+            'request' => 'Fix the session expiration bug',
+        ]), ['Authorization' => 'Bearer test-token'])->assertCreated();
 
         $this->assertNull(FactoryRequest::sole()->submission_id);
     }

@@ -39,6 +39,17 @@ class FactoryRequestStatusController extends Controller
         return response()->json([
             'id' => $request->id,
             'external_id' => $request->external_id,
+
+            // The repository this request was admitted against and the
+            // effective Git reference settled then — the persisted values, not
+            // the repository's current default branch, and never the
+            // repository itself: no name, no clone URL, no credential, no
+            // verification record and no environment configuration.
+            // Both are null for a request recorded before repository
+            // targeting became mandatory.
+            'repository_id' => $request->repository_id,
+            'target_ref' => $request->target_ref,
+
             'status' => $request->status->value,
 
             // Null until qualification reaches a decision. A denied request

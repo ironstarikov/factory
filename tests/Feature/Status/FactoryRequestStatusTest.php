@@ -6,12 +6,14 @@ use App\Enums\FactoryRequestStatus;
 use App\Enums\QualificationStrategy;
 use App\Jobs\QualifyFactoryRequest;
 use App\Models\FactoryRequest;
+use App\Models\Repository;
 use App\Qualification\RequestQualificationAgent;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Testing\TestResponse;
 use Laravel\Ai\Exceptions\AiException;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\Concerns\TargetsARepository;
 use Tests\TestCase;
 
 /**
@@ -23,7 +25,7 @@ use Tests\TestCase;
  */
 class FactoryRequestStatusTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, TargetsARepository;
 
     protected function setUp(): void
     {
@@ -34,17 +36,19 @@ class FactoryRequestStatusTest extends TestCase
 
     public function test_a_caller_can_submit_a_request_and_then_read_its_status(): void
     {
-        $submission = $this->postJson('/api/factory-requests', [
+        $submission = $this->postJson('/api/factory-requests', $this->targeted([
             'request' => 'Fix the session expiration bug',
-            'context' => ['repository' => 'my-application'],
+            'context' => ['description' => 'Sessions expire an hour early.'],
             'external_id' => 'submission-123',
-        ], ['Authorization' => 'Bearer test-token'])->assertCreated();
+        ]), ['Authorization' => 'Bearer test-token'])->assertCreated();
 
         $response = $this->read($submission->json('id'))->assertOk();
 
         $response->assertJson([
             'id' => $submission->json('id'),
             'external_id' => 'submission-123',
+            'repository_id' => $this->registeredRepository()->id,
+            'target_ref' => 'main',
             'status' => 'received',
             'strategy' => null,
             'qualification_result' => null,
@@ -198,6 +202,8 @@ class FactoryRequestStatusTest extends TestCase
         $this->assertSame([
             'id',
             'external_id',
+            'repository_id',
+            'target_ref',
             'status',
             'strategy',
             'qualification_result',
@@ -212,6 +218,67 @@ class FactoryRequestStatusTest extends TestCase
         $this->assertStringNotContainsString('claim-internal', $body);
         $this->assertStringNotContainsString('submission-internal', $body);
         $this->assertStringNotContainsString($request->payload_hash, $body);
+    }
+
+    /**
+     * The persisted association and effective reference, and nothing else of
+     * the repository: no name, no clone URL, no credential, no verification
+     * record and no environment configuration.
+     */
+    public function test_it_reports_the_target_without_exposing_the_repository(): void
+    {
+        $repository = Repository::factory()->enabled()->verified()->create([
+            'name' => 'acme/private-application',
+            'access_token' => 'github_pat_supersecretcredential',
+        ]);
+
+        $request = FactoryRequest::factory()->create([
+            'repository_id' => $repository->id,
+            'target_ref' => 'release/2.1',
+        ]);
+
+        $response = $this->read($request->id)->assertOk();
+
+        $response->assertJson([
+            'repository_id' => $repository->id,
+            'target_ref' => 'release/2.1',
+        ]);
+
+        $body = $response->getContent();
+
+        $this->assertStringNotContainsString('github_pat_supersecretcredential', $body);
+        $this->assertStringNotContainsString('acme/private-application', $body);
+        $this->assertStringNotContainsString($repository->clone_url, $body);
+    }
+
+    /**
+     * The reference is the one settled at admission, not whatever the
+     * repository's default branch happens to be when the status is read.
+     */
+    public function test_it_does_not_substitute_the_repositorys_current_default_branch(): void
+    {
+        $repository = Repository::factory()->enabled()->verified()->create(['default_branch' => 'main']);
+
+        $request = FactoryRequest::factory()->create([
+            'repository_id' => $repository->id,
+            'target_ref' => 'main',
+        ]);
+
+        $repository->applyAdministrativeChange(['default_branch' => 'trunk']);
+
+        $this->read($request->id)->assertOk()->assertJson(['target_ref' => 'main']);
+    }
+
+    public function test_a_historical_untargeted_request_is_represented_without_errors(): void
+    {
+        $request = FactoryRequest::factory()->untargeted()->create();
+
+        $this->read($request->id)->assertOk()->assertJson([
+            'id' => $request->id,
+            'repository_id' => null,
+            'target_ref' => null,
+            'status' => 'received',
+        ]);
     }
 
     public function test_an_unknown_id_is_a_not_found(): void

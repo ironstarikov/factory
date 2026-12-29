@@ -871,23 +871,13 @@ class WorkspaceManager
     /**
      * Whether a string is a reference this Factory will look up.
      *
-     * Deliberately narrower than what Git accepts. The value is user-supplied,
-     * and the two things that must never happen are it being read as a
-     * command-line option and it being read as a revision expression, so a
-     * leading hyphen and every character Git's revision syntax gives meaning
-     * to — "~", "^", ":", "@{", "*", "?" and whitespace among them — are
-     * simply not in the alphabet.
+     * The rule itself lives in {@see GitReference}, because request intake
+     * validates a submitted reference against exactly the same alphabet long
+     * before a clone exists to look it up in.
      */
     private static function isReference(string $reference): bool
     {
-        return $reference !== ''
-            && mb_strlen($reference) <= 255
-            && preg_match('#^[A-Za-z0-9][A-Za-z0-9._/-]*$#', $reference) === 1
-            && ! str_contains($reference, '..')
-            && ! str_contains($reference, '//')
-            && ! str_ends_with($reference, '/')
-            && ! str_ends_with($reference, '.')
-            && ! str_ends_with($reference, '.lock');
+        return GitReference::isValid($reference);
     }
 
     /**

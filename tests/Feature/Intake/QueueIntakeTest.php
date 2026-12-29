@@ -8,18 +8,19 @@ use App\Models\FactoryRequest;
 use Illuminate\Contracts\Queue\Job;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Queue;
+use Tests\Concerns\TargetsARepository;
 use Tests\TestCase;
 
 class QueueIntakeTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, TargetsARepository;
 
     public function test_it_records_a_valid_request_as_received(): void
     {
-        RecordIncomingFactoryRequest::dispatchSync([
+        RecordIncomingFactoryRequest::dispatchSync($this->targeted([
             'request' => 'Fix the session expiration bug',
             'context' => ['repository' => 'my-application'],
-        ]);
+        ]));
 
         $recorded = FactoryRequest::sole();
 
@@ -38,10 +39,10 @@ class QueueIntakeTest extends TestCase
 
     public function test_a_repeated_delivery_does_not_create_a_duplicate(): void
     {
-        $envelope = [
+        $envelope = $this->targeted([
             'request' => 'Fix the session expiration bug',
             'external_id' => 'submission-123',
-        ];
+        ]);
 
         RecordIncomingFactoryRequest::dispatchSync($envelope);
         $first = FactoryRequest::sole();
@@ -54,15 +55,15 @@ class QueueIntakeTest extends TestCase
 
     public function test_a_conflicting_delivery_fails_without_mutating_prior_data(): void
     {
-        RecordIncomingFactoryRequest::dispatchSync([
+        RecordIncomingFactoryRequest::dispatchSync($this->targeted([
             'request' => 'Fix the session expiration bug',
             'external_id' => 'submission-123',
-        ]);
+        ]));
 
-        $job = new RecordIncomingFactoryRequest([
+        $job = new RecordIncomingFactoryRequest($this->targeted([
             'request' => 'Delete the production database',
             'external_id' => 'submission-123',
-        ]);
+        ]));
 
         $this->assertJobFailed($job);
 
@@ -116,20 +117,20 @@ class QueueIntakeTest extends TestCase
             ['file' => 'app/Http/Kernel.php', 'line' => 7],
         ];
 
-        RecordIncomingFactoryRequest::dispatchSync([
+        RecordIncomingFactoryRequest::dispatchSync($this->targeted([
             'request' => 'Investigate the connection resets',
             'context' => $context,
-        ]);
+        ]));
 
         $this->assertSame($context, FactoryRequest::sole()->originalContext());
     }
 
     public function test_it_rejects_a_scalar_context(): void
     {
-        $job = new RecordIncomingFactoryRequest([
+        $job = new RecordIncomingFactoryRequest($this->targeted([
             'request' => 'Investigate the connection resets',
             'context' => 'just a string',
-        ]);
+        ]));
 
         $this->assertJobFailed($job);
         $this->assertSame(0, FactoryRequest::count());

@@ -254,10 +254,9 @@ class WorkspaceException extends RuntimeException
     public static function invalidReference(string $reference): self
     {
         return new self(sprintf(
-            'The Git reference [%s] is not a usable branch name, tag name or full commit ID. References may contain '
-                .'letters, digits, dots, hyphens, underscores and slashes, and must begin with a letter or a digit; '
-                .'revision expressions are not accepted.',
+            'The Git reference [%s] is not a usable branch name, tag name or full commit ID. %s',
             $reference,
+            GitReference::REQUIREMENT,
         ));
     }
 

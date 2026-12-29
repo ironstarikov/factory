@@ -7,6 +7,7 @@ use App\Qualification\InputTooLargeException;
 use App\Qualification\QualificationConfigurationException;
 use App\Qualification\QualificationDecision;
 use App\Qualification\RequestQualificationAgent;
+use App\Qualification\UnavailableTargetException;
 use App\Queue\InternalQueue;
 use Illuminate\Bus\Dispatcher;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -29,6 +30,14 @@ use Throwable;
  * An accepted decision hands the request to {@see ExecuteFactoryRequest}, and
  * that handover is atomic with the decision itself. A denied or failed request
  * is never handed over.
+ *
+ * The target is rechecked, cheaply, before the provider is called. Admission
+ * established it when the request was recorded; a repository can be disabled
+ * between then and now, and a request recorded before targeting became
+ * mandatory has no target at all. Either way the request is failed without an
+ * AI call and without an execution handover — an administrative fact, recorded
+ * through the same guarded failure mechanism as any other, and never dressed up
+ * as the Factory denying the request on its merits.
  *
  * Failure policy. A semantic denial is a *successful* run with a negative
  * outcome and never retries. Everything that prevents the Factory from
@@ -97,6 +106,21 @@ class QualifyFactoryRequest implements ShouldQueue
                 'factory_request_id' => $request->id,
                 'status' => $request->status->value,
             ]);
+
+            return;
+        }
+
+        try {
+            $this->assertTargetIsAvailable($request);
+        } catch (UnavailableTargetException $exception) {
+            Log::error('Refused to qualify a factory request whose repository target is unavailable.', [
+                'factory_request_id' => $request->id,
+                'repository_id' => $request->repository_id,
+            ]);
+
+            // Permanent: no retry re-enables a repository, and the request is
+            // resumed by the documented manual reset once a sysadmin has.
+            $this->fail($exception);
 
             return;
         }
@@ -225,6 +249,31 @@ class QualifyFactoryRequest implements ShouldQueue
             'attempts' => $this->attempts(),
             'exception' => $exception === null ? null : $exception::class,
         ]);
+    }
+
+    /**
+     * Confirm the request still has a target the Factory may work on.
+     *
+     * Two inexpensive database questions and nothing else: does the request
+     * carry a repository association and an effective reference, and does that
+     * repository remain administratively available. No GitHub call, no clone,
+     * no credential decryption and no reference lookup — this is the same
+     * mechanical check intake made, asked again because availability can
+     * change, and workspace preparation will ask it once more before acting.
+     *
+     * @throws UnavailableTargetException
+     */
+    private function assertTargetIsAvailable(FactoryRequest $request): void
+    {
+        if (! $request->hasTarget()) {
+            throw UnavailableTargetException::untargeted($request->id);
+        }
+
+        $repository = $request->repository()->first();
+
+        if ($repository === null || ! $repository->isAvailableForWork()) {
+            throw UnavailableTargetException::unavailableRepository((string) $request->repository_id);
+        }
     }
 
     /**

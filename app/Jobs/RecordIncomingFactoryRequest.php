@@ -6,6 +6,7 @@ use App\Intake\ConflictingSubmissionException;
 use App\Intake\IntakePayload;
 use App\Intake\MalformedEnvelopeException;
 use App\Intake\RequestIntake;
+use App\Intake\UnavailableRepositoryException;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\Log;
@@ -18,15 +19,27 @@ use Illuminate\Support\Str;
  * same envelope as the HTTP endpoint:
  *
  *   RecordIncomingFactoryRequest::dispatch([
- *       'request'     => 'Fix the session expiration bug',
- *       'context'     => ['repository' => 'my-application'],  // optional
- *       'external_id' => 'submission-123',                    // optional
+ *       'repository_id' => '01MAZS6N2DV7AYRV7DTE7RMKFW',
+ *       'ref'           => 'main',                              // optional
+ *       'request'       => 'Fix the session expiration bug',
+ *       'context'       => ['description' => 'Further detail'],  // optional
+ *       'external_id'   => 'submission-123',                     // optional
  *   ]);
+ *
+ * The envelope carries a repository ID, never a Repository model and never a
+ * credential: this message is persisted in the queue table and may be retried,
+ * logged and inspected, so the registry is read on the worker from the ID.
  *
  * Acknowledgement semantics: the job is only acknowledged (deleted from the
  * queue) once the request is durably recorded, or once the envelope has been
  * judged permanently unprocessable. Retryable failures — a database outage,
  * for instance — propagate so the queue redelivers the message.
+ *
+ * An administrative rejection is permanent, not transient. A repository that is
+ * missing, disabled, unverified or without a credential will still be all of
+ * those things on the next delivery, and the Factory does not wait for a
+ * sysadmin by occupying the queue: the submission fails, and whoever resolves
+ * the issue submits the work again.
  *
  * Idempotence. Acknowledging only after the write means the queue may deliver
  * the same message again after it has already been recorded — a worker killed
@@ -82,6 +95,17 @@ class RecordIncomingFactoryRequest implements ShouldQueue
 
         try {
             $result = $intake->record($payload, $this->submissionId);
+        } catch (UnavailableRepositoryException $exception) {
+            // Administrative, not transient: nothing was recorded, and no
+            // redelivery can register, verify or re-enable a repository.
+            Log::warning('Rejected a factory request submission against an unavailable repository.', [
+                'submission_id' => $this->submissionId,
+                'reason' => $exception->reason,
+            ]);
+
+            $this->fail($exception);
+
+            return;
         } catch (ConflictingSubmissionException $exception) {
             // The prior record stands; retrying would not change the outcome.
             Log::warning('Rejected conflicting factory request submission from queue.', [
@@ -98,6 +122,10 @@ class RecordIncomingFactoryRequest implements ShouldQueue
         Log::info($result->created
             ? 'Recorded factory request from queue.'
             : 'Received a repeat delivery of an already recorded factory request.',
-            ['factory_request_id' => $result->request->id]);
+            [
+                'factory_request_id' => $result->request->id,
+                'repository_id' => $result->request->repository_id,
+                'target_ref' => $result->request->target_ref,
+            ]);
     }
 }

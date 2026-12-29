@@ -18,6 +18,8 @@ This project is in the initial design and development stage. The first implement
 | Workspace source acquisition | **Implemented** |
 | Workspace development environments | **Implemented** |
 | Repository verification and onboarding | **Implemented** |
+| Factory Request targeting | **Implemented** |
+| Workspace preparation pipeline integration | Not implemented |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -65,7 +67,9 @@ The Factory follows a common conceptual lifecycle:
 flowchart TD
     R[Incoming request] --> T{Transport validation}
     T -->|Malformed envelope| X[Rejected, never recorded]
-    T -->|Valid envelope| RC[Received - durably recorded]
+    T -->|Valid envelope| A{Repository admission}
+    A -->|Unavailable target| X
+    A -->|Admitted| RC[Received - durably recorded, targeted]
     RC --> Q[0. Qualify]
     Q -->|Qualified| P[1. Plan]
     Q -->|Denied| D[Denied]
@@ -78,7 +82,7 @@ flowchart TD
     V -->|Cannot proceed| F[Failed or human intervention]
 ```
 
-Transport validation sits before the lifecycle, not inside it. Only phase 0 and the intake that precedes it are built; phases 1 to 4 are unimplemented. A qualified request is handed to an execution entry point that records receipt and stops — the arrow from `0. Qualify` to `1. Plan` is where the implemented pipeline ends.
+Transport validation and repository admission sit before the lifecycle, not inside it: an envelope the Factory cannot understand, and a repository it will not work on, are both refused before anything is recorded. Only phase 0 and the intake that precedes it are built; phases 1 to 4 are unimplemented. A qualified request is handed to an execution entry point that records receipt and stops — the arrow from `0. Qualify` to `1. Plan` is where the implemented pipeline ends.
 
 | Phase | Responsibility |
 | --- | --- |
@@ -96,7 +100,7 @@ Corrective loops must be bounded. Detailed execution limits, persistence and rec
 
 Step 0 turns an incoming submission into a request the Factory recognises and can accept. It does not plan or execute that work. It has two distinct parts:
 
-1. **Intake (implemented).** Validate the transport envelope and durably record the submission. No interpretation, no AI call.
+1. **Intake (implemented).** Validate the transport envelope, admit the submission against the repository registry, and durably record it with its target. No interpretation, no AI call, and no source acquisition.
 2. **Qualification (implemented).** Interpret the recorded request with AI, select a supported strategy and decide whether the Factory accepts it.
 
 The two are connected: recording a request schedules its qualification, and an accepted qualification hands the request to the execution entry point. Both handovers are atomic — see [Pipeline handovers](#pipeline-handovers). What the execution entry point does with the work is where Step 0 stops: it records that the handover was consumed and performs no work at all.
@@ -122,13 +126,17 @@ The input contract is deliberately minimal:
 
 | Field | Required | Meaning |
 | --- | --- | --- |
+| `repository_id` | yes | Internal ID of a registered repository. See [Repository targeting](#repository-targeting). |
+| `ref` | no | Git branch name, tag name or full commit ID. Defaults to the repository's registered default branch. |
 | `request` | yes | Non-empty natural-language request. Stored verbatim. |
 | `context` | no | Any JSON object or array, nested to any depth. Unknown fields are preserved as submitted. |
 | `external_id` | no | Caller-supplied submission ID, used for deduplication. |
 
 Unknown **top-level** envelope fields are rejected; unknown **context** fields are kept. The Factory does not claim to know every field a caller may need to pass through.
 
-Repository details are deliberately not required globally. A particular strategy may require a minimum context, and that is checked during qualification, against that strategy — not at intake.
+Every request names exactly one repository, explicitly, by the ID the registry assigned it. The Factory does not infer repository identity or a Git reference from the natural-language request or from any context field, and the envelope has no room for a repository URL, a credential, a development environment definition or anything else that would amount to registering a repository through intake: those are administrative operations with their own commands. A `context` field called `repository` is just context — prose for the qualifier, never a target.
+
+Beyond the target, no particular context is required globally. A particular strategy may require a minimum context, and that is checked during qualification, against that strategy — not at intake.
 
 #### Capacity
 
@@ -182,13 +190,87 @@ The one place the Factory does guard this boundary is in the other direction: wh
 
 ```json
 {
+  "repository_id": "01MAZS6N2DV7AYRV7DTE7RMKFW",
+  "ref": "main",
   "request": "Fix the session expiration bug",
   "context": {
-    "repository": "my-application"
+    "description": "Sessions expire an hour before they should."
   },
   "external_id": "submission-123"
 }
 ```
+
+### Repository targeting
+
+Every newly admitted Factory Request is durably associated with **one** registered repository and **one** effective Git reference. This is what connects the [repository registry](#repository-registry) to the request pipeline, and it is settled entirely at intake, before anything is qualified.
+
+#### Obtaining a repository ID
+
+`repository_id` is the internal ULID the registry assigned when a sysadmin registered the repository. There is no lookup endpoint, no auto-registration and no registration through intake: a caller is *given* the ID out of band, by whoever registered the repository.
+
+A sysadmin reads it back at any time:
+
+```bash
+php artisan repository:list
+```
+
+See [Registering a repository](#registering-a-repository) and [The onboarding workflow](#the-onboarding-workflow).
+
+#### Admission requirements
+
+Before a new request is recorded, the Factory establishes — from the registry, and from nothing else — that:
+
+| Requirement | Why |
+| --- | --- |
+| `repository_id` is a syntactically valid ID | A malformed ID is a malformed envelope. |
+| The repository is registered | The Factory works only on repositories it has been authorised for. |
+| The repository is enabled | Disabling withdraws a repository from new work. |
+| The repository has a recorded successful verification | Onboarding established that it can be cloned, built and published to. |
+| The repository has a stored credential | Without one the Factory cannot reach it at all. |
+| The effective Git reference is syntactically usable | A reference the Workspace Manager would refuse must not be admitted. |
+
+Admission is **mechanical**. It reads persisted columns and performs no I/O of any kind: it does not contact GitHub, decrypt or validate the PAT, clone anything, resolve a remote reference, provision a development environment, re-verify the repository or call an AI provider. A past successful verification is sufficient — admission never requires a *fresh* verification, nor one covering the repository's latest commit, and the registration revision used for concurrency control is not a freshness requirement either. A repository whose credential was replaced after it was verified is still available for work.
+
+Unavailable targets are refused deterministically, and nothing is recorded: no Factory Request, no qualification job. Genuine infrastructure failures — a database outage during intake — remain retryable exactly as before.
+
+#### The effective reference
+
+| Submitted `ref` | Recorded `target_ref` |
+| --- | --- |
+| A branch, tag or full commit ID | That reference, as submitted. |
+| Omitted or null | The repository's registered default branch **as it stands at that moment**. |
+| Empty, malformed, or a revision expression | Nothing is recorded; the submission is refused. |
+
+The reference is **persisted at admission**, which is the point of recording it rather than deriving it later: an administrator who afterwards changes the repository's default branch does not silently retarget work that was already admitted. An invalid explicit reference is never quietly replaced by the default branch — something specific was asked for and could not be had, so the submission fails.
+
+The accepted syntax is the Workspace Manager's own, shared with it rather than restated: see [Supported Git references](#supported-git-references).
+
+#### Effective reference versus resolved source commit
+
+They are different things, settled at different times by different components.
+
+| | Effective reference | Resolved source commit |
+| --- | --- | --- |
+| What it is | A branch, tag or commit ID the request targets | The exact commit the work was performed at |
+| Settled by | Intake, at admission | Workspace preparation |
+| Stored as | `target_ref` on the request | Not stored yet |
+
+**A successful intake does not establish that the requested Git reference exists remotely.** Intake performs no network call, so `target_ref` is a *request* for a reference, not a confirmation of one. A reference that does not exist, a branch deleted between submission and execution, a repository that has become unreachable and a credential that has been revoked are all discovered when a workspace is actually prepared, and are reported there.
+
+What is explicitly **not** done at intake: no clone, no `ls-remote`, no commit resolution, no workspace allocation, no development environment provisioning. Those belong to the workspace preparation pipeline, which is the next milestone.
+
+#### Historical untargeted requests
+
+Requests recorded before targeting became mandatory have `repository_id` and `target_ref` set to `null`. The migration preserves them exactly: their original payloads, content hashes, identifiers, qualification decisions and status information are untouched, and no repository association is invented for them.
+
+| | Historical untargeted request | Newly admitted request |
+| --- | --- | --- |
+| `repository_id` / `target_ref` | null | always present |
+| Readable over the status API | yes, with null targeting fields | yes |
+| Executable | **no** | yes |
+| Requalified or rescheduled automatically | no | no |
+
+Qualification refuses an untargeted request rather than guessing a target: it records an operational failure and invokes no AI. Nothing migrates these requests into new work, requalifies them or schedules jobs for them. Submitting the work again, naming a repository, is the way to get it done.
 
 ### The Factory Request entity
 
@@ -210,6 +292,10 @@ A single entity holds both the submission and everything Step 0 learns about it.
 | `created_at`, `updated_at` | — | Timestamps. |
 
 The immutable attributes are enforced at the model level: an attempt to change the recorded original raises `ImmutablePayloadException`. Qualification writes metadata alongside the original; it never rewrites it.
+
+Targeting is recorded twice, and the duplication is deliberate rather than redundant. The **submitted** repository ID and the optional submitted `ref` live inside `payload`, because they are part of what the caller sent and the original submission is never rewritten. `repository_id` and `target_ref` are the Factory's own durable decision — the association the pipeline works from, and the one effective reference, which for an omitted `ref` is a default branch the caller never named. Both are immutable once recorded.
+
+Nothing else about the repository is copied onto the request. Its name, clone URL, credential, verification record and environment configuration stay in the registry, reached through an ordinary `repository()` relationship. Deleting a repository that has recorded requests is refused by the foreign key rather than cascading into them: a historical request records which repository it was submitted against, and losing that would rewrite history the Factory promises to keep.
 
 ### Statuses
 
@@ -314,31 +400,58 @@ Two entry points submit work, and both share one validation and one persistence 
 | `201 Created` | Durably recorded. |
 | `200 OK` | A repeat of an already recorded submission; the existing record is returned. |
 | `409 Conflict` | The `external_id` was already recorded with different content. Nothing was changed. |
-| `422 Unprocessable Entity` | Malformed envelope. Nothing was recorded. |
+| `422 Unprocessable Entity` | Malformed envelope, **or** an unavailable repository target. Nothing was recorded. |
 | `401 Unauthorized` | Missing or wrong bearer token. |
 | `503 Service Unavailable` | No intake token configured; the endpoint is closed. |
 
-The response acknowledges durable intake only. It does not wait for AI and carries no qualification outcome. A `201` does, however, mean the qualification job was committed with the record; a `200`, `409` or `422` schedules nothing.
+The response acknowledges durable intake only. It does not wait for AI and carries no qualification outcome. A `201` does, however, mean the qualification job was committed with the record; a `200`, `409` or `422` schedules nothing. A successful response carries the persisted repository association and the effective reference, so a caller that omitted `ref` learns which reference its request was recorded against.
 
 ```
-{"id": "01JX…", "external_id": "submission-123", "status": "received", "created_at": "…"}
+{"id": "01JX…", "external_id": "submission-123", "repository_id": "01MA…", "target_ref": "main", "status": "received", "created_at": "…"}
 ```
+
+Both `422` cases carry machine-readable detail. A malformed envelope reports `errors` keyed by field; an unavailable target reports a stable `reason` alongside its `errors`:
+
+| `reason` | Meaning |
+| --- | --- |
+| `repository_not_registered` | No repository is registered with that ID. |
+| `repository_disabled` | Registered, but withdrawn from Factory work. |
+| `repository_not_verified` | Registered and enabled, but never verified. |
+| `repository_has_no_credentials` | No credential is stored for it. |
+| `repository_default_branch_unusable` | Its registered default branch is not a usable reference; supply `ref` explicitly. |
+
+```json
+{
+  "message": "The requested repository target is not available for new work.",
+  "reason": "repository_disabled",
+  "errors": {
+    "repository_id": ["Repository [01MA…] is registered but disabled, so no new work is admitted against it."]
+  }
+}
+```
+
+These messages name the repository ID the caller itself supplied and nothing else. No credential, no clone URL, no repository name, no verification detail and no internal configuration is disclosed by a refusal.
 
 **Queue** — `App\Jobs\RecordIncomingFactoryRequest`, dispatched onto Laravel's own queue. There is no message broker and no producer integration; a producer is whatever dispatches this job.
 
 ```php
 RecordIncomingFactoryRequest::dispatch([
-    'request'     => 'Fix the session expiration bug',
-    'context'     => ['repository' => 'my-application'],  // optional
-    'external_id' => 'submission-123',                    // optional
+    'repository_id' => '01MAZS6N2DV7AYRV7DTE7RMKFW',
+    'ref'           => 'main',                                // optional
+    'request'       => 'Fix the session expiration bug',
+    'context'       => ['description' => 'Further detail'],   // optional
+    'external_id'   => 'submission-123',                      // optional
 ]);
 ```
 
-The job payload is one associative array using exactly the envelope above. Acknowledgement semantics:
+The job payload is one associative array using exactly the envelope above, and it goes through the same `RequestIntake` service and the same admission rules as HTTP intake. The message carries a repository **ID**: no Repository model and no credential is ever serialised into a queue message, and the registry is read on the worker.
+
+Acknowledgement semantics:
 
 - The message is acknowledged (deleted from the queue) only after the request is durably recorded, together with its qualification job.
 - A malformed envelope or a conflicting submission fails the job permanently — redelivery cannot change the outcome.
-- Any other error propagates, so the queue redelivers the message (`$tries = 5`).
+- **An administrative rejection fails the job permanently too.** A repository that is missing, disabled, unverified or uncredentialled will still be all of those on the next delivery, and the Factory does not occupy the queue waiting for a sysadmin. Once the issue is resolved, the upstream caller or the sysadmin submits the work again, explicitly.
+- Any other error propagates, so the queue redelivers the message (`$tries = 5`). Genuine transient infrastructure failures keep exactly the retry behaviour they had.
 
 Acknowledging after the write is what makes redelivery possible in the first place, so every queued submission carries its own identity; see [Submission identity and idempotence](#submission-identity-and-idempotence).
 
@@ -357,6 +470,8 @@ Acknowledging after the write is what makes redelivery possible in the first pla
 | --- | --- |
 | `id` | Factory Request ID. |
 | `external_id` | The caller's own submission ID, or null. |
+| `repository_id` | The repository the request was admitted against; null for a historical untargeted request. |
+| `target_ref` | The effective Git reference settled at admission; null for a historical untargeted request. |
 | `status` | Current lifecycle status. |
 | `strategy` | Selected strategy; null until qualified. |
 | `qualification_result` | Recorded qualification outcome; null until qualification reaches one. |
@@ -370,6 +485,8 @@ A request still waiting to be qualified:
 {
   "id": "01JX…",
   "external_id": "submission-123",
+  "repository_id": "01MAZS6N2DV7AYRV7DTE7RMKFW",
+  "target_ref": "main",
   "status": "received",
   "strategy": null,
   "qualification_result": null,
@@ -442,10 +559,13 @@ Failed — a technical failure, which says nothing about whether the request is 
 
 The endpoint is **read-only in the strict sense**: it reads one row and returns it. Polling it does not qualify a request, retry a failed job, reset a state, dispatch execution, re-ingest an old request or touch the record in any way — recovery stays the explicit operator decision described under [Manual recovery](#manual-recovery). Authentication is checked before the lookup, so an unauthenticated caller cannot distinguish an existing ID from a missing one.
 
-Two things it withholds deliberately:
+`repository_id` and `target_ref` are the values persisted on the request. The endpoint never substitutes the repository's *current* default branch for a reference settled earlier, and it never grows into a repository endpoint: no name, no clone URL, no credential, no verification record, no development environment configuration and no administrative detail is served here.
+
+Three things it withholds deliberately:
 
 - **The original payload and context.** A caller already knows what it submitted, and echoing a megabyte of context on every status poll serves nobody. There is no option to include it; that would be a different endpoint with different authorisation needs.
 - **Internal identifiers** — the qualification claim ID and the queue submission ID. They are mechanics of how the Factory does the work, not facts about the request.
+- **Everything about the repository but its ID.** The caller supplied that ID; the registry is a sysadmin's concern.
 
 There is no listing endpoint, no pagination, no webhook, no subscription and no notification of any kind. A caller that wants to know an outcome asks for it.
 
@@ -455,6 +575,7 @@ If `external_id` is supplied, uniqueness is enforced by a database unique index,
 
 - A repeat of the same submission returns the existing record instead of creating a second one. Context key order does not make an identical resubmission look different — the content hash is canonical.
 - A different payload under the same `external_id` is reported as a conflict. The previously recorded request is left exactly as it was; conflicting content is neither stored nor qualified.
+- **The submitted target is part of the content.** The same `external_id` reused against a different repository, or with a different submitted `ref`, is a conflict like any other change of content.
 
 Callers that omit `external_id` cannot deduplicate: two deliveries of identical content become two distinct requests, because the Factory has no way to tell a retry from a genuine repeat of the same work.
 
@@ -481,9 +602,20 @@ What the guarantee is, precisely:
 - **Identity is not content.** Two jobs built separately from identical envelopes are two submissions and stay two requests. Nothing deduplicates by payload or payload hash; the hash only ever answers "is this the same content under an identity I already know?".
 - **A reused identifier with different content is a conflict, not an overwrite.** This holds for `submission_id` as it does for `external_id`: the existing request stands, the job fails permanently, and the conflicting content is neither stored nor qualified.
 - **HTTP is unchanged.** An HTTP submission with no `external_id` has no submission identity at all and is always a new request — each HTTP call is a deliberate act by a caller, not a redelivery.
-- **The payload is untouched.** `submission_id` is a column beside the submission, never a field inside it; the stored `payload` contains exactly `request` and `context` as submitted, and the model's immutability guard covers the new column too.
+- **The payload is untouched.** `submission_id` is a column beside the submission, never a field inside it; the stored `payload` contains exactly the target, `request` and `context` as submitted, and the model's immutability guard covers the new column too.
 
 There is no idempotency framework, no dedupe cache and no extra service: one nullable unique column, one ULID assigned in a constructor, and the intake path that already existed.
+
+#### Idempotence across repository targets
+
+Submission identity stays **global**, not scoped per repository — there is one `external_id` namespace, as there always was. What the target adds is to the *content*:
+
+- The content hash covers the submitted `repository_id`, the submitted `ref` when one was given, the request and the context.
+- It covers what was **submitted**, never the derived effective reference. An administrator changing a repository's default branch therefore cannot turn an otherwise identical repeat submission into a conflict — a submission that omitted `ref` keeps hashing as a submission that omitted `ref`.
+- An omitted `ref` and an explicit `null` are the same submission, exactly as an omitted and a null `context` already are.
+- A reused submission identifier with a different repository or a different submitted reference is a **conflict**: the prior record stands, nothing is overwritten, and the conflicting submission is neither stored nor qualified.
+
+A recognised duplicate is answered from the record, **before** admission is consulted at all. So a repeat submission naming a repository that has since been disabled still returns the original request, with its original repository association and effective reference, and still: creates no new record, changes nothing about the existing one, repeats no qualification and schedules no work.
 
 ### Access control
 
@@ -512,12 +644,33 @@ What one run does:
 
 1. Load the persisted request.
 2. Claim it atomically, moving it `received → qualifying`.
-3. Prompt the qualification agent with the original request, its context and the strategy catalogue.
-4. Receive a structured decision.
-5. Validate that decision mechanically.
-6. Record the decision and move the request to `qualified` or `denied` — and, when it is accepted, dispatch the execution entry point in the same transaction. See [Pipeline handovers](#pipeline-handovers).
+3. Recheck that the request still has an available repository target.
+4. Prompt the qualification agent with the original request, its context, the target and the strategy catalogue.
+5. Receive a structured decision.
+6. Validate that decision mechanically.
+7. Record the decision and move the request to `qualified` or `denied` — and, when it is accepted, dispatch the execution entry point in the same transaction. See [Pipeline handovers](#pipeline-handovers).
 
 The original payload is never touched. Qualification writes only `status`, `strategy`, `qualification_result` and the claim columns.
+
+#### Repository availability is rechecked before the AI call
+
+Admission happened when the request was recorded, and a repository can be disabled between then and now. Before anything is spent on a provider, qualification asks two inexpensive database questions: does this request carry a repository association and an effective reference, and does that repository remain administratively available ([enabled, verified, credentialled](#admission-requirements)).
+
+If either answer is no — a historical untargeted request, or a repository that has since become unavailable — then:
+
+- No AI provider is called.
+- No execution is scheduled.
+- A sanitised operational failure is recorded through the same guarded mechanism as any other qualification failure, naming which of the two happened.
+- It is recorded as `failed`, **never** as `denied`: administrative unavailability is not the Factory judging the request on its merits.
+- It is **not retried**. No retry re-enables a repository; a sysadmin does, and the documented [manual recovery](#manual-recovery) reset is what resumes the request afterwards.
+
+The recheck is database-only — no GitHub, no Git, no Docker — and it does not disturb the existing [claim ownership and concurrency safeguards](#concurrency-and-recovery): a request held by another attempt, or already decided, is left alone as before. Availability is checked once more before actual workspace preparation, in the next milestone.
+
+#### Qualification does not choose the target
+
+Qualification selects a strategy. It never selects, changes or questions the repository or the Git reference, and it cannot: the target is already persisted and immutable, and nothing in the qualification path writes to those columns.
+
+The repository name and the effective reference are included in the prompt as non-sensitive context, stated outside the untrusted markers as fixed and not the model's to change — a request to "fix the failing test on the release branch" reads differently when the target is a tag. Nothing else travels with them: no credential, no encryption key, no clone URL, no verification record and no environment definition. The structured response schema and the strategy catalogue are unchanged by this milestone.
 
 #### The agent
 
@@ -560,6 +713,8 @@ The distinction matters more than anything else in this step.
 | Invalid structured response | retry, then `failed` | Yes |
 | Unsupported strategy returned | retry, then `failed` | Yes |
 | Permanent configuration error | `failed` | No |
+| Repository disabled, unverified or missing | `failed` | No |
+| Historical request with no repository target | `failed` | No |
 
 A denial is a *successful* qualification with a negative business outcome: it records a reason and never retries. A technical failure says nothing about whether the request is supported, so it can never produce `qualified` or `denied`. Retries are Laravel's own, bounded by `FACTORY_QUALIFICATION_TRIES`; the request becomes `failed` only once they are exhausted, with a safe failure summary recorded — see [What a failure records](#what-a-failure-records).
 
@@ -589,7 +744,7 @@ A failed request stores three things under `qualification_result.failure`, and t
 | `message` | A description, not the exception's own message. |
 | `attempts` | How many attempts were made. |
 
-The `message` is kept verbatim **only** when the Factory wrote it — a missing API key, or an input the provider said exceeds its context window. Both interpolate nothing but a configured provider name. Every other exception, the AI SDK's included, is reduced to `Qualification failed with a [ClassName].`
+The `message` is kept verbatim **only** when the Factory wrote it — a missing API key, an input the provider said exceeds its context window, or an unavailable repository target. All three interpolate nothing but a configured provider name or an internal ID. Every other exception, the AI SDK's included, is reduced to `Qualification failed with a [ClassName].`
 
 The SDK's messages are deliberately not trusted here. They are written by the SDK rather than by this application, and nothing prevents one from quoting the provider's response — which may echo the prompt, and with it the submitted context. A qualification result is read back by callers over the status endpoint, so it is the wrong place to take that chance.
 
@@ -601,7 +756,7 @@ The SDK's messages are deliberately not trusted here. They are written by the SD
 
 That is the intended division — operational troubleshooting needs the detail that a caller-facing field must not carry — but it means "the failure summary is sanitised" is a statement about one column, not about the installation. Treat the failed-jobs table and the logs as sensitive, restrict access to them accordingly, and clear them with `queue:flush` once a failure has been dealt with. Keeping secrets out of `context` in the first place remains the only thing that keeps them out of all four places; see [Do not put secrets in context](#do-not-put-secrets-in-context).
 
-There is no sanitisation framework behind this: it is a single conditional in the model naming the two exception types the Factory wrote itself.
+There is no sanitisation framework behind this: it is a single conditional in the model naming the exception types the Factory wrote itself.
 
 #### Concurrency and recovery
 
@@ -930,7 +1085,23 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Extend `php artisan factory:repository:list` with the enabled state, the last successful verification and the verified commit, entirely from persisted data.
 - Verify all of the above with automated tests that need no live GitHub credentials, no Docker and no AI provider, performing the real pushes, ref leases and branch deletions against a local fixture remote.
 
-**Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `qualified`. The execution entry point receives work and records that it did; it performs none of it.
+**Done — Factory Request targeting:**
+
+- Extend the one shared intake envelope with a required `repository_id` and an optional `ref`, accepted identically by the HTTP endpoint and the queued job.
+- Admit a new request only against a registered, enabled, previously verified repository that has a stored credential — mechanically, from persisted registry data, with no GitHub call, no clone, no credential decryption, no environment provisioning and no AI.
+- Settle one effective Git reference at admission — the submitted one, or the repository's registered default branch as it stood then — and persist it, so a later default-branch change retargets nothing.
+- Reuse the Workspace Manager's own reference syntax rather than maintaining a second rule, and refuse an invalid explicit reference instead of silently substituting the default branch.
+- Record `repository_id` and `target_ref` immutably alongside the immutable original submission, which keeps the repository ID and reference exactly as the caller sent them.
+- Extend the canonical content hash with the submitted target, so a reused submission ID against another repository or reference is a conflict — while a changed default branch is not.
+- Recognise duplicate submissions before admission, so a repeat of a recorded request is returned even after its repository has been disabled.
+- Reject unavailable targets deterministically: `422` with a machine-readable reason over HTTP, a permanent job failure on the queue, no request recorded and no qualification scheduled.
+- Recheck the target with inexpensive database reads before qualification calls a provider, recording a sanitised operational failure — never a semantic denial, never retried — when it has become unavailable.
+- Tell the qualification agent the authoritative target as non-sensitive context, while supplying no credential, no key and no unnecessary repository metadata, and leaving the response schema and strategy catalogue unchanged.
+- Report `repository_id` and `target_ref` over the read-only status endpoint, from the persisted request, without exposing anything else about the repository.
+- Preserve requests recorded before targeting became mandatory: null targeting fields, untouched payloads and decisions, not executable, and never automatically migrated, requalified or rescheduled.
+- Verify all of the above with automated tests that need no live GitHub access, no Docker and no paid AI services.
+
+**Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `qualified`. The execution entry point receives work and records that it did; it performs none of it. A request carries a target, and nothing in this milestone acquires source or prepares an environment for it.
 
 ## What we are not building yet
 
@@ -950,6 +1121,7 @@ The following are not current requirements:
 - Scheduled verification, repository health monitoring, automatic disabling, automatic credential renewal or repository metadata synchronisation. Re-verification is an administrator's decision; see [Verification is a point-in-time statement](#verification-is-a-point-in-time-statement).
 - A comprehensive API, administration dashboard or custom development platform.
 - Automatic deployment of changes to the running Factory.
+- A targeting entity, a repository selection abstraction, multi-repository requests, cross-repository coordination or repository auto-registration through intake. A Factory Request names one repository by ID, and that is a column and an ordinary relationship.
 - Automatic recovery: scheduled recovery commands, periodic scans for expired claims, re-ingestion of abandoned requests or redispatch of failed work. Recovery beyond Laravel's bounded retries is an explicit operator decision; see [Manual recovery](#manual-recovery).
 
 These are deferred decisions, not permanent prohibitions. Add them only when a concrete requirement warrants the additional complexity. Any future self-improvement capability must distinguish proposing Factory code changes from authorising and activating those changes.
@@ -1465,10 +1637,33 @@ enables anything.
 its credential and its verification history; it revokes nothing, deletes
 nothing, and stops nothing that is already running — existing workspaces and
 containers are untouched, and work in flight is not cancelled. Repeating it is
-safe. Enforcing availability when work is admitted belongs to the request
-pipeline, which is the only place with a request to refuse.
+safe.
 
 A failed verification **never disables an already enabled repository**.
+
+#### What disabling actually does to work
+
+Disabling withdraws a repository from **new** work. It is not a recall of old
+work:
+
+| | Effect of disabling |
+| --- | --- |
+| New submissions naming it | Refused at intake — `422`, nothing recorded. |
+| Requests already recorded against it | Kept, unchanged, still associated with it. |
+| A recorded request that has not been qualified yet | Fails qualification administratively, with no AI call. |
+| Work already running | Not cancelled. |
+| A duplicate submission of an already recorded request | Still recognised and returned. |
+
+Nothing is mutated, deleted or redispatched when availability changes, and
+nothing is cancelled automatically. Re-enabling it makes new work admissible
+again; requests that failed in the meantime are resumed, if at all, by the
+documented [manual recovery](#manual-recovery) reset.
+
+Availability is checked at intake, again before qualification, and will be
+checked once more before actual workspace preparation in the next milestone.
+There are no background health checks, no repository monitoring and no
+automatic administrative recovery — see
+[Verification is a point-in-time statement](#verification-is-a-point-in-time-statement).
 
 ### What a successful verification records
 
@@ -1492,6 +1687,13 @@ and the source revision that were actually used. It is **not a permanent
 guarantee of future compatibility**: the next commit may remove the dev
 container definition, break a lifecycle hook or introduce a dependency that no
 longer installs.
+
+Admitting new work does **not** require a recent verification: intake asks only
+whether a repository has ever passed one, because requiring a fresh verification
+per request would mean a clone, a push and a container build before every
+submission. What a historical verification cannot promise is that the
+repository still works, and that is discovered when a workspace is actually
+prepared.
 
 Re-verify after:
 
@@ -1641,6 +1843,11 @@ Every kind is looked up as a fully qualified name, so nothing depends on Git's
 own disambiguation rules. Abbreviated commit IDs are **not** accepted: a prefix
 is a lookup, not an identity. Pull request references (`refs/pull/…`) and
 arbitrary remote refspecs are not supported.
+
+The same syntax governs the `ref` submitted with a Factory Request: the rule
+lives in one place (`App\Workspaces\GitReference`) and both the Workspace
+Manager and request intake use it, so a reference accepted at intake is never
+one the Workspace Manager would later refuse as malformed.
 
 References are validated before anything is allocated. The accepted alphabet is
 letters, digits, dots, hyphens, underscores and slashes, beginning with a letter
@@ -2402,8 +2609,11 @@ somebody's container would be doing exactly what the contract says it must not.
 - Named volumes are never removed automatically, by design — which is why a
   repository that wants to be releasable, and therefore verifiable, should use
   an anonymous volume for its dependency directories.
-- Workspace preparation is not queued, is not associated with a Factory Request,
-  and is not integrated with the execution job.
+- Workspace preparation is not queued and is not integrated with the request
+  pipeline. A Factory Request now names a repository and an effective Git
+  reference, but nothing acts on them yet: preparation is still an explicit
+  operator command, and nothing resolves a request's reference to a source
+  commit or allocates a workspace for it.
 - There is no automatic recovery: a failed environment is not rebuilt and a
   half-provisioned one is not repaired.
 - Preparation requires network access for the image, the repository's features

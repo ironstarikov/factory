@@ -7,28 +7,50 @@ use App\Intake\ImmutablePayloadException;
 use App\Qualification\InputTooLargeException;
 use App\Qualification\QualificationConfigurationException;
 use App\Qualification\QualificationDecision;
+use App\Qualification\UnavailableTargetException;
 use Database\Factories\FactoryRequestFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Concerns\HasUlids;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Throwable;
 
 /**
  * A request submitted to the Factory.
  *
  * One entity holds both the immutable original submission (`payload`,
- * `external_id`, `submission_id`) and the mutable qualification metadata
- * (`status`, `strategy`, `qualification_result`).
+ * `external_id`, `submission_id`, `repository_id`, `target_ref`) and the
+ * mutable qualification metadata (`status`, `strategy`,
+ * `qualification_result`).
+ *
+ * Targeting is recorded twice, deliberately and not redundantly. The submitted
+ * repository ID and the optional submitted reference live inside `payload`,
+ * because they are part of what the caller sent and the original submission is
+ * never rewritten. `repository_id` and `target_ref` are the Factory's own
+ * durable decision: the association the pipeline works from, and the one
+ * effective reference settled at admission — which for an omitted reference is
+ * the repository's default branch as it stood then, and stays that way however
+ * the registration changes afterwards.
+ *
+ * Nothing else about the repository is copied here. Its name, clone URL,
+ * credential, verification record and development environment stay in the
+ * registry, reached through {@see self::repository()}.
+ *
+ * A request recorded before repository targeting became mandatory has null in
+ * both columns. Such a request is readable and preserved, and is not
+ * executable: qualification refuses it rather than inventing a target.
  */
-#[Fillable(['external_id', 'submission_id', 'payload', 'payload_hash', 'status', 'strategy', 'qualification_result'])]
+#[Fillable(['external_id', 'submission_id', 'repository_id', 'target_ref', 'payload', 'payload_hash', 'status', 'strategy', 'qualification_result'])]
 class FactoryRequest extends Model
 {
     /** @use HasFactory<FactoryRequestFactory> */
     use HasFactory, HasUlids;
 
     /** Attributes that may never change once the request has been recorded. */
-    public const IMMUTABLE_ATTRIBUTES = ['id', 'external_id', 'submission_id', 'payload', 'payload_hash'];
+    public const IMMUTABLE_ATTRIBUTES = [
+        'id', 'external_id', 'submission_id', 'repository_id', 'target_ref', 'payload', 'payload_hash',
+    ];
 
     protected function casts(): array
     {
@@ -50,6 +72,38 @@ class FactoryRequest extends Model
                 }
             }
         });
+    }
+
+    /**
+     * The repository this request was admitted against.
+     *
+     * An ordinary relationship, and nothing more: no targeting service and no
+     * repository selection abstraction. Null for a request recorded before
+     * targeting became mandatory.
+     *
+     * @return BelongsTo<Repository, $this>
+     */
+    public function repository(): BelongsTo
+    {
+        return $this->belongsTo(Repository::class);
+    }
+
+    /** Whether this request carries the repository targeting new work requires. */
+    public function hasTarget(): bool
+    {
+        return $this->repository_id !== null && filled($this->target_ref);
+    }
+
+    /** The repository ID exactly as it was submitted, which admission then confirmed. */
+    public function submittedRepositoryId(): ?string
+    {
+        return $this->payload['repository_id'] ?? null;
+    }
+
+    /** The Git reference the caller submitted, or null if it relied on the default branch. */
+    public function submittedRef(): ?string
+    {
+        return $this->payload['ref'] ?? null;
     }
 
     /** The natural-language request exactly as it was submitted. */
@@ -165,7 +219,7 @@ class FactoryRequest extends Model
      * A failure description safe to persist and to serve over the API.
      *
      * Only messages the Factory composed itself are kept verbatim, and those
-     * interpolate nothing but a configured provider name. Every other message
+     * interpolate nothing but a configured provider name or an internal ID. Every other message
      * is replaced by the exception's class name alone.
      *
      * The AI SDK's exceptions are not treated as safe. Their messages are
@@ -182,7 +236,8 @@ class FactoryRequest extends Model
         }
 
         $authoredHere = $exception instanceof QualificationConfigurationException
-            || $exception instanceof InputTooLargeException;
+            || $exception instanceof InputTooLargeException
+            || $exception instanceof UnavailableTargetException;
 
         return $authoredHere
             ? $exception->getMessage()

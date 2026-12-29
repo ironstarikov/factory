@@ -19,6 +19,7 @@ use Illuminate\Support\Facades\Schema;
 use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\Concerns\InspectsTheDatabaseQueue;
+use Tests\Concerns\TargetsARepository;
 use Tests\TestCase;
 
 /**
@@ -30,7 +31,7 @@ use Tests\TestCase;
  */
 class TransactionalHandoverTest extends TestCase
 {
-    use InspectsTheDatabaseQueue, RefreshDatabase;
+    use InspectsTheDatabaseQueue, RefreshDatabase, TargetsARepository;
 
     public function test_committing_intake_keeps_both_the_request_and_its_qualification_job(): void
     {
@@ -281,7 +282,7 @@ class TransactionalHandoverTest extends TestCase
 
     private function payload(): IntakePayload
     {
-        return IntakePayload::fromArray(['request' => 'Fix the session expiration bug']);
+        return IntakePayload::fromArray($this->targeted(['request' => 'Fix the session expiration bug']));
     }
 
     private function recordedRequest(): FactoryRequest

@@ -2,6 +2,7 @@
 
 namespace App\Intake;
 
+use App\Workspaces\GitReference;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use JsonException;
@@ -15,10 +16,25 @@ use JsonException;
  * other and persisted identically.
  *
  * Contract:
- *   request     string  required, must contain at least one non-whitespace char
- *   context     array   optional; any JSON object or array, nested to any
- *                       depth; unknown fields are preserved verbatim
- *   external_id string  optional; caller-supplied submission ID
+ *   repository_id string  required; the internal ID of a registered repository
+ *   ref           string  optional; a branch name, tag name or full commit ID
+ *   request       string  required, must contain at least one non-whitespace char
+ *   context       array   optional; any JSON object or array, nested to any
+ *                         depth; unknown fields are preserved verbatim
+ *   external_id   string  optional; caller-supplied submission ID
+ *
+ * Targeting is explicit and structural. The repository is named by its
+ * registry ID, never inferred from the natural-language request or from a
+ * context field, and the envelope has no room for a repository URL, a
+ * credential, a development environment definition or anything else that
+ * would amount to registering a repository through intake: those are
+ * administrative operations with their own commands.
+ *
+ * Both fields are validated here only for *syntax*. Whether the repository
+ * exists, is enabled and has been verified is an admission question answered
+ * from the registry by {@see RequestIntake}; whether the reference exists in
+ * the remote is a question for workspace preparation, which is a later
+ * milestone and is not asked at intake at all.
  *
  * Unknown top-level fields are rejected. Unknown *context* fields are kept —
  * the Factory does not claim to know every field a caller may need to pass:
@@ -47,6 +63,8 @@ class IntakePayload
     public const MAX_EXTERNAL_ID_LENGTH = 191;
 
     private function __construct(
+        public readonly string $repositoryId,
+        public readonly ?string $ref,
         public readonly string $request,
         public readonly ?array $context,
         public readonly ?string $externalId,
@@ -63,7 +81,10 @@ class IntakePayload
             ]);
         }
 
-        $unknown = array_diff(array_keys($envelope), ['request', 'context', 'external_id']);
+        $unknown = array_diff(
+            array_keys($envelope),
+            ['repository_id', 'ref', 'request', 'context', 'external_id'],
+        );
 
         if ($unknown !== []) {
             throw MalformedEnvelopeException::forField('envelope', [
@@ -84,6 +105,8 @@ class IntakePayload
 
         try {
             $validated = Validator::make($envelope, [
+                'repository_id' => ['required', 'string', 'ulid'],
+                'ref' => ['nullable', 'string', 'max:'.GitReference::MAX_LENGTH],
                 'request' => ['required', 'string', 'max:'.self::MAX_REQUEST_LENGTH],
                 'context' => ['nullable', 'array'],
                 'external_id' => ['nullable', 'string', 'max:'.self::MAX_EXTERNAL_ID_LENGTH],
@@ -92,7 +115,21 @@ class IntakePayload
             throw MalformedEnvelopeException::fromValidation($exception);
         }
 
+        $ref = $validated['ref'] ?? null;
+
+        // An explicitly supplied reference is accepted or refused on its own
+        // terms. There is no falling back to the repository's default branch
+        // for a reference that was asked for and cannot be used.
+        if ($ref !== null && ! GitReference::isValid($ref)) {
+            throw MalformedEnvelopeException::forField('ref', [
+                sprintf('The reference [%s] is not a usable branch name, tag name or full commit ID. ', $ref)
+                    .GitReference::REQUIREMENT,
+            ]);
+        }
+
         return new self(
+            repositoryId: $validated['repository_id'],
+            ref: $ref,
             request: $validated['request'],
             context: $validated['context'] ?? null,
             externalId: isset($validated['external_id']) ? trim($validated['external_id']) : null,
@@ -105,6 +142,8 @@ class IntakePayload
     public function originalPayload(): array
     {
         return array_filter([
+            'repository_id' => $this->repositoryId,
+            'ref' => $this->ref,
             'request' => $this->request,
             'context' => $this->context,
         ], static fn ($value) => $value !== null);
@@ -118,6 +157,14 @@ class IntakePayload
     /**
      * A canonical content hash: key order in the submitted context must not
      * make an otherwise identical resubmission look like a conflict.
+     *
+     * It covers the submitted target — the repository ID and the reference as
+     * the caller wrote it — because a submission identity reused against
+     * another repository or another branch is a different submission. It
+     * covers only what the caller submitted: the effective reference derived
+     * from the repository's registered default branch is deliberately not
+     * hashed, so that an administrator changing that default branch cannot
+     * turn an otherwise identical repeat submission into a conflict.
      *
      * Encoding failures throw rather than degrade. json_encode() returns false
      * on data it cannot represent — a NAN, a resource, invalid UTF-8 — and

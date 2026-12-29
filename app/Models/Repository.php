@@ -125,6 +125,24 @@ class Repository extends Model
         return $this->verified_at !== null;
     }
 
+    /**
+     * Whether the Factory may currently admit new work against this repository.
+     *
+     * Three persisted facts, and deliberately no fourth: enabled by a
+     * sysadmin, verified at least once, and holding a credential. It asks
+     * nothing of GitHub, decrypts nothing, and says nothing about whether the
+     * repository can be reached right now — that is established by actually
+     * preparing a workspace, which is where a current failure belongs.
+     *
+     * Verification is a point-in-time statement, and this treats it as one: a
+     * past success is what it looks for, not a recent one and not one covering
+     * the repository's latest commit.
+     */
+    public function isAvailableForWork(): bool
+    {
+        return (bool) $this->enabled && $this->hasBeenVerified() && $this->hasCredentials();
+    }
+
     /** The stored credential, decrypted, for use in a subprocess environment. */
     public function accessToken(): ?string
     {

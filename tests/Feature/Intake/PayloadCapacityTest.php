@@ -7,6 +7,7 @@ use App\Models\FactoryRequest;
 use Illuminate\Contracts\Queue\Job;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Testing\TestResponse;
+use Tests\Concerns\TargetsARepository;
 use Tests\TestCase;
 
 /**
@@ -19,7 +20,7 @@ use Tests\TestCase;
  */
 class PayloadCapacityTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, TargetsARepository;
 
     protected function setUp(): void
     {
@@ -77,6 +78,7 @@ class PayloadCapacityTest extends TestCase
 
     public function test_the_limit_is_configurable(): void
     {
+        // The limit is measured on the whole envelope, targeting included.
         config()->set('factory.intake.max_payload_bytes', 256);
 
         $this->submit(['request' => 'Fix the session expiration bug'])->assertCreated();
@@ -104,14 +106,14 @@ class PayloadCapacityTest extends TestCase
         ];
 
         $this->submit($oversized)->assertStatus(422);
-        $this->assertJobFailed(new RecordIncomingFactoryRequest($oversized));
+        $this->assertJobFailed(new RecordIncomingFactoryRequest($this->targeted($oversized)));
 
         $this->assertSame(0, FactoryRequest::count());
 
         $acceptable = ['request' => 'Investigate the connection resets'];
 
         $this->submit($acceptable)->assertCreated();
-        RecordIncomingFactoryRequest::dispatchSync($acceptable);
+        RecordIncomingFactoryRequest::dispatchSync($this->targeted($acceptable));
 
         $this->assertSame(2, FactoryRequest::count());
     }
@@ -161,7 +163,7 @@ class PayloadCapacityTest extends TestCase
         $recorded = FactoryRequest::sole();
 
         $this->assertSame($context, $recorded->originalContext());
-        $this->assertSame(['request', 'context'], array_keys($recorded->payload));
+        $this->assertSame(['repository_id', 'request', 'context'], array_keys($recorded->payload));
     }
 
     public function test_the_natural_language_request_keeps_its_own_length_limit(): void
@@ -176,10 +178,10 @@ class PayloadCapacityTest extends TestCase
     {
         // Only the queue entry point can carry native PHP values; invalid
         // UTF-8 is what a JSON body would have already refused.
-        $job = new RecordIncomingFactoryRequest([
+        $job = new RecordIncomingFactoryRequest($this->targeted([
             'request' => 'Investigate the connection resets',
             'context' => ['error_log' => "\xB1\x31invalid utf-8"],
-        ]);
+        ]));
 
         $this->assertJobFailed($job);
         $this->assertSame(0, FactoryRequest::count());
@@ -188,7 +190,7 @@ class PayloadCapacityTest extends TestCase
     /** @param array<string, mixed> $envelope */
     private function submit(array $envelope): TestResponse
     {
-        return $this->postJson('/api/factory-requests', $envelope, [
+        return $this->postJson('/api/factory-requests', $this->targeted($envelope), [
             'Authorization' => 'Bearer test-token',
         ]);
     }

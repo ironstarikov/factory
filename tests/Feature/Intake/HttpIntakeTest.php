@@ -6,11 +6,12 @@ use App\Enums\FactoryRequestStatus;
 use App\Models\FactoryRequest;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\Concerns\TargetsARepository;
 use Tests\TestCase;
 
 class HttpIntakeTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase, TargetsARepository;
 
     protected function setUp(): void
     {
@@ -19,9 +20,14 @@ class HttpIntakeTest extends TestCase
         config()->set('factory.intake.token', 'test-token');
     }
 
-    private function submit(array $envelope, ?string $token = 'test-token')
+    /**
+     * Submit an envelope, targeted at a registered repository unless the test
+     * states its own targeting — which the envelope-shape tests do, because
+     * what they are testing is the targeting itself.
+     */
+    private function submit(array $envelope, ?string $token = 'test-token', bool $target = true)
     {
-        return $this->postJson('/api/factory-requests', $envelope, array_filter([
+        return $this->postJson('/api/factory-requests', $target ? $this->targeted($envelope) : $envelope, array_filter([
             'Authorization' => $token === null ? null : 'Bearer '.$token,
         ]));
     }
@@ -100,25 +106,48 @@ class HttpIntakeTest extends TestCase
     #[DataProvider('malformedEnvelopes')]
     public function test_it_rejects_malformed_envelopes_without_recording_them(array $envelope): void
     {
-        $this->submit($envelope)->assertStatus(422)->assertJsonStructure(['message', 'errors']);
+        $this->submit($envelope, target: false)->assertStatus(422)->assertJsonStructure(['message', 'errors']);
 
         $this->assertSame(0, FactoryRequest::count());
     }
 
+    /**
+     * Envelope shapes the transport refuses outright. Each states its own
+     * targeting, so a valid repository ID is present wherever the point of the
+     * case is some other field.
+     */
     public static function malformedEnvelopes(): array
     {
+        $repository = '01MAZS6N2DV7AYRV7DTE7RMKFW';
+
         return [
             'empty envelope' => [[]],
-            'missing request' => [['context' => ['repository' => 'x']]],
-            'blank request' => [['request' => '   ']],
-            'empty request' => [['request' => '']],
-            'non-string request' => [['request' => ['nested']]],
-            'scalar context' => [['request' => 'Do it', 'context' => 'repository']],
-            'numeric context' => [['request' => 'Do it', 'context' => 42]],
-            'blank external id' => [['request' => 'Do it', 'external_id' => ' ']],
-            'non-string external id' => [['request' => 'Do it', 'external_id' => ['a']]],
-            'unknown top level field' => [['request' => 'Do it', 'operation' => 'FixBug']],
-            'oversized request' => [['request' => str_repeat('a', 20001)]],
+            'missing request' => [['repository_id' => $repository, 'context' => ['note' => 'x']]],
+            'blank request' => [['repository_id' => $repository, 'request' => '   ']],
+            'empty request' => [['repository_id' => $repository, 'request' => '']],
+            'non-string request' => [['repository_id' => $repository, 'request' => ['nested']]],
+            'scalar context' => [['repository_id' => $repository, 'request' => 'Do it', 'context' => 'repository']],
+            'numeric context' => [['repository_id' => $repository, 'request' => 'Do it', 'context' => 42]],
+            'blank external id' => [['repository_id' => $repository, 'request' => 'Do it', 'external_id' => ' ']],
+            'non-string external id' => [['repository_id' => $repository, 'request' => 'Do it', 'external_id' => ['a']]],
+            'unknown top level field' => [['repository_id' => $repository, 'request' => 'Do it', 'operation' => 'FixBug']],
+            'oversized request' => [['repository_id' => $repository, 'request' => str_repeat('a', 20001)]],
+            'missing repository id' => [['request' => 'Do it']],
+            'null repository id' => [['repository_id' => null, 'request' => 'Do it']],
+            'non-ulid repository id' => [['repository_id' => 'my-application', 'request' => 'Do it']],
+            'non-string repository id' => [['repository_id' => 42, 'request' => 'Do it']],
+            'empty ref' => [['repository_id' => $repository, 'request' => 'Do it', 'ref' => '']],
+            'revision expression ref' => [['repository_id' => $repository, 'request' => 'Do it', 'ref' => 'main~2']],
+            'repository url as a field' => [[
+                'repository_id' => $repository,
+                'request' => 'Do it',
+                'clone_url' => 'https://github.com/owner/repository.git',
+            ]],
+            'credential as a field' => [[
+                'repository_id' => $repository,
+                'request' => 'Do it',
+                'access_token' => 'github_pat_000',
+            ]],
         ];
     }
 

@@ -11,6 +11,7 @@ use App\Qualification\RequestQualificationAgent;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Tests\Concerns\InspectsTheDatabaseQueue;
+use Tests\Concerns\TargetsARepository;
 use Tests\TestCase;
 
 /**
@@ -22,7 +23,7 @@ use Tests\TestCase;
  */
 class PipelineTest extends TestCase
 {
-    use InspectsTheDatabaseQueue, RefreshDatabase;
+    use InspectsTheDatabaseQueue, RefreshDatabase, TargetsARepository;
 
     protected function setUp(): void
     {
@@ -81,6 +82,8 @@ class PipelineTest extends TestCase
 
         $this->read($id)->assertOk()->assertJson([
             'id' => $id,
+            'repository_id' => $this->registeredRepository()->id,
+            'target_ref' => 'main',
             'status' => 'qualified',
             'strategy' => 'FixBug',
             'qualification_result' => ['accepted' => true, 'strategy' => 'FixBug'],
@@ -92,7 +95,7 @@ class PipelineTest extends TestCase
     {
         RequestQualificationAgent::fake([$this->acceptance()]);
 
-        RecordIncomingFactoryRequest::dispatch(['request' => 'Fix the session expiration bug']);
+        RecordIncomingFactoryRequest::dispatch($this->targeted(['request' => 'Fix the session expiration bug']));
 
         $this->assertQueuedOnce(RecordIncomingFactoryRequest::class);
 
@@ -107,7 +110,7 @@ class PipelineTest extends TestCase
 
     public function test_a_redelivered_queued_submission_creates_no_second_request_or_qualification(): void
     {
-        $job = new RecordIncomingFactoryRequest(['request' => 'Fix the session expiration bug']);
+        $job = new RecordIncomingFactoryRequest($this->targeted(['request' => 'Fix the session expiration bug']));
 
         app()->call([$job, 'handle']);
 
@@ -151,7 +154,7 @@ class PipelineTest extends TestCase
 
     public function test_a_malformed_submission_schedules_nothing(): void
     {
-        $this->submit(['context' => ['repository' => 'my-application']])->assertStatus(422);
+        $this->submit(['context' => ['repository' => 'my-application']], target: false)->assertStatus(422);
 
         $this->assertSame(0, FactoryRequest::count());
         $this->assertSame(0, DB::table('jobs')->count());
@@ -180,11 +183,13 @@ class PipelineTest extends TestCase
 
     /**
      * Requests recorded before this milestone have no qualification job and do
-     * not acquire one by being read, resubmitted or waited on.
+     * not acquire one by being read, resubmitted or waited on. That holds for
+     * a request recorded before repository targeting too: it is preserved,
+     * readable, and migrated into no new work.
      */
     public function test_a_request_recorded_before_this_milestone_is_not_re_ingested(): void
     {
-        $legacy = FactoryRequest::factory()->create([
+        $legacy = FactoryRequest::factory()->untargeted()->create([
             'external_id' => 'submission-legacy',
             'status' => FactoryRequestStatus::Received,
         ]);
@@ -195,11 +200,13 @@ class PipelineTest extends TestCase
 
         $this->assertSame(0, DB::table('jobs')->count());
         $this->assertSame(FactoryRequestStatus::Received, $legacy->refresh()->status);
+        $this->assertNull($legacy->repository_id);
+        $this->assertNull($legacy->target_ref);
     }
 
-    private function submit(array $envelope)
+    private function submit(array $envelope, bool $target = true)
     {
-        return $this->postJson('/api/factory-requests', $envelope, [
+        return $this->postJson('/api/factory-requests', $target ? $this->targeted($envelope) : $envelope, [
             'Authorization' => 'Bearer test-token',
         ]);
     }
