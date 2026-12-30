@@ -19,6 +19,11 @@
 /public/hot
 /public/storage
 /storage/*.key
+# Factory runtime state, never source: workspace checkouts and their dev
+# environments, and the OpenCode artifact cache — one 268 MB executable per
+# approved release and distribution target. Both default to live under
+# storage/ and neither belongs in the repository.
+/storage/factory
 /storage/pail
 /vendor
 _ide_helper.php

@@ -301,6 +301,132 @@ class FactoryDoctorTest extends TestCase
 
     /*
     |--------------------------------------------------------------------------
+    | The engineering runtime
+    |--------------------------------------------------------------------------
+    |
+    | Configuration checks only. An engineering runtime that is not installed
+    | anywhere must never fail a host's diagnostics, and the Doctor must never
+    | be the thing that downloads a 268 MB executable.
+    |
+    */
+
+    public function test_the_approved_opencode_release_and_its_artifacts_are_reported(): void
+    {
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('OpenCode release')
+            ->expectsOutputToContain('v2.7.0, 6 approved artifacts')
+            ->assertSuccessful();
+    }
+
+    public function test_an_unapproved_opencode_version_fails_its_check(): void
+    {
+        config()->set('factory.opencode.version', '2.9.9');
+
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('No OpenCode release [2.9.9] is approved')
+            ->assertFailed();
+    }
+
+    public function test_a_runtime_latest_selector_fails_its_check(): void
+    {
+        config()->set('factory.opencode.version', 'latest');
+
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('An exact version is required')
+            ->assertFailed();
+    }
+
+    public function test_missing_artifact_integrity_information_fails_its_check(): void
+    {
+        config()->set('factory.opencode.releases', ['2.7.0' => [
+            'linux-arm64' => ['asset' => 'opencode-linux-arm64.tar.gz'],
+        ]]);
+
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('never downloaded without the digest it must match')
+            ->assertFailed();
+    }
+
+    public function test_an_artifact_location_outside_the_approved_sources_fails_its_check(): void
+    {
+        config()->set('factory.opencode.url', 'https://cdn.example.test/{version}/{asset}');
+
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('not one of the approved distribution sources')
+            ->assertFailed();
+    }
+
+    public function test_an_unusable_artifact_cache_location_fails_its_check(): void
+    {
+        config()->set('factory.opencode.cache', 'storage/relative');
+
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('is not an absolute path')
+            ->assertFailed();
+    }
+
+    public function test_an_unwritable_artifact_cache_fails_its_check(): void
+    {
+        if (posix_geteuid() === 0) {
+            $this->markTestSkipped('Root may write to any directory regardless of its mode.');
+        }
+
+        $cache = $this->workspace.'/artifacts';
+        mkdir($cache, 0o700);
+        chmod($cache, 0o500);
+
+        config()->set('factory.opencode.cache', $cache);
+
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('is not writable by this identity')
+            ->assertFailed();
+
+        chmod($cache, 0o700);
+        rmdir($cache);
+    }
+
+    public function test_the_runtime_checks_download_and_install_nothing(): void
+    {
+        Http::fake();
+        Process::fake($this->healthyHost());
+
+        config()->set('factory.opencode.cache', $this->workspace.'/artifacts');
+
+        $this->artisan('factory:doctor')->assertSuccessful();
+
+        Http::assertNothingSent();
+        Process::assertNotRan(fn ($process) => str_contains((string) $process->command, 'docker cp'));
+        Process::assertNotRan(fn ($process) => str_contains((string) $process->command, 'docker exec'));
+
+        // The cache is created by the first fetch, never by a diagnostic run.
+        $this->assertDirectoryDoesNotExist($this->workspace.'/artifacts');
+    }
+
+    public function test_an_uninstalled_runtime_never_fails_a_hosts_diagnostics(): void
+    {
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->doesntExpectOutputToContain('no OpenCode runtime')
+            ->assertSuccessful();
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Application dependencies
     |--------------------------------------------------------------------------
     */

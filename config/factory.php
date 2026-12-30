@@ -160,6 +160,121 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Engineering runtime — OpenCode 2
+    |--------------------------------------------------------------------------
+    |
+    | OpenCode 2 is the Factory's engineering runtime, and the Factory
+    | distributes it itself: one exact version, one approved artifact per
+    | distribution target, each with the SHA-256 digest published in that
+    | release's own SHA256SUMS. Nothing here is derived at runtime. There is no
+    | "latest" selector, no automatic update, and no path by which a Factory
+    | Request or a repository can name a version, a URL or a digest — those
+    | come from this file and this file only.
+    |
+    | Approving a newer release is a deliberate administrative act, documented
+    | in the README: verify the release's SHA256SUMS and its SLSA provenance,
+    | add the version below with the digests of every artifact to be approved,
+    | and only then change FACTORY_OPENCODE_VERSION. Existing workspaces keep
+    | the version they were installed with; nothing upgrades them implicitly.
+    |
+    */
+
+    'opencode' => [
+        // The one approved version. Exact, never a range or a tag.
+        'version' => env('FACTORY_OPENCODE_VERSION', '2.7.0'),
+
+        // Where release artifacts may be obtained from. A download is refused
+        // unless its URL begins with one of these, so an approved release can
+        // never be fetched from somewhere else.
+        'sources' => [
+            'https://github.com/anomalyco/opencode/releases/download/',
+        ],
+
+        // How one artifact's URL is built. Both placeholders are substituted
+        // from the approved configuration below, never from a caller.
+        'url' => 'https://github.com/anomalyco/opencode/releases/download/v{version}/{asset}',
+
+        /*
+        | Approved artifacts, by version and distribution target.
+        |
+        | The digests are the ones published in the release's own SHA256SUMS
+        | asset, verified against GitHub's SLSA provenance attestation for that
+        | release (workflow ".github/workflows/release.yml", commit
+        | 970b8e7a32ed4846141088e528a2eba61fc5fb0a). They are archive digests;
+        | the digest of the executable *inside* the archive is recorded when
+        | the artifact is extracted, and the two are never conflated.
+        |
+        | In v2.7.0 upstream publishes the x64 "baseline" archives with content
+        | identical to the ordinary x64 archives, so those digests repeat. That
+        | is what the release contains; it is recorded, not corrected.
+        */
+        'releases' => [
+            '2.7.0' => [
+                'linux-arm64' => [
+                    'asset' => 'opencode-linux-arm64.tar.gz',
+                    'sha256' => '15ed34ebf68256a86b808ccbd99d32e9ab654186487c06d8199acb662edb498a',
+                ],
+                'linux-arm64-musl' => [
+                    'asset' => 'opencode-linux-arm64-musl.tar.gz',
+                    'sha256' => 'f20b75477ccf5240b260adece64540e8b597f7999ee1ff7c0eee8fa029814202',
+                ],
+                'linux-x64' => [
+                    'asset' => 'opencode-linux-x64.tar.gz',
+                    'sha256' => 'da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60',
+                ],
+                'linux-x64-musl' => [
+                    'asset' => 'opencode-linux-x64-musl.tar.gz',
+                    'sha256' => '36e0e3b5ab6675c37cbbb5311b46c295526e64d3bff998725e2dffe44f352383',
+                ],
+                'linux-x64-baseline' => [
+                    'asset' => 'opencode-linux-x64-baseline.tar.gz',
+                    'sha256' => 'da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60',
+                ],
+                'linux-x64-baseline-musl' => [
+                    'asset' => 'opencode-linux-x64-baseline-musl.tar.gz',
+                    'sha256' => '36e0e3b5ab6675c37cbbb5311b46c295526e64d3bff998725e2dffe44f352383',
+                ],
+            ],
+        ],
+
+        // The single file inside each archive. Nothing else is extracted, and
+        // an archive containing anything else is refused.
+        'executable' => 'opencode',
+
+        /*
+        | The Factory-owned host artifact cache.
+        |
+        | One verified executable per approved version and distribution target,
+        | kept outside every repository checkout and outside every workspace,
+        | because a 268 MB executable is downloaded once per host and copied
+        | into as many containers as there are workspaces. Nothing in it is
+        | ever deleted automatically.
+        |
+        |   {cache}/2.7.0/linux-arm64/opencode
+        |   {cache}/2.7.0/linux-arm64/manifest.json
+        */
+        'cache' => env('FACTORY_OPENCODE_CACHE', storage_path('factory/artifacts/opencode')),
+
+        // Where the executable is installed inside a prepared container. It is
+        // root-owned and mode 0755: the development user executes it and does
+        // not own it. Not configurable per repository, and never taken from a
+        // caller.
+        'install_path' => '/opt/factory/bin/opencode',
+
+        /*
+        | Timeouts, in seconds.
+        |
+        | The download bounds a 128 MB transfer over a link the Factory does not
+        | choose; the installation timeout bounds each "docker cp" and each
+        | "docker exec" the installation makes, of which the copy of a 268 MB
+        | executable is the slow one. Both are ceilings, not budgets.
+        */
+        'download_timeout' => env('FACTORY_OPENCODE_DOWNLOAD_TIMEOUT', 900),
+        'install_timeout' => env('FACTORY_OPENCODE_INSTALL_TIMEOUT', 600),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Qualification
     |--------------------------------------------------------------------------
     |

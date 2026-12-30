@@ -2,6 +2,9 @@
 
 namespace App\Console\Commands;
 
+use App\OpenCode\DistributionTarget;
+use App\OpenCode\OpenCodeException;
+use App\OpenCode\OpenCodeRelease;
 use App\Queue\InternalQueue;
 use App\Queue\UnsupportedInternalQueueException;
 use Illuminate\Console\Command;
@@ -61,6 +64,7 @@ class FactoryDoctor extends Command
         $this->checkHostTools();
         $this->checkOperationalAccess();
         $this->checkWorkspace();
+        $this->checkEngineeringRuntime();
         $this->checkApplicationDependencies();
 
         $this->newLine();
@@ -221,6 +225,121 @@ class FactoryDoctor extends Command
         }
 
         $this->reportNote('Workspace capacity', $this->bytes((float) $free).' available');
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | The engineering runtime
+    |--------------------------------------------------------------------------
+    |
+    | Configuration only, and read-only like everything else here. The Doctor
+    | establishes that the approved OpenCode release is configured coherently
+    | and that the Factory could write its artifact cache; it does **not**
+    | download a 268 MB executable, install one into a container, or ask
+    | whether any particular workspace has one. An engineering runtime that is
+    | not installed anywhere is a normal state of a host that has not needed one
+    | yet, and it never stops administrative workspace management from working.
+    |
+    */
+
+    private function checkEngineeringRuntime(): void
+    {
+        try {
+            $release = OpenCodeRelease::approved();
+        } catch (OpenCodeException $e) {
+            $this->reportFail('OpenCode release', $e->getMessage());
+            $this->reportNote('OpenCode artifact cache', 'not checked');
+
+            return;
+        }
+
+        $targets = $release->targets();
+
+        foreach ($targets as $name) {
+            try {
+                // Reading each approved artifact is what validates its asset
+                // name, its digest and its distribution source. Nothing is
+                // requested over the network.
+                $release->artifactFor(DistributionTarget::parse($name));
+            } catch (OpenCodeException $e) {
+                $this->reportFail('OpenCode release', $e->getMessage());
+                $this->reportNote('OpenCode artifact cache', 'not checked');
+
+                return;
+            }
+        }
+
+        $this->reportPass('OpenCode release', sprintf(
+            'v%s, %d approved %s (%s)',
+            $release->version,
+            count($targets),
+            count($targets) === 1 ? 'artifact' : 'artifacts',
+            implode(', ', $targets),
+        ));
+
+        $this->checkOpenCodeCache();
+    }
+
+    /**
+     * Whether the Factory could hold a verified artifact on this host.
+     *
+     * The cache is the Factory's own directory under its storage path, and it
+     * is created by the first fetch rather than here: the Doctor writes
+     * nothing. So a cache that does not exist yet is reported through whether
+     * its parent could be written to, which is the question an operator can
+     * act on before anything has ever been downloaded.
+     */
+    private function checkOpenCodeCache(): void
+    {
+        $cache = rtrim((string) config('factory.opencode.cache'), DIRECTORY_SEPARATOR);
+
+        if (! str_starts_with($cache, DIRECTORY_SEPARATOR)) {
+            $this->reportFail('OpenCode artifact cache', sprintf(
+                'The configured artifact cache [%s] is not an absolute path. Set FACTORY_OPENCODE_CACHE to one.',
+                $cache,
+            ));
+
+            return;
+        }
+
+        // The cache is created with its intermediate directories, so what
+        // decides whether it can be is the nearest ancestor that exists.
+        $ancestor = $cache;
+
+        while (! file_exists($ancestor) && dirname($ancestor) !== $ancestor) {
+            $ancestor = dirname($ancestor);
+        }
+
+        if (! is_dir($cache) && ! is_writable($ancestor)) {
+            $this->reportFail('OpenCode artifact cache', sprintf(
+                'The artifact cache [%s] does not exist and [%s] is not writable by this identity, so the Factory '
+                    .'cannot create it.',
+                $cache,
+                $ancestor,
+            ));
+
+            return;
+        }
+
+        if (is_dir($cache) && ! is_writable($cache)) {
+            $this->reportFail('OpenCode artifact cache', sprintf(
+                'The artifact cache [%s] is not writable by this identity. Check its owner and mode.',
+                $cache,
+            ));
+
+            return;
+        }
+
+        $this->reportPass('OpenCode artifact cache', $cache);
+
+        // One OpenCode executable is about 268 MB, and the cache holds one per
+        // approved release and distribution target. Informational: a number
+        // here never fails the run.
+        $free = @disk_free_space(is_dir($cache) ? $cache : $ancestor);
+
+        $this->reportNote('OpenCode cache capacity', $free === false
+            ? 'not measured'
+            : $this->bytes((float) $free).' available (about 270 MiB per artifact)');
     }
 
     /*

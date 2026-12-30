@@ -20,6 +20,7 @@ This project is in the initial design and development stage. The first implement
 | Repository verification and onboarding | **Implemented** |
 | Factory Request targeting | **Implemented** |
 | Workspace preparation pipeline integration | **Implemented** |
+| OpenCode 2 runtime distribution | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -1388,6 +1389,24 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Check the extended timeout chain in `php artisan factory:doctor` without provisioning a workspace or consuming a queue job.
 - Verify all of the above with automated tests that need no live GitHub access, no Docker and no paid AI services.
 
+**Done — OpenCode 2 runtime distribution:**
+
+- Distribute the engineering runtime as one exact pinned release — v2.7.0 — approved by version *and* by the SHA-256 of every artifact it may be obtained as, from administrator-controlled configuration only, with no `latest` selector, no version range, no resolution service call and no automatic update.
+- Accept no version, URL, digest or installation path from a Factory Request, a repository checkout, a repository-owned Dev Container definition or a command argument, and never install through the unscoped `opencode-ai` npm package, which is OpenCode 1.
+- Select the distribution artifact from the *target container's* own operating system, architecture, C library and CPU features — ARM64 and x86-64, glibc and musl, the baseline x86-64 build when AVX2 is absent — never from the Factory host's, and refuse an unsupported platform, an x86-64 CPU without SSE4.2 and POPCNT, or a musl environment without `libstdc++` as a clear operational failure rather than a fallback.
+- Obtain each artifact from the approved official release location only, under a bounded timeout, verify it against the approved archive digest, discard a mismatch without retrying, and never publish anything incomplete into the cache.
+- Extract exactly one expected executable by parsing the archive's headers directly, refusing absolute paths, traversal, directory prefixes, symbolic and hard links, device nodes, FIFOs, GNU long-name extensions, pax headers, extra members and unexpected names, and never executing a downloaded installation script.
+- Keep one Factory-owned host cache outside every checkout and workspace, organised by release and distribution target, with a manifest recording the archive digest and the *separate* executable digest, reused across workspaces, re-verified rather than trusted, coordinated by one lock file, and never deleted automatically.
+- Install into an existing `PreparedWorkspace` only, addressed through the Factory's own persisted workspace identity, with the container re-confirmed as running and as this workspace's before anything is transferred, and never create, rebuild or reprovision an environment that is gone.
+- Place the verified executable at `/opt/factory/bin/opencode` with `docker cp` straight into a root-owned Factory directory that privileged installation refuses to follow a symlink into, give it to `root:root` mode `0755` with narrowly scoped root execution, and re-verify its digest inside the container.
+- Run it as the existing development user with automatic updates disabled by name rather than by argument, require the approved version, and assert that no OpenCode daemon, server or background service is left running — the CLI's documented default is to start one.
+- Record a workspace-local installation manifest — workspace, container, version, target, executable digest, development user — outside the repository checkout, with no runtime installation entity, and treat it as a record rather than as evidence: what the container holds is established every time.
+- Make repeated installation safe and idempotent, pin each workspace to the version it was installed with so that approving a newer release never upgrades it implicitly, and report an inconsistent, corrupted, unrecorded or concurrently installing runtime without repairing, overwriting or retrying anything.
+- Provide `factory:opencode:fetch`, `factory:opencode:install` and `factory:opencode:inspect`, the last strictly read-only — no download, no installation, no repair, no server, no AI — and none of them accepting a credential, URL, digest, version or host path.
+- Check the approved release, its artifact integrity metadata, its distribution sources and the cache location in `php artisan factory:doctor` without downloading or installing anything, and never let an uninstalled optional runtime fail a host's diagnostics.
+- Change no repository source, dependency, Dev Container definition, startup script or Git configuration, make installation no part of onboarding or preparation, and leave a Factory Request's status, qualification result and preparation record untouched whatever happens.
+- Verify all of the above with automated tests that need no network access, no Docker, no OpenCode binary and no paid AI services, using deterministic archive fixtures built header by header.
+
 **Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `prepared`. A qualified request acquires a complete development environment and stops there; nothing reads the source, writes a file, runs a development command, publishes a branch or opens a pull request on a request's behalf.
 
 ## What we are not building yet
@@ -1406,6 +1425,9 @@ The following are not current requirements:
 - A credential entity, a credential provider framework, an external secrets manager or custom cryptography. A credential is a column on a repository.
 - A generic verification framework, a pluggable check registry, a verification history table, a repository health score or a repository status enum. Verification is a fixed sequence of the operations the Factory actually performs, and its result is two columns.
 - Scheduled verification, repository health monitoring, automatic disabling, automatic credential renewal or repository metadata synchronisation. Re-verification is an administrator's decision; see [Verification is a point-in-time statement](#verification-is-a-point-in-time-statement).
+- A generic package manager, runtime installer interface, engineering agent registry, multi-agent abstraction or alternative engineering runtime. The Factory distributes one pinned OpenCode 2 executable with two concrete services, and OpenCode 1 is not supported.
+- A custom artifact repository, signing infrastructure, artifact database, distributed locking for artifact acquisition, automatic runtime upgrades, automatic installation repair or an artifact retention and cleanup policy. An artifact cache is a directory with a lock file, and approving a release, upgrading a workspace and deleting an artifact are all administrative decisions.
+- A generic operating system compatibility database. Six Linux distribution targets are approved by name, and anything else is refused.
 - A comprehensive API, administration dashboard or custom development platform.
 - Automatic deployment of changes to the running Factory.
 - A targeting entity, a repository selection abstraction, multi-repository requests, cross-repository coordination or repository auto-registration through intake. A Factory Request names one repository by ID, and that is a column and an ordinary relationship.
@@ -2952,6 +2974,540 @@ somebody's container would be doing exactly what the contract says it must not.
   push and its deletion, the pull request read — have not been exercised
   against GitHub itself; see [What is verified and what is
   not](#what-is-verified-and-what-is-not).
+
+## Engineering runtime — OpenCode 2
+
+**Implemented.** The Factory distributes, installs and verifies the engineering
+runtime itself. Nothing here configures OpenCode, supplies a provider
+credential, starts a server or invokes a model; this chapter stops at a
+version-pinned, integrity-verified executable that the existing development
+user can run.
+
+### Why OpenCode 2, and only OpenCode 2
+
+OpenCode 2 is the sole supported engineering runtime. It ships as a **single
+standalone executable** with no separately installed Node.js or Bun runtime, it
+exposes a native server API, and — decisively for the Factory — it can be
+obtained, verified and placed by the Factory without the repository
+participating in any way. The [feasibility
+study](docs/research/opencode-2-feasibility.md) demonstrated all of that against
+the real pinned executable inside real Factory-prepared Dev Containers.
+
+OpenCode 1 compatibility is deliberately absent. There is no version-negotiation
+layer, no fallback and no second runtime. Two traps are worth stating because
+both are easy to fall into:
+
+- The unscoped npm package **`opencode-ai` is OpenCode 1** — its latest release
+  is 1.19.6 and it has no 2.x versions at all. Any installation path through it
+  installs the wrong program. The Factory never uses npm for the runtime.
+- The upstream repository is **`anomalyco/opencode`**; the well-known
+  `sst/opencode` path 301-redirects to it.
+
+An unsupported platform, a missing runtime library or an unapproved version is a
+clear operational failure. It is never a quiet fallback, and under no
+circumstances a fallback to OpenCode 1.
+
+### Factory-managed distribution
+
+The repository owns its development environment; the Factory owns the
+engineering runtime inside it. That split is the whole design:
+
+- The runtime is **not** installed by the repository, not declared in its Dev
+  Container definition, not installed inside the container by a download, and
+  not part of onboarding, verification or preparation.
+- The Factory obtains **one verified executable per host**, from the official
+  GitHub release, and copies it into as many prepared containers as there are
+  workspaces. The executable is 268 MB; downloading it per workspace would be
+  absurd.
+- Installing it is an explicit act. A Factory Request becoming `prepared` does
+  **not** install a runtime, and nothing installs one on a schedule. A future
+  engineering runtime will call the same service when it actually needs
+  OpenCode.
+
+Two concrete services do this, and there is no package manager, runtime
+installer interface or agent registry behind them:
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\OpenCodeDistribution` | Host-side: select the approved artifact, download it, verify its archive digest, extract the one executable safely, record its executable digest, maintain the host cache. |
+| `App\OpenCode\OpenCodeInstallation` | Container-side: validate the workspace and container identity, determine the container's platform, install into the prepared container as root, verify the digest and the version as the development user, record and pin the installation. |
+
+### Exact release pinning
+
+The approved release is `2.7.0`, and "approved" means two things at once: the
+exact version, and the SHA-256 of every artifact that version may be obtained
+as. Both live in administrator-controlled configuration
+(`config/factory.php`, `factory.opencode`):
+
+```php
+'version' => env('FACTORY_OPENCODE_VERSION', '2.7.0'),
+
+'releases' => [
+    '2.7.0' => [
+        'linux-arm64' => [
+            'asset' => 'opencode-linux-arm64.tar.gz',
+            'sha256' => '15ed34ebf68256a86b808ccbd99d32e9ab654186487c06d8199acb662edb498a',
+        ],
+        // … one entry per approved distribution target
+    ],
+],
+```
+
+Setting `FACTORY_OPENCODE_VERSION` to a version that has no `releases` entry
+fails every fetch with "No OpenCode release […] is approved", which is the
+intended behaviour: a version without approved digests is not an approved
+version. There is **no `latest` selector**, no version range, no resolution
+service call and no automatic update. `OPENCODE_DISABLE_AUTOUPDATE=1` is set on
+every invocation the Factory makes, and the installed executable is root-owned,
+so a self-update would fail even if one were attempted.
+
+Nothing outside that configuration can influence any of it. A Factory Request,
+a repository checkout, a repository-owned Dev Container definition and a command
+argument can supply **no** version, URL, digest or installation path — the
+administrative commands accept none, and there is no code path that reads one
+from request context.
+
+### Approved checksum management, and approving a newer release
+
+The digests above are the ones published in the release's own `SHA256SUMS`
+asset. Downloading an archive and a checksum file from the same place proves
+only that the two agree, so the digests are additionally verified against
+GitHub's **SLSA provenance attestation** for that release before they are
+approved. For v2.7.0 that attestation names source repository
+`anomalyco/opencode`, workflow `.github/workflows/release.yml`, and commit
+`970b8e7a32ed4846141088e528a2eba61fc5fb0a`, and lists
+`opencode-linux-arm64.tar.gz` with digest `15ed34eb…` among its 33 subjects.
+
+Approving a newer release is a deliberate administrative act, in this order:
+
+```sh
+# 1. Read the release's own checksums.
+curl -fsSL https://github.com/anomalyco/opencode/releases/download/v2.8.0/SHA256SUMS
+
+# 2. Download the artifacts to be approved and verify them against it.
+curl -fsSLO https://github.com/anomalyco/opencode/releases/download/v2.8.0/opencode-linux-x64.tar.gz
+shasum -a 256 opencode-linux-x64.tar.gz
+
+# 3. Verify the stronger statement: that GitHub built this artifact from that
+#    repository's release workflow. Exit status 0 is the verification.
+gh attestation verify opencode-linux-x64.tar.gz --repo anomalyco/opencode
+
+# 4. Add the version and every artifact's digest to "factory.opencode.releases",
+#    read the release notes for breaking changes, and only then:
+#    FACTORY_OPENCODE_VERSION=2.8.0
+```
+
+Nothing automates that. The Factory downloads no new release during ordinary
+engineering execution, and `php artisan factory:doctor` never downloads
+anything at all.
+
+### Supported distribution targets
+
+A target's name is also its release asset's name, which is why the Factory
+spells them exactly as OpenCode does:
+
+| Target | Asset | For |
+| --- | --- | --- |
+| `linux-arm64` | `opencode-linux-arm64.tar.gz` | Linux ARM64, glibc |
+| `linux-arm64-musl` | `opencode-linux-arm64-musl.tar.gz` | Linux ARM64, musl |
+| `linux-x64` | `opencode-linux-x64.tar.gz` | Linux x86-64, glibc, AVX2 present |
+| `linux-x64-baseline` | `opencode-linux-x64-baseline.tar.gz` | Linux x86-64, glibc, no AVX2 |
+| `linux-x64-musl` | `opencode-linux-x64-musl.tar.gz` | Linux x86-64, musl, AVX2 present |
+| `linux-x64-baseline-musl` | `opencode-linux-x64-baseline-musl.tar.gz` | Linux x86-64, musl, no AVX2 |
+
+Linux is the only supported operating system. macOS and Windows artifacts exist
+upstream and are deliberately not approved: the Factory installs into Linux dev
+containers.
+
+> In v2.7.0 upstream publishes the x64 *baseline* archives with content
+> identical to the ordinary x64 archives — same size, same digest. That is what
+> the release contains; the configuration records it rather than correcting it,
+> and the baseline target is still selected and verified on its own terms.
+
+### CPU and runtime compatibility
+
+Which executable a container needs is read **inside that container**, every
+time, never inferred from the Factory host. A macOS ARM64 host runs linux/arm64
+containers; a Linux x86-64 host may run either; and a container's C library and
+CPU features are properties of its image and its machine.
+
+One probe establishes:
+
+| Fact | Read from | Decides |
+| --- | --- | --- |
+| Operating system, machine | `uname -s`, `uname -m` | Linux and the architecture, or a clear refusal |
+| C library | the `ldd` banner, then `/lib/ld-musl-*`, then `libc.so.6` | glibc or musl; "neither" is a refusal, never a guess |
+| SSE4.2, POPCNT | an x86 `flags:` line in `/proc/cpuinfo` | **Required** by every x86-64 build, baseline included |
+| AVX2 | the same line | Its absence selects the `-baseline` build |
+| `libstdc++.so.6` | the standard library directories | Required by the musl build |
+
+Only an x86 `flags:` line is read, never an ARM `Features:` one. An emulated
+x86-64 container reports `x86_64` from `uname` and its ARM host's `Features`
+line, and reading that as an x86-64 CPU's feature set would be reading the
+wrong machine: such a container is refused as *undetermined* — "it reports an
+x86-64 machine but no x86-64 CPU feature set" — which is deliberately a
+different finding from a CPU that described itself and lacks SSE4.2.
+
+The musl executable is dynamically linked against `libstdc++`, which Alpine does
+not ship by default: the feasibility study reproduced `Error loading shared
+library libstdc++.so.6` on Alpine 3.20 and its disappearance after
+`apk add libstdc++`. The Factory treats that as a **compatibility prerequisite
+of the repository's own environment**. It reports the missing library and
+installs nothing — it does not add system libraries to a repository's
+development environment, and it does not modify the repository's runtime
+dependencies to make its own runtime work.
+
+### Host artifact acquisition and the cache
+
+```
+storage/factory/artifacts/opencode/        FACTORY_OPENCODE_CACHE
+└── 2.7.0/
+    ├── linux-arm64/
+    │   ├── opencode          the verified executable, 268 MB, mode 0755
+    │   └── manifest.json     version, target, asset, both digests, size, timestamp
+    └── linux-x64/
+        └── …
+```
+
+The cache is the Factory's own directory, outside every repository checkout and
+every workspace, and it is **not** shared writable state inside a container —
+nothing in a container can reach it. Acquisition is deliberately boring:
+
+- The download goes to the **approved distribution source only**. A URL that
+  does not begin with an entry in `factory.opencode.sources` is refused before
+  anything is requested, and only HTTPS sources count.
+- It is bounded by `FACTORY_OPENCODE_DOWNLOAD_TIMEOUT` and streamed to a
+  temporary path inside the cache entry.
+- It is verified against the **approved** digest. A mismatch — a corrupt
+  transfer, a truncated body, or content that is not what was approved — is
+  discarded, never retried and never accepted.
+- The executable is extracted, the completed artifact is renamed into place, and
+  the 128 MB archive is discarded: a digest answers a question once.
+- **Nothing partial is ever visible.** A reader finds either a complete verified
+  artifact or nothing.
+- A verified artifact is **reused**, which is what lets a second workspace — and
+  a hundredth — install without touching the network. Reuse is not taken on
+  trust: the cached executable is re-hashed against its manifest, and an entry
+  that no longer matches is treated as a miss and replaced on the next fetch.
+- Concurrency is handled by **one lock file** per cache entry (`flock`). Two
+  workers asking for the same artifact produce one download, and the second
+  finds it published. There is no distributed lock, no Redis and no artifact
+  database.
+- Nothing is ever deleted. Older releases stay until an administrator removes
+  them; there is no retention or cleanup policy.
+
+Two digests are kept rigorously apart. The **archive digest** is what the
+release publishes and what authorises the download; the **executable digest** is
+what the extracted file hashes to, and it is the one every installed runtime is
+later verified against. For v2.7.0 on `linux-arm64` those are
+`15ed34eb…b498a` and `e29b27b0…1458e` respectively.
+
+### Safe archive extraction
+
+The release archive contains exactly one regular file. The extractor reads the
+gzip stream, parses the 512-byte ustar headers itself, and will produce only
+that one file — so absolute paths, `..`, nested directories, directory
+prefixes, symbolic links, hard links, device nodes, FIFOs, GNU long-name
+extensions, pax headers, a second member and an unexpected name all fail the
+same check and abort the acquisition. Extraction happens on a temporary path
+inside the cache entry, never into the application or a workspace, and the
+extracted file is hashed before it is published. No downloaded script is ever
+executed: the `https://opencode.ai/v2/install | bash` installer is not used.
+
+### Container installation
+
+```
+/opt/factory/bin/opencode      root:root, mode 0755
+```
+
+Installation uses the mechanism the feasibility study demonstrated — `docker cp`
+and narrowly scoped `docker exec` — against the container Docker confirms is
+this workspace's:
+
+1. The recorded environment is validated: a usable container identity, identity
+   labels that name **this** workspace, a non-empty development user that is not
+   `root`, and an installation path inside a Factory runtime directory. No
+   container identifier and no host path is accepted from a caller; the
+   installation target is the Factory's own persisted workspace identity.
+2. The container is re-inspected and re-confirmed: it exists, it is running, it
+   carries this workspace's labels, and it was created from this workspace's
+   checkout. An environment that is gone is **reported, never recreated** —
+   nothing here provisions, rebuilds or reprovisions anything.
+3. The container's platform is read, and the distribution target follows from it.
+4. The Factory runtime directory is created as root, refusing to follow a path
+   component that has been replaced with a symbolic link.
+5. The verified host artifact is transferred straight into that root-owned
+   directory — not through `/tmp`, which a repository's own container can reach.
+6. As root, and only for this: the file is given to `root:root`, made mode
+   `0755`, and moved into the approved location.
+7. Its digest is re-read **inside** the container and must equal the host
+   artifact's executable digest.
+8. The **existing development user** runs it: `/opt/factory/bin/opencode
+   --version`, with `OPENCODE_DISABLE_AUTOUPDATE=1` delivered by name rather
+   than as a command-line argument, and the reported version must be the
+   expected one.
+9. No OpenCode process may be running in the container afterwards.
+
+Nothing in the repository participates or changes: no source file, no
+dependency, no Dev Container definition, no startup script, no Git
+configuration. Root is used for exactly two operations, both confined to
+`/opt/factory`, and ordinary OpenCode execution never uses it.
+
+### The stray-daemon hazard
+
+Any OpenCode CLI invocation that omits `--standalone` or `--server` **starts a
+persistent background service on a random port and leaves it running** — that is
+the default, and the feasibility study reproduced it. Version verification uses
+`--version` alone, which starts nothing, and the installation then asserts that
+no process whose `argv[0]` is `opencode` is running in the container. A stray
+service is reported as a failure. No OpenCode server is started in this
+milestone.
+
+### Installation identity and version pinning
+
+Each installation is recorded beside the workspace, outside the repository
+checkout:
+
+```
+{workspace}/opencode/installation.json
+{workspace}/repository/              ← untouched
+```
+
+```json
+{
+    "workspace_id": "01MB…",
+    "container_id": "9de74d279b5b…",
+    "version": "2.7.0",
+    "target": "linux-arm64",
+    "executable_sha256": "e29b27b0…",
+    "path": "/opt/factory/bin/opencode",
+    "development_user": "vscode",
+    "installed_at": "2026-12-30T…"
+}
+```
+
+There is no runtime installation table and no installation state machine. The
+manifest is **not** evidence: whenever the Factory decides whether an
+installation can be reused, it establishes what the container actually holds —
+the file's existence, its type, its digest, its ownership and mode, and the
+version it reports when run — and reconciles the manifest against that, never
+the other way round.
+
+**A workspace's runtime is pinned.** Approving a newer release does not upgrade
+an existing workspace: `factory:opencode:install` against a workspace that
+already has 2.7.0 while 2.8.0 is approved keeps 2.7.0 and says so. Future native
+session data may depend on the version a workspace was prepared with, so
+upgrading one is not something this milestone does — implicitly or otherwise. A
+new workspace gets the approved version.
+
+### Idempotent installation
+
+Repeating an installation is safe. If the executable is there, was recorded for
+**this** container, matches the recorded distribution target and digest, and
+reports the expected version, the existing installation is returned and nothing
+is copied or installed.
+
+Anything inconsistent is reported and left exactly as it is — no silent repair,
+no overwrite, no retry:
+
+| Situation | Outcome |
+| --- | --- |
+| Recorded installation, no executable in the container | `installation_missing` — "a manifest is not proof" |
+| Executable present, nothing recorded for this container | `unexpected_installation` — an unrecorded runtime is never adopted |
+| Digest no longer matches the record | `executable_digest_mismatch` — left in place for inspection |
+| Recorded for another distribution target | `installation_inconsistent` |
+| Workspace pinned to another version | `pinned_to_another_version` — the installed version is kept |
+| Another process installing into this workspace | `installation_busy` — refused, not interleaved |
+
+Concurrent installation into one workspace is prevented by one lock file beside
+the workspace, the same mechanism the artifact cache uses.
+
+### Administrative commands
+
+```sh
+# Obtain and verify the approved artifacts for explicitly named targets.
+php artisan factory:opencode:fetch --target=linux-arm64 --target=linux-x64
+
+# See what is approved and what this host already holds. Downloads nothing.
+php artisan factory:opencode:fetch --list
+
+# Install the approved runtime into an existing prepared workspace.
+php artisan factory:opencode:install 01MB3BZ…
+
+# Read and verify what a workspace's runtime actually is. Changes nothing.
+php artisan factory:opencode:inspect 01MB3BZ…
+```
+
+Targets are named explicitly, never inferred and never "all": a host that only
+runs ARM64 containers has no business holding a 268 MB x86-64 executable
+because something decided to be helpful.
+
+`factory:opencode:inspect` is **read-only in the strict sense**. It downloads no
+artifact, installs nothing, upgrades nothing, repairs no corrupted installation,
+starts no server and invokes no AI. It does run the installed executable with
+`--version` as the development user, because a manifest is not evidence that an
+executable still exists or still matches its digest — and that invocation starts
+no service. A workspace with no runtime is a normal answer, not a failure.
+
+None of the three accepts a credential, a download URL, a digest, a version or
+a host installation path. `fetch` takes target names; `install` and `inspect`
+take one Factory Request identifier.
+
+### Failure behaviour
+
+Every failure is one of a closed list of named failures in
+`App\OpenCode\OpenCodeException`, each with its own sentence: unsupported
+platform, unsupported CPU, missing runtime dependency, unapproved version,
+missing or invalid integrity information, unapproved source, download failure,
+archive digest mismatch, unsafe archive content, cache failure, insufficient
+space, invalid workspace or container identity, unsafe installation path,
+installation failure, executable digest mismatch, version mismatch, runtime
+execution failure, stray service, and the reuse failures above. No subprocess
+output, no response body and no URL is ever quoted into one; failures are
+classified by *how* they failed.
+
+Three guarantees matter more than the list:
+
+- **The prepared workspace is preserved.** Nothing is released, rebuilt,
+  removed or repaired because a runtime installation failed.
+- **The Factory Request's lifecycle is untouched.** An administrative runtime
+  installation that fails does not change the request's status, its
+  qualification result, its selected strategy or its preparation record. The
+  Factory accepted the work and prepared an environment for it; those are
+  different statements from "a 268 MB download failed".
+- **Nothing is retried.** Not the download, not the installation, not the
+  repair — there is no repair.
+
+### Ownership, and the limits of it
+
+The executable is root-owned and mode `0755` so that ordinary unprivileged work
+inside the container cannot modify the runtime by accident or in passing. That
+is the whole of the claim.
+
+**Root-owned is not tamper-proof.** The development user in a repository's own
+Dev Container typically has `sudo` — the Factory's own definition uses
+`sudo chown` in its `onCreateCommand`, and `sudo -n true` succeeds as `vscode`
+in its prepared container — so repository-controlled code that runs inside that
+container can obtain root and replace the executable. Runtime integrity
+verification establishes **what the executable was at the moment it was
+verified**; it is not protection against arbitrary privileged
+repository-controlled code.
+
+This milestone does not change that. Sudo is not removed, the Development
+Environment Contract is unchanged, and no new security framework is introduced.
+The Factory continues to operate against **trusted repositories**, which is the
+assumption the whole system already rests on; see [Security boundaries and trust
+assumptions](#security-boundaries-and-trust-assumptions).
+
+### Factory Doctor
+
+`php artisan factory:doctor` reports the engineering runtime's **configuration**,
+read-only like everything else it does:
+
+```
+OpenCode release          v2.7.0, 6 approved artifacts (linux-arm64, …)   PASS
+OpenCode artifact cache   /var/lib/factory/artifacts/opencode             PASS
+OpenCode cache capacity   12.6 GiB available (about 270 MiB per artifact)  INFO
+```
+
+It checks the approved version, that every approved artifact names one asset
+and one 64-character digest from an approved distribution source, and that the
+cache location is absolute and could be written to. It **does not** download an
+artifact, install anything into any container, or ask whether any workspace has
+a runtime — and an uninstalled runtime never fails a host's diagnostics or stops
+administrative workspace management from working. There is no OpenCode server
+health check, because there is no server.
+
+### Disk footprint
+
+| Thing | Size |
+| --- | --- |
+| Release archive (`linux-arm64`) | 128,954,484 B (~123 MiB), discarded after extraction |
+| Executable, glibc | **268,225,528 B (~256 MiB)** |
+| Executable, musl | 263,527,528 B (~251 MiB) |
+| Per host | one executable per approved release and target |
+| Per container | one copy, ~270 MiB of writable space |
+
+A host that prepares many workspaces pays ~256 MiB once and ~256 MiB inside each
+container. Nothing deduplicates the in-container copies, and nothing deletes
+them: releasing a workspace's environment removes its container, and the copy
+goes with it.
+
+### What the integration exercise established
+
+Against the real pinned release and real Factory-prepared Dev Containers on
+**linux/arm64 under Docker Desktop on macOS** (Docker Engine 23.0.5, Dev
+Container CLI 0.93.0):
+
+| # | Demonstrated |
+| --- | --- |
+| 1 | `opencode-linux-arm64.tar.gz` downloaded from the official release location |
+| 2 | Archive SHA-256 `15ed34eb…b498a` verified against the approved digest; provenance verified with `gh attestation verify` (repo `anomalyco/opencode`, workflow `release.yml`, commit `970b8e7a…`) |
+| 3 | The single executable extracted safely by the header-parsing extractor |
+| 4 | Executable SHA-256 `e29b27b0…1458e` recorded — the same digest the feasibility study measured |
+| 5 | A prepared workspace received it at `/opt/factory/bin/opencode`, `root:root`, mode `0755`, digest identical inside the container (install took ~7.5 s) |
+| 6 | `opencode --version` run as `vscode` reported **`opencode v2.7.0`** |
+| 7 | The checkout was unaffected: same commit, same branch, no `.opencode` directory, `git status` unchanged |
+| 8 | Repeated installation reused the existing installation and transferred nothing |
+| 9 | A second independent workspace installed from the host cache with **no download** (~9.4 s) |
+| 10 | Tampering with one workspace's executable was reported — not repaired, not overwritten — and the other workspace verified clean |
+| 11 | No OpenCode process remained in any container after verification |
+| 12 | `php artisan factory:workspace:release` still released an environment, leaving the checkout and the installation record on disk |
+
+**All six approved digests were verified against the real release.** Every
+`linux-*` artifact was fetched and extracted on this host, and each archive
+matched its approved SHA-256. The x64 and x64-baseline archives are
+byte-identical upstream, and so are the executables they contain
+(`bf3ddd8c…` for glibc, `a5aec7b8…` for musl).
+
+**musl was exercised in both directions, for real.** Against an Alpine 3.20 dev
+container:
+
+- Without `libstdc++`, installation was refused before anything was downloaded —
+  "the Factory does not add system libraries to a repository's development
+  environment" — and nothing was installed.
+- With `libstdc++` declared in the repository's own Dockerfile, the Factory
+  selected `linux-arm64-musl`, installed executable `7930b026…fab40`, and
+  `vscode` ran it: **`opencode v2.7.0`**.
+
+**Native Linux/AMD64 remains unverified, and emulation did not substitute for
+it.** An emulated linux/amd64 container was prepared to see how far the x86-64
+path would go, and it produced a finding rather than a result: under Docker
+Desktop on Apple Silicon such a container reports `x86_64` from `uname` while
+`/proc/cpuinfo` carries the ARM **host's** `Features` line. Nothing in it
+describes an x86-64 CPU, so the Factory now refuses it as *undetermined* —
+distinct from a CPU that reported itself and lacks SSE4.2, which would send an
+operator after the wrong thing. No x86-64 OpenCode executable has ever been
+executed, natively or otherwise; that remains the outstanding acceptance test
+for the intended VPS.
+
+**Sudo was confirmed, not assumed.** `sudo -n true` succeeds as `vscode` in the
+Factory's own prepared container, and replacing the root-owned executable from
+inside the container was reproduced deliberately: the Factory detected it by
+digest and refused to install over it. That is exactly the limit described in
+[Ownership, and the limits of it](#ownership-and-the-limits-of-it).
+
+No GitHub PAT was used: the exercise ran against local clones. No provider
+credential was supplied, no model was invoked, and no AI expenditure occurred.
+
+### Runtime limitations
+
+- Native Linux/AMD64 is unverified, and Linux/ARM64 has been exercised only
+  under Docker Desktop on macOS, never on a Linux Docker Engine; see above.
+- No x86-64 OpenCode executable has ever been executed. An emulated x86-64
+  container does not report an x86-64 CPU feature set and is refused as
+  undetermined, so emulation cannot stand in for the missing test.
+- Nothing upgrades an existing workspace's runtime. There is no upgrade command,
+  and a workspace pinned to an older approved version keeps it until its
+  environment is replaced.
+- Nothing deletes a cached artifact, an in-container executable or an
+  installation record.
+- There is no automatic installation repair and no automatic retry of anything.
+- Installation is not part of the request pipeline: it is an administrative
+  command, and no Factory Request installs a runtime by becoming `prepared`.
+- Everything after installation — OpenCode configuration, provider credentials,
+  sessions, the server, the HTTP transport, event collection, engineering
+  invocation, token accounting and publishing — is not implemented.
 
 ## Developing the Factory itself
 

@@ -949,6 +949,215 @@ class DevContainers
 
     /*
     |--------------------------------------------------------------------------
+    | Factory runtime operations inside a prepared container
+    |--------------------------------------------------------------------------
+    |
+    | Everything above this point serves the repository's own development
+    | environment: its definition, its lifecycle hooks, its development user.
+    | The three operations below serve the *Factory's* own runtime directory
+    | inside that environment — placing a verified executable there and running
+    | it — and they exist here, rather than in a second container orchestration
+    | system of their own, because this class is the Factory's one boundary to
+    | Docker: the sanitised subprocess environment, the bounded timeouts, the
+    | identity proof and the failure classification are all already here.
+    |
+    | They are deliberately narrow. There is no general "run anything as root"
+    | entry point: each takes an established PreparedWorkspace, confirms the
+    | container is still this workspace's before touching it, and addresses the
+    | container by the identity Docker confirmed — never by an identifier a
+    | caller supplied.
+    |
+    */
+
+    /**
+     * Confirm that this workspace's prepared container is still there, still
+     * running and still this workspace's.
+     *
+     * A PreparedWorkspace is a record of a provisioning that happened, not a
+     * promise that the container is up now. Anything that is about to install
+     * into one, or execute in one, establishes that for itself — and this is
+     * how.
+     *
+     * @return array<string, mixed> The container, as Docker describes it.
+     *
+     * @throws WorkspaceException
+     */
+    public function confirmPreparedContainer(PreparedWorkspace $prepared): array
+    {
+        if (preg_match('/^[0-9a-f]{64}$/', $prepared->containerId) !== 1) {
+            throw WorkspaceException::containerIdentityNotConfirmed('it names no usable container');
+        }
+
+        $container = $this->inspectContainer($prepared->workspaceId(), $prepared->containerId);
+
+        $this->confirmContainer($prepared->workspace, $container);
+
+        if ((string) data_get($container, 'Id', '') !== $prepared->containerId) {
+            throw WorkspaceException::containerIdentityNotConfirmed(
+                'Docker describes a different container under that identifier'
+            );
+        }
+
+        return $container;
+    }
+
+    /**
+     * Copy one host file into one path inside this workspace's container.
+     *
+     * "docker cp" rather than anything the repository participates in: the
+     * source is a file the Factory itself verified, and the destination is a
+     * Factory-owned path inside the container. Nothing is copied out, and
+     * nothing in the repository checkout is read or written.
+     *
+     * @throws WorkspaceException
+     */
+    public function copyInto(PreparedWorkspace $prepared, string $hostPath, string $containerPath, ?int $timeout = null): void
+    {
+        if (! is_file($hostPath)) {
+            throw WorkspaceException::commandExecutionFailed('the host file to transfer does not exist');
+        }
+
+        if (! str_starts_with($containerPath, '/')) {
+            throw WorkspaceException::invalidCommand();
+        }
+
+        $result = $this->run(
+            ['docker', 'cp', '--follow-link=false', '--archive=false', $hostPath, $prepared->containerId.':'.$containerPath],
+            $prepared->workspaceId(),
+            $timeout ?? $this->commandTimeout(),
+            'A file transfer into the development container',
+            'FACTORY_DEVCONTAINER_COMMAND_TIMEOUT',
+        );
+
+        if (! $result->successful()) {
+            $this->refuseUnreachableDocker($result);
+
+            throw WorkspaceException::commandExecutionFailed(
+                'a file could not be transferred into the development container'
+            );
+        }
+    }
+
+    /**
+     * Run one command in this workspace's container as root.
+     *
+     * Root inside a container the Factory provisioned is a Docker-daemon
+     * privilege the Factory already holds; it is not a change to the
+     * repository's Development Environment Contract, and it is not how ordinary
+     * work runs. Callers use it for one thing: placing a Factory-owned
+     * executable in a Factory-owned directory, with Factory-owned ownership and
+     * permissions.
+     *
+     * @param  array<int, string>  $command
+     *
+     * @throws WorkspaceException
+     */
+    public function executeAsRoot(PreparedWorkspace $prepared, array $command, ?int $timeout = null): CommandResult
+    {
+        return $this->dockerExec($prepared, 'root', $command, [], $timeout);
+    }
+
+    /**
+     * Run one command in this workspace's container as its development user.
+     *
+     * The user is the one the Dev Container CLI reported at provisioning, which
+     * is the repository's own; nothing here chooses, creates or changes it.
+     * Environment variables are passed by name only — the value travels in this
+     * process's own environment and never appears in a command line, on the
+     * host or in Docker's.
+     *
+     * @param  array<int, string>  $command
+     * @param  array<string, string>  $environment
+     *
+     * @throws WorkspaceException
+     */
+    public function executeAsDevelopmentUser(
+        PreparedWorkspace $prepared,
+        array $command,
+        array $environment = [],
+        ?int $timeout = null,
+    ): CommandResult {
+        if ($prepared->remoteUser === '') {
+            throw WorkspaceException::commandExecutionFailed('the prepared environment records no development user');
+        }
+
+        return $this->dockerExec($prepared, $prepared->remoteUser, $command, $environment, $timeout);
+    }
+
+    /**
+     * One "docker exec" against this workspace's container, as one user.
+     *
+     * Addressed to the container by its confirmed ID rather than through
+     * "devcontainer exec", because these operations are the Factory's own and
+     * must not run the repository's lifecycle hooks, probe its login shell or
+     * depend on its working directory.
+     *
+     * @param  array<int, string>  $command
+     * @param  array<string, string>  $environment
+     *
+     * @throws WorkspaceException
+     */
+    private function dockerExec(
+        PreparedWorkspace $prepared,
+        string $user,
+        array $command,
+        array $environment,
+        ?int $timeout,
+    ): CommandResult {
+        if ($command === [] || array_values($command) !== $command) {
+            throw WorkspaceException::invalidCommand();
+        }
+
+        foreach ($command as $argument) {
+            if (! is_string($argument) || $argument === '') {
+                throw WorkspaceException::invalidCommand();
+            }
+        }
+
+        if (preg_match('/^[a-z_][a-z0-9_-]*$/', $user) !== 1) {
+            throw WorkspaceException::commandExecutionFailed('the user to run as is not a usable user name');
+        }
+
+        $invocation = ['docker', 'exec', '--user', $user];
+
+        foreach (array_keys($environment) as $name) {
+            if (preg_match('/^[A-Z][A-Z0-9_]*$/', (string) $name) !== 1 || in_array($name, self::NEVER, true)) {
+                throw WorkspaceException::invalidCommand();
+            }
+
+            // The bare form: Docker takes the value from this process's own
+            // environment, so it is in no argument list anywhere.
+            $invocation[] = '--env';
+            $invocation[] = (string) $name;
+        }
+
+        $result = $this->run(
+            [...$invocation, $prepared->containerId, ...$command],
+            $prepared->workspaceId(),
+            $timeout ?? $this->commandTimeout(),
+            'A command in the development container',
+            'FACTORY_DEVCONTAINER_COMMAND_TIMEOUT',
+            extraEnvironment: $environment,
+        );
+
+        if (! $result->successful()) {
+            $this->refuseUnreachableDocker($result);
+
+            if (preg_match('/No such container|is not running|is paused/i', $result->errorOutput()) === 1) {
+                throw WorkspaceException::commandExecutionFailed('the development environment is no longer available');
+            }
+        }
+
+        return new CommandResult(
+            command: $command,
+            exitCode: (int) $result->exitCode(),
+            output: $result->output(),
+            errorOutput: $result->errorOutput(),
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Releasing the environment
     |--------------------------------------------------------------------------
     |
@@ -1333,6 +1542,7 @@ class DevContainers
      * @param  array<int, string>  $command
      * @param  string  $setting  The environment variable that bounds this operation.
      * @param  Workspace|null  $workspace  Supplied when failed output is worth keeping on disk.
+     * @param  array<string, string>  $extraEnvironment  Variables this one operation needs; see environment().
      *
      * @throws WorkspaceException
      */
@@ -1343,9 +1553,10 @@ class DevContainers
         string $operation,
         string $setting,
         ?Workspace $workspace = null,
+        array $extraEnvironment = [],
     ): ProcessResult {
         try {
-            $result = Process::env($this->environment($workspaceId))
+            $result = Process::env($this->environment($workspaceId, $extraEnvironment))
                 ->timeout($timeout)
                 // An argument list, not a command string: nothing here reaches
                 // a shell.
@@ -1382,9 +1593,16 @@ class DevContainers
      * allocates, so two workspaces of the same project would silently share a
      * Compose project, its networks and its volumes.
      *
+     * Extra variables are the one exception, and a narrow one: a Factory
+     * runtime operation inside a prepared container may need a variable of its
+     * own — OPENCODE_DISABLE_AUTOUPDATE, say — delivered to "docker exec" by
+     * name. They are added after the sweep and can never reintroduce anything
+     * from NEVER, which dockerExec() refuses outright.
+     *
+     * @param  array<string, string>  $extra
      * @return array<string, string|false>
      */
-    private function environment(string $workspaceId): array
+    private function environment(string $workspaceId, array $extra = []): array
     {
         $environment = [];
 
@@ -1409,7 +1627,7 @@ class DevContainers
 
             // One Compose project per workspace, never one per directory name.
             'COMPOSE_PROJECT_NAME' => self::composeProject($workspaceId),
-        ]);
+        ], array_diff_key($extra, array_flip(self::NEVER)));
     }
 
     /*
