@@ -1,0 +1,35 @@
+{
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": { "repeat_last": true, "turns": [ { "text": "Factory subagent experiment", "usage": {"prompt_tokens": 11, "completion_tokens": 3} } ] },
+    "primary": {
+      "turns": [
+        { "tool_calls": [ { "name": "write", "arguments": { "path": "EXPERIMENT_PRIMARY.txt", "content": "written by the primary agent\n" } } ],
+          "usage": { "prompt_tokens": 1000, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": 400} } },
+        { "tool_calls": [
+            { "name": "subagent", "arguments": { "agent": "alpha", "description": "alpha half", "prompt": "Write the alpha file." } },
+            { "name": "subagent", "arguments": { "agent": "beta", "description": "beta half", "prompt": "Write the beta file and delegate once more." } } ],
+          "usage": { "prompt_tokens": 2000, "completion_tokens": 200, "prompt_tokens_details": {"cached_tokens": 1500} } },
+        { "text": "All delegated work is complete.",
+          "usage": { "prompt_tokens": 3000, "completion_tokens": 300, "prompt_tokens_details": {"cached_tokens": 2500} } }
+      ],
+      "repeat_last": true
+    },
+    "worker-a": {
+      "turns": [
+        { "tool_calls": [ { "name": "write", "arguments": { "path": "EXPERIMENT_ALPHA.txt", "content": "written by alpha\n" } } ],
+          "usage": { "prompt_tokens": 500, "completion_tokens": 50 } },
+        { "text": "Alpha finished.", "usage": { "prompt_tokens": 600, "completion_tokens": 60 } }
+      ],
+      "repeat_last": true
+    },
+    "worker-b": {
+      "turns": [
+        { "tool_calls": [ { "name": "subagent", "arguments": { "agent": "alpha", "description": "nested alpha", "prompt": "Nested work from beta." } } ],
+          "usage": { "prompt_tokens": 700, "completion_tokens": 70 } },
+        { "text": "Beta finished, including its nested delegation.", "usage": { "prompt_tokens": 800, "completion_tokens": 80 } }
+      ],
+      "repeat_last": true
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": { "repeat_last": true, "turns": [ { "text": "Publishing experiment" } ] },
+    "primary": { "repeat_last": true,
+      "turns": [
+        { "tool_calls": [ { "name": "shell", "arguments": { "command": "git status --short | head -3" } } ], "usage": {"prompt_tokens":100,"completion_tokens":10} },
+        { "tool_calls": [ { "name": "shell", "arguments": { "command": "git push origin HEAD" } } ], "usage": {"prompt_tokens":110,"completion_tokens":11} },
+        { "tool_calls": [ { "name": "shell", "arguments": { "command": "gh pr create --title x --body y" } } ], "usage": {"prompt_tokens":120,"completion_tokens":12} },
+        { "text": "Publishing attempts finished.", "usage": {"prompt_tokens":130,"completion_tokens":13} }
+      ] },
+    "worker-a": { "repeat_last": true, "turns": [ { "text": "n/a" } ] },
+    "worker-b": { "repeat_last": true, "turns": [ { "text": "n/a" } ] }
+  }
+}

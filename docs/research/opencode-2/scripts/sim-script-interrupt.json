@@ -1,0 +1,23 @@
+{
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": { "repeat_last": true, "turns": [ { "text": "Interrupt experiment", "usage": {"prompt_tokens": 11, "completion_tokens": 3} } ] },
+    "primary": {
+      "repeat_last": true,
+      "turns": [
+        { "tool_calls": [
+            { "name": "shell", "arguments": { "command": "echo FACTORY_LONG_START > /tmp/long.marker; sleep 600; echo FACTORY_LONG_END >> /tmp/long.marker", "timeout": 590000 } },
+            { "name": "subagent", "arguments": { "agent": "alpha", "description": "slow alpha", "prompt": "Do slow work." } } ],
+          "usage": { "prompt_tokens": 1000, "completion_tokens": 100 } },
+        { "text": "Finished after the long command.", "usage": { "prompt_tokens": 1200, "completion_tokens": 120 } }
+      ]
+    },
+    "worker-a": {
+      "repeat_last": true,
+      "turns": [
+        { "delay": 120, "text": "Alpha woke up late.", "usage": { "prompt_tokens": 500, "completion_tokens": 50 } }
+      ]
+    },
+    "worker-b": { "repeat_last": true, "turns": [ { "text": "idle", "usage": {"prompt_tokens": 1, "completion_tokens": 1} } ] }
+  }
+}

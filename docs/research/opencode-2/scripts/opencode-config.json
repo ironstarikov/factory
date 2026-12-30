@@ -1,0 +1,103 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "sim/primary",
+  "small_model": "sim/titler",
+  "autoupdate": false,
+  "share": "disabled",
+  "providers": {
+    "sim": {
+      "name": "Simulated",
+      "env": [
+        "SIM_API_KEY"
+      ],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://host.docker.internal:8099/v1"
+      },
+      "models": {
+        "primary": {
+          "name": "Sim Primary",
+          "capabilities": {
+            "tools": true,
+            "temperature": true
+          },
+          "cost": {
+            "input": 1.0,
+            "output": 2.0,
+            "cache": {
+              "read": 0.1,
+              "write": 1.25
+            }
+          },
+          "limit": {
+            "context": 200000,
+            "output": 32000
+          }
+        },
+        "worker-a": {
+          "name": "Sim Worker A",
+          "capabilities": {
+            "tools": true
+          },
+          "cost": {
+            "input": 10.0,
+            "output": 20.0
+          },
+          "limit": {
+            "context": 100000,
+            "output": 16000
+          }
+        },
+        "worker-b": {
+          "name": "Sim Worker B",
+          "capabilities": {
+            "tools": true
+          },
+          "cost": {
+            "input": 100.0,
+            "output": 200.0
+          },
+          "limit": {
+            "context": 100000,
+            "output": 16000
+          }
+        },
+        "titler": {
+          "name": "Sim Titler",
+          "capabilities": {
+            "tools": false
+          },
+          "cost": {
+            "input": 0.01,
+            "output": 0.02
+          },
+          "limit": {
+            "context": 32000,
+            "output": 2000
+          }
+        }
+      }
+    }
+  },
+  "agent": {
+    "factory-primary": {
+      "description": "Factory primary engineering agent",
+      "mode": "primary",
+      "model": "sim/primary",
+      "prompt": "You are the Factory primary engineering agent."
+    },
+    "alpha": {
+      "description": "Subagent Alpha. Use for the first half of any delegated work.",
+      "mode": "subagent",
+      "model": "sim/worker-a",
+      "prompt": "You are subagent Alpha."
+    },
+    "beta": {
+      "description": "Subagent Beta. Use for the second half of any delegated work.",
+      "mode": "subagent",
+      "model": "sim/worker-b",
+      "prompt": "You are subagent Beta."
+    }
+  },
+  "subagent_depth": 4
+}

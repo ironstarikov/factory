@@ -1,0 +1,10 @@
+{
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": { "repeat_last": true, "turns": [ { "text": "Failure experiment" } ] },
+    "primary": { "repeat_last": true, "turns": [ { "text": "ok" } ] },
+    "fail-401": { "repeat_last": true, "turns": [ { "error": { "status": 401, "body": { "error": { "message": "invalid api key", "type": "invalid_request_error", "code": "invalid_api_key" } } } } ] },
+    "fail-429": { "repeat_last": true, "turns": [ { "error": { "status": 429, "headers": { "retry-after": "2" }, "body": { "error": { "message": "rate limit exceeded", "type": "rate_limit_error" } } } } ] },
+    "fail-500": { "repeat_last": true, "turns": [ { "error": { "status": 500, "body": { "error": { "message": "upstream exploded", "type": "server_error" } } } } ] }
+  }
+}
