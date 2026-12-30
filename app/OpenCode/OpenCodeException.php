@@ -442,4 +442,364 @@ class OpenCodeException extends RuntimeException
             $because,
         ));
     }
+
+    public static function installationNotApproved(string $asset, string $expected, string $recorded): self
+    {
+        return self::because('installation_not_approved', sprintf(
+            'This workspace\'s OpenCode installation was made from a release artifact that is no longer the approved '
+                .'one: [%s] is approved with archive SHA-256 %s, and the installation records %s. The version is '
+                .'unchanged, so this is not a pinned older version — it is an artifact whose approval has changed. '
+                .'Nothing was replaced, reinstalled or repaired; resolve it deliberately.',
+            $asset,
+            $expected,
+            $recorded,
+        ));
+    }
+
+    public static function runtimeStateUnknown(string $because): self
+    {
+        return self::because('runtime_state_unknown', sprintf(
+            'Whether an OpenCode process is running inside the prepared container could not be established: %s. The '
+                .'absence of a running runtime has to be confirmed, never inferred from a probe that did not succeed, '
+                .'so nothing was installed, configured or changed.',
+            $because,
+        ));
+    }
+
+    public static function activeRuntime(): self
+    {
+        return self::because('active_runtime',
+            'An OpenCode process is running inside the prepared container, so its configuration was not changed. '
+                .'Configuration is installed while no engineering runtime is active; stop the runtime and repeat the '
+                .'operation.'
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Administrator-owned native configuration
+    |--------------------------------------------------------------------------
+    */
+
+    public static function configurationNotFound(string $path): self
+    {
+        return self::becauseOfAHostPath('configuration_not_found', sprintf(
+            'No administrator-owned OpenCode configuration exists at [%s]. It is read from this Factory\'s own '
+                .'configuration and from nowhere else — never from a Factory Request, a repository checkout or a '
+                .'command argument. Set FACTORY_OPENCODE_CONFIG to the intended document.',
+            $path,
+        ));
+    }
+
+    public static function configurationNotReadable(string $because): self
+    {
+        return self::becauseOfAHostPath('configuration_not_readable', sprintf(
+            'The administrator-owned OpenCode configuration could not be read: %s. Nothing was installed into any '
+                .'container.',
+            $because,
+        ));
+    }
+
+    public static function unsupportedConfigurationFormat(string $because): self
+    {
+        return self::because('unsupported_configuration_format', sprintf(
+            'The administrator-owned OpenCode configuration is not in the supported format: %s. The Factory reads one '
+                .'plain JSON OpenCode 2 configuration document; OpenCode 1 configuration is not supported, and JSONC '
+                .'is deliberately not accepted rather than stripped with a regular expression.',
+            $because,
+        ));
+    }
+
+    public static function invalidConfiguration(string $because): self
+    {
+        return self::because('invalid_configuration', sprintf(
+            'The administrator-owned OpenCode configuration is not usable: %s. It was not installed, and nothing in any '
+                .'prepared container was changed.',
+            $because,
+        ));
+    }
+
+    public static function invalidProviderConfiguration(string $provider, string $because): self
+    {
+        return self::because('invalid_provider_configuration', sprintf(
+            'The configured provider [%s] is not usable: %s. Providers are native OpenCode configuration; the Factory '
+                .'validates them and never rewrites them.',
+            $provider,
+            $because,
+        ));
+    }
+
+    public static function invalidAgentConfiguration(string $agent, string $because): self
+    {
+        return self::because('invalid_agent_configuration', sprintf(
+            'The configured agent [%s] is not usable: %s.',
+            $agent,
+            $because,
+        ));
+    }
+
+    public static function unresolvableModel(string $reference, string $where, string $because): self
+    {
+        return self::because('unresolvable_model', sprintf(
+            'The model reference [%s] configured for %s does not resolve: %s. A model reference is '
+                .'"provider/model" with an optional "#variant", and the provider and model must both be declared in '
+                .'this configuration.',
+            $reference,
+            $where,
+            $because,
+        ));
+    }
+
+    public static function missingMandatoryPolicy(string $because): self
+    {
+        return self::because('missing_mandatory_policy', sprintf(
+            'The configuration does not establish the Factory\'s mandatory restrictions: %s. Native policies are '
+                .'evaluated last-match-wins with no specificity rule, so a deny that appears earlier than a broader '
+                .'allow does not deny anything. Mandatory restrictions belong in "policies" and must resolve to deny.',
+            $because,
+        ));
+    }
+
+    public static function unapprovedProvider(string $provider): self
+    {
+        return self::because('unapproved_provider', sprintf(
+            'The provider [%s] is not approved by this configuration\'s policies. Only providers an administrator has '
+                .'explicitly allowed are available to the engineering runtime, and there is no fallback to an '
+                .'unapproved provider or model.',
+            $provider,
+        ));
+    }
+
+    public static function uncontrolledIntegration(string $kind, string $name): self
+    {
+        return self::because('uncontrolled_integration', sprintf(
+            'The configuration declares the %s [%s] without a policy allowing it. External integrations are denied by '
+                .'default and enabled only explicitly.',
+            $kind === 'mcp' ? 'MCP server' : 'plugin',
+            $name,
+        ));
+    }
+
+    public static function permissionOrdering(string $agent, string $action, string $operation): self
+    {
+        return self::because('permission_ordering', sprintf(
+            'Agent [%s] has "%s" permission rules that resolve to "allow" for [%s], which a Factory policy denies. '
+                .'Permission rules are last-match-wins with no specificity rule: a later broad rule silently defeats an '
+                .'earlier narrow one. The policy still denies the operation — the agent\'s own rules say the opposite '
+                .'of what they appear to say, so the configuration was refused rather than installed.',
+            $agent,
+            $action,
+            $operation,
+        ));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Engineering credentials
+    |--------------------------------------------------------------------------
+    */
+
+    public static function literalCredential(string $where, string $because): self
+    {
+        return self::because('literal_credential', sprintf(
+            'The administrator-owned OpenCode configuration appears to contain a credential at [%s]: %s. The installed '
+                .'configuration is credential-free at rest: a provider key is referred to by name as "{env:NAME}" and '
+                .'its value is delivered per invocation. No value from the configuration is reported here.',
+            $where,
+            $because,
+        ));
+    }
+
+    public static function unpermittedCredential(string $name, string $where): self
+    {
+        return self::because('unpermitted_credential', sprintf(
+            'The configuration refers to the environment variable [%s] at [%s], which is not a permitted engineering '
+                .'credential. Engineering credentials are dedicated, named FACTORY_ENGINEERING_*, and mapped in '
+                .'"factory.opencode.credentials". The Factory\'s own provider keys, its application key, its intake '
+                .'secret, its database credentials and its repository tokens are never available to the engineering '
+                .'runtime, and that prohibition is not relaxed to accommodate a provider.',
+            $name,
+            $where,
+        ));
+    }
+
+    public static function invalidCredentialMapping(string $name, string $because): self
+    {
+        return self::because('invalid_credential_mapping', sprintf(
+            'The engineering credential mapping [%s] is not usable: %s. Every mapped name must begin with '
+                .'FACTORY_ENGINEERING_, which is what keeps a credential mapping from naming PATH, HOME, a Docker '
+                .'setting, an OPENCODE_* control variable or another Factory secret.',
+            $name,
+            $because,
+        ));
+    }
+
+    public static function unmappedCredential(string $name): self
+    {
+        return self::because('unmapped_credential', sprintf(
+            'The configuration needs the engineering credential [%s], and no mapping for it exists in '
+                .'"factory.opencode.credentials". Adding a provider is one native configuration block and one '
+                .'credential mapping; neither is inferred.',
+            $name,
+        ));
+    }
+
+    /**
+     * @param  array<int, string>  $names
+     * @param  array<string, string>  $sources
+     */
+    public static function missingCredentials(array $names, array $sources): self
+    {
+        $described = array_map(
+            fn (string $name) => $name === ($sources[$name] ?? $name)
+                ? $name
+                : sprintf('%s (from %s)', $name, $sources[$name]),
+            $names,
+        );
+
+        return self::because('missing_credentials', sprintf(
+            'The selected OpenCode configuration needs engineering credentials this host does not have: %s. No model '
+                .'was invoked and no server was started. Credentials belonging to providers this invocation does not '
+                .'use are not required; these are.',
+            implode(', ', $described),
+        ));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Installing configuration into a container
+    |--------------------------------------------------------------------------
+    */
+
+    public static function runtimeNotInstalled(string $request): self
+    {
+        return self::because('runtime_not_installed', sprintf(
+            'The prepared environment of [%s] has no OpenCode runtime installed, so there is nothing to configure. '
+                .'Install one deliberately with "php artisan factory:opencode:install"; configuring a workspace never '
+                .'installs a runtime behind an operator\'s back.',
+            $request,
+        ));
+    }
+
+    public static function unsafeConfigurationPath(string $path, string $because): self
+    {
+        return self::because('unsafe_configuration_path', sprintf(
+            'The configuration location [%s] inside the prepared container was refused: %s. Privileged installation '
+                .'never follows a path something in the container has redirected, and nothing outside the Factory\'s '
+                .'own directory under /etc is read or written.',
+            $path,
+            $because,
+        ));
+    }
+
+    public static function unmanagedConfiguration(string $path): self
+    {
+        return self::because('unmanaged_configuration', sprintf(
+            'An OpenCode system configuration already exists at [%s] inside the prepared container that this Factory '
+                .'did not install — no configuration of it is recorded for this environment. It was left exactly as it '
+                .'is. Resolve it administratively; an unmanaged configuration is never overwritten, merged or adopted.',
+            $path,
+        ));
+    }
+
+    public static function configurationMissing(string $path): self
+    {
+        return self::because('configuration_missing', sprintf(
+            'This workspace records an OpenCode configuration at [%s], and the prepared container has no file there. A '
+                .'record is not proof that a file exists; nothing was reinstalled.',
+            $path,
+        ));
+    }
+
+    public static function configurationModified(string $path): self
+    {
+        return self::because('configuration_modified', sprintf(
+            'The OpenCode system configuration at [%s] is not the one this workspace recorded: its digest has changed '
+                .'since the Factory installed it. It was left in place for inspection — an unexpectedly modified '
+                .'configuration is reported, never silently repaired.',
+            $path,
+        ));
+    }
+
+    public static function configurationInstallationFailed(string $because): self
+    {
+        return self::because('configuration_installation_failed', sprintf(
+            'The OpenCode configuration could not be installed into the prepared container: %s. The repository '
+                .'checkout, the installed runtime and any existing native session data are untouched, and nothing was '
+                .'retried or repaired.',
+            $because,
+        ));
+    }
+
+    public static function configurationDigestMismatch(string $expected, string $actual): self
+    {
+        return self::because('configuration_digest_mismatch', sprintf(
+            'The configuration installed into the prepared container has SHA-256 %s, not the %s that was transferred. '
+                .'The installed file is not the approved configuration; it was left in place for inspection.',
+            $actual,
+            $expected,
+        ));
+    }
+
+    public static function stateDirectoryFailed(string $because): self
+    {
+        return self::because('state_directory_failed', sprintf(
+            'The native OpenCode state directories could not be prepared inside the container: %s. Native session data '
+                .'lives outside the repository checkout and outside the development user\'s ordinary home, and no '
+                .'existing session data was removed or replaced.',
+            $because,
+        ));
+    }
+
+    public static function configurationBusy(string $workspaceId): self
+    {
+        return self::because('configuration_busy', sprintf(
+            'Another process is already installing or inspecting the OpenCode configuration of workspace [%s]. Nothing '
+                .'was changed; concurrent configuration of one workspace is refused rather than interleaved.',
+            $workspaceId,
+        ));
+    }
+
+    public static function configurationRecordNotWritable(string $because): self
+    {
+        return self::becauseOfAHostPath('configuration_record_not_writable', sprintf(
+            'The OpenCode configuration record could not be written beside the workspace: %s. The configuration may be '
+                .'installed in the container, but the Factory cannot say which configuration that workspace has.',
+            $because,
+        ));
+    }
+
+    public static function configurationRecordNotReadable(string $because): self
+    {
+        return self::becauseOfAHostPath('configuration_record_not_readable', sprintf(
+            'The OpenCode configuration record beside the workspace could not be read: %s. It was not rewritten.',
+            $because,
+        ));
+    }
+
+    public static function unsupportedCapability(string $provider, string $model, string $capability): self
+    {
+        return self::because('unsupported_capability', sprintf(
+            'Provider [%s] declares the capability [%s] on model [%s], which OpenCode 2.7.0 does not support. It does '
+                .'not refuse it either: a model with an unsupported capability makes the whole provider fail to '
+                .'resolve, silently, so every model reference to it stops working and every agent using one is '
+                .'dropped. The supported capabilities are: %s.',
+            $provider,
+            $capability,
+            $model,
+            implode(', ', NativeConfiguration::MODEL_CAPABILITIES),
+        ));
+    }
+
+    public static function unsupportedPermissionAction(string $agent, string $action): self
+    {
+        return self::because('unsupported_permission_action', sprintf(
+            'Agent [%s] declares the permission action [%s], which OpenCode 2.7.0 does not support. It does not refuse '
+                .'it either: an agent carrying an unsupported permission action is dropped entirely, so a rule written '
+                .'to restrict an agent removes it instead. The supported actions are: %s.',
+            $agent,
+            $action,
+            implode(', ', NativeConfiguration::PERMISSION_ACTIONS),
+        ));
+    }
 }

@@ -271,6 +271,85 @@ return [
         */
         'download_timeout' => env('FACTORY_OPENCODE_DOWNLOAD_TIMEOUT', 900),
         'install_timeout' => env('FACTORY_OPENCODE_INSTALL_TIMEOUT', 600),
+
+        /*
+        |----------------------------------------------------------------------
+        | Native runtime configuration
+        |----------------------------------------------------------------------
+        |
+        | OpenCode already has a configuration system, and the Factory uses it
+        | rather than re-expressing it in PHP. One administrator-owned native
+        | OpenCode 2 document — providers, models, variants, prices, agents,
+        | subagents, permissions and mandatory policies — is validated on the
+        | host and installed into a prepared container at the system location,
+        | which the feasibility study demonstrated is the only delivery
+        | mechanism a repository-local "opencode.json" cannot lift.
+        |
+        | The host-side path is administrator-owned and trusted. It is read from
+        | this file and from nowhere else: not from a Factory Request payload,
+        | not from a repository checkout, not from a command argument, and not
+        | from anything an engineering model produces.
+        |
+        */
+        'configuration' => [
+            // The administrator-owned native configuration document, on the
+            // Factory host. Plain JSON — see "format" in the README.
+            'path' => env('FACTORY_OPENCODE_CONFIG', resource_path('opencode/opencode.json')),
+
+            // Where it is installed inside a prepared container. Root-owned,
+            // mode 0644, and never configurable per repository or per request.
+            'system_path' => '/etc/opencode/opencode.json',
+
+            /*
+            | The native runtime state root inside a prepared container.
+            |
+            | HOME and the XDG directories of the OpenCode process are pointed
+            | underneath it, so native session data lives outside the
+            | repository checkout and outside the development user's ordinary
+            | home. Each workspace has its own container, and therefore its own
+            | state; nothing is shared between workspaces.
+            |
+            |   {state}/home/  config/  data/  cache/  state/
+            */
+            'state_path' => '/opt/factory/state/opencode',
+        ],
+
+        /*
+        |----------------------------------------------------------------------
+        | Dedicated engineering credentials
+        |----------------------------------------------------------------------
+        |
+        | Engineering provider keys are separate from the Laravel AI
+        | qualification credentials, deliberately and by name: nothing here may
+        | be called OPENAI_API_KEY or ANTHROPIC_API_KEY, because those are
+        | names the dev container tooling actively removes from every
+        | subprocess environment, and that prohibition is not relaxed for
+        | engineering work.
+        |
+        | Each entry maps the variable name the *native configuration* refers to
+        | — as "providers.<id>.env" and "{env:NAME}" — to the host variable its
+        | value is read from. Both default to the same name, which is the
+        | ordinary case; they are separable so an operator whose secret store
+        | uses different names does not have to rename anything.
+        |
+        | Adding a provider is one native configuration block plus one line
+        | here. No PHP changes, no provider adapter, no registry.
+        |
+        | Every name must begin with FACTORY_ENGINEERING_, which is what keeps a
+        | credential mapping from ever naming PATH, HOME, a Docker setting, an
+        | OPENCODE_* configuration variable or another Factory secret.
+        |
+        | A missing value is not a configuration error: a provider nobody has
+        | selected needs no key. It becomes an error when an invocation
+        | actually needs that provider — before any model executes.
+        |
+        */
+        'credentials' => [
+            'FACTORY_ENGINEERING_DEEPSEEK_API_KEY' => env('FACTORY_ENGINEERING_DEEPSEEK_SOURCE', 'FACTORY_ENGINEERING_DEEPSEEK_API_KEY'),
+            'FACTORY_ENGINEERING_OPENROUTER_API_KEY' => env('FACTORY_ENGINEERING_OPENROUTER_SOURCE', 'FACTORY_ENGINEERING_OPENROUTER_API_KEY'),
+            'FACTORY_ENGINEERING_ANTHROPIC_API_KEY' => env('FACTORY_ENGINEERING_ANTHROPIC_SOURCE', 'FACTORY_ENGINEERING_ANTHROPIC_API_KEY'),
+            'FACTORY_ENGINEERING_OPENAI_API_KEY' => env('FACTORY_ENGINEERING_OPENAI_SOURCE', 'FACTORY_ENGINEERING_OPENAI_API_KEY'),
+        ],
     ],
 
     /*

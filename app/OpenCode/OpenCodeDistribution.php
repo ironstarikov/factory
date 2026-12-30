@@ -75,7 +75,7 @@ class OpenCodeDistribution
             return $this->withLock($directory, $release->version, $target, function () use ($artifact, $directory) {
                 // Checked again inside the lock: another process may have
                 // published this very artifact while this one was waiting.
-                return $this->cachedIn($directory, $artifact->target)
+                return $this->cachedIn($directory, $artifact)
                     ?? $this->acquire($artifact, $directory);
             });
         } catch (OpenCodeException $e) {
@@ -86,10 +86,20 @@ class OpenCodeDistribution
     /**
      * What the cache already holds for one target, or null.
      *
-     * Verifying rather than trusting: the manifest is read, and the executable
-     * beside it is re-hashed before the entry counts as a hit. A cache entry
-     * whose executable no longer matches its manifest is not a usable artifact
-     * and is reported as a miss, so the next fetch replaces it.
+     * Verifying rather than trusting, and against two different things. The
+     * entry has to be internally consistent — the executable beside the
+     * manifest still hashes to what the manifest says — *and* the artifact the
+     * manifest describes has to be the one that is approved now: the same
+     * version, the same distribution target, the same release asset and the
+     * same archive digest.
+     *
+     * Internal consistency alone is not enough, and that is the whole point.
+     * An administrator who corrects a digest, withdraws an artifact or
+     * re-approves a re-tagged release changes what is approved without
+     * changing the version; a cache entry that still agrees with its own
+     * manifest would otherwise go on being served as though nothing had
+     * happened. Such an entry is a miss, so the next fetch obtains and
+     * verifies the approved artifact.
      *
      * @throws OpenCodeException
      */
@@ -97,7 +107,10 @@ class OpenCodeDistribution
     {
         $release = $this->release();
 
-        return $this->cachedIn($this->directory($release->version, $target), $target);
+        return $this->cachedIn(
+            $this->directory($release->version, $target),
+            $release->artifactFor($target),
+        );
     }
 
     /** Where one target's cache entry lives on the Factory host. */
@@ -254,11 +267,12 @@ class OpenCodeDistribution
     */
 
     /**
-     * One cache entry, verified against its own manifest.
+     * One cache entry, reconciled against its own manifest *and* against the
+     * approved release artifact.
      *
      * @throws OpenCodeException
      */
-    private function cachedIn(string $directory, DistributionTarget $target): ?CachedArtifact
+    private function cachedIn(string $directory, ReleaseArtifact $approved): ?CachedArtifact
     {
         $executable = $directory.DIRECTORY_SEPARATOR.self::EXECUTABLE;
         $manifestPath = $directory.DIRECTORY_SEPARATOR.self::MANIFEST;
@@ -275,10 +289,19 @@ class OpenCodeDistribution
 
         $cached = CachedArtifact::fromArray($manifest, $executable);
 
-        if ($cached === null || ! $cached->target->is($target)) {
+        if ($cached === null) {
             return null;
         }
 
+        // What the entry says it is, against what is approved now.
+        if ($cached->version !== $approved->version
+            || ! $cached->target->is($approved->target)
+            || $cached->asset !== $approved->asset
+            || ! hash_equals($approved->sha256, $cached->archiveSha256)) {
+            return null;
+        }
+
+        // And what it actually is.
         $digest = @hash_file('sha256', $executable);
 
         if ($digest === false || ! hash_equals($cached->executableSha256, $digest)) {

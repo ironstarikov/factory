@@ -133,6 +133,16 @@ class DevContainers
         'GPG_AGENT_INFO',
     ];
 
+    /**
+     * Variables a command inside a container needs in order to be a command.
+     *
+     * Overriding one of these with an empty value would break the invocation
+     * rather than isolate it, so neutralising them is refused. Overriding
+     * HOME deliberately, with a value, is a different thing and is allowed —
+     * that is how the engineering runtime gets a state directory of its own.
+     */
+    private const ESSENTIAL = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'LANG', 'PWD'];
+
     /** Where the last retained diagnostics were written, for the failure report. */
     private ?string $diagnosticsPath = null;
 
@@ -1066,8 +1076,30 @@ class DevContainers
      * process's own environment and never appears in a command line, on the
      * host or in Docker's.
      *
+     * Cleared names are the other half of that. "docker exec" inherits the
+     * container's *own* environment, so a variable the container already has —
+     * an ambient provider key, an ambient OpenCode configuration path — is not
+     * absent merely because the Factory did not set it. Naming one here
+     * removes it from the command's environment with "env -u", so nothing
+     * about it is read from the host and a cleared name can never forward
+     * one. It is removed rather than blanked on purpose: an empty value is not
+     * the absence of a value, and v2.7.0 proved it — an empty OPENCODE_DB made
+     * the runtime create an unusable data directory and fail to open its own
+     * database.
+     *
+     * Settings are the third kind, and the distinction is load-bearing: a
+     * variable passed by name is taken from *this* process's environment,
+     * which means a variable the Docker client itself reads — HOME, PATH, an
+     * XDG path — cannot be delivered that way without re-pointing the client
+     * and breaking it. Those are non-secret by definition, so they are given
+     * inline as "--env NAME=value", where they appear in the host process
+     * table; that is acceptable for a state directory and never acceptable for
+     * a credential.
+     *
      * @param  array<int, string>  $command
-     * @param  array<string, string>  $environment
+     * @param  array<string, string>  $environment  Secrets: delivered by name, value from this process.
+     * @param  array<int, string>  $cleared  Variable names to unset for the command.
+     * @param  array<string, string>  $settings  Non-secret values, delivered inline.
      *
      * @throws WorkspaceException
      */
@@ -1076,12 +1108,14 @@ class DevContainers
         array $command,
         array $environment = [],
         ?int $timeout = null,
+        array $cleared = [],
+        array $settings = [],
     ): CommandResult {
         if ($prepared->remoteUser === '') {
             throw WorkspaceException::commandExecutionFailed('the prepared environment records no development user');
         }
 
-        return $this->dockerExec($prepared, $prepared->remoteUser, $command, $environment, $timeout);
+        return $this->dockerExec($prepared, $prepared->remoteUser, $command, $environment, $timeout, $cleared, $settings);
     }
 
     /**
@@ -1094,6 +1128,8 @@ class DevContainers
      *
      * @param  array<int, string>  $command
      * @param  array<string, string>  $environment
+     * @param  array<int, string>  $cleared
+     * @param  array<string, string>  $settings
      *
      * @throws WorkspaceException
      */
@@ -1103,6 +1139,8 @@ class DevContainers
         array $command,
         array $environment,
         ?int $timeout,
+        array $cleared = [],
+        array $settings = [],
     ): CommandResult {
         if ($command === [] || array_values($command) !== $command) {
             throw WorkspaceException::invalidCommand();
@@ -1129,6 +1167,46 @@ class DevContainers
             // environment, so it is in no argument list anywhere.
             $invocation[] = '--env';
             $invocation[] = (string) $name;
+        }
+
+        $unset = [];
+
+        foreach ($cleared as $name) {
+            if (preg_match('/^[A-Z][A-Z0-9_]*$/', (string) $name) !== 1
+                || array_key_exists($name, $environment)
+                || array_key_exists($name, $settings)
+                || in_array($name, self::ESSENTIAL, true)) {
+                throw WorkspaceException::invalidCommand();
+            }
+
+            $unset[] = '-u';
+            $unset[] = (string) $name;
+        }
+
+        foreach ($settings as $name => $value) {
+            // Inline, and therefore in the host process table. Nothing secret
+            // may be delivered this way: a prohibited name is refused outright,
+            // and so is anything that is not a plain single-line value.
+            if (preg_match('/^[A-Z][A-Z0-9_]*$/', (string) $name) !== 1
+                || in_array($name, self::NEVER, true)
+                || array_key_exists($name, $environment)
+                || ! is_string($value)
+                || preg_match('/[\x00-\x1f]/', $value) === 1) {
+                throw WorkspaceException::invalidCommand();
+            }
+
+            $invocation[] = '--env';
+            $invocation[] = $name.'='.$value;
+        }
+
+        // Cleared variables are *unset* for the command, not blanked: an empty
+        // value is not the absence of a value, and at least one OPENCODE_*
+        // variable is actively broken by one — an empty OPENCODE_DB made
+        // v2.7.0 create its data directory unusable and fail to open its own
+        // database. "env -u" removes them, and puts only names in the
+        // argument list.
+        if ($unset !== []) {
+            $command = ['env', ...$unset, '--', ...$command];
         }
 
         $result = $this->run(
@@ -1598,6 +1676,12 @@ class DevContainers
      * own — OPENCODE_DISABLE_AUTOUPDATE, say — delivered to "docker exec" by
      * name. They are added after the sweep and can never reintroduce anything
      * from NEVER, which dockerExec() refuses outright.
+     *
+     * Cleared variables are not here at all, and deliberately so: they are
+     * removed from the *container* command with "env -u", so nothing about
+     * them touches this process's environment and there is no path by which a
+     * host value could travel with one. Clearing ANTHROPIC_API_KEY sends
+     * nothing, and must not be mistaken for forwarding it.
      *
      * @param  array<string, string>  $extra
      * @return array<string, string|false>

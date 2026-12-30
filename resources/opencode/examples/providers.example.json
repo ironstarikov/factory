@@ -1,0 +1,309 @@
+{
+    "$schema": "https://opencode.ai/config.json",
+    "model": "deepseek/deepseek-chat",
+    "small_model": "openai/gpt-4.1-mini",
+    "autoupdate": false,
+    "share": "disabled",
+    "subagent_depth": 2,
+    "providers": {
+        "deepseek": {
+            "name": "DeepSeek",
+            "env": [
+                "FACTORY_ENGINEERING_DEEPSEEK_API_KEY"
+            ],
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+                "baseURL": "https://api.deepseek.com/v1",
+                "apiKey": "{env:FACTORY_ENGINEERING_DEEPSEEK_API_KEY}"
+            },
+            "models": {
+                "deepseek-chat": {
+                    "name": "DeepSeek Chat",
+                    "capabilities": {
+                        "tools": true
+                    },
+                    "cost": {
+                        "input": 0.0,
+                        "output": 0.0
+                    },
+                    "limit": {
+                        "context": 128000,
+                        "output": 8192
+                    }
+                }
+            }
+        },
+        "openrouter": {
+            "name": "OpenRouter",
+            "env": [
+                "FACTORY_ENGINEERING_OPENROUTER_API_KEY"
+            ],
+            "settings": {
+                "apiKey": "{env:FACTORY_ENGINEERING_OPENROUTER_API_KEY}"
+            },
+            "models": {
+                "anthropic/claude-sonnet-4.5": {
+                    "name": "Claude Sonnet 4.5 via OpenRouter",
+                    "capabilities": {
+                        "tools": true
+                    },
+                    "cost": {
+                        "input": 0.0,
+                        "output": 0.0
+                    }
+                }
+            }
+        },
+        "anthropic": {
+            "name": "Anthropic",
+            "env": [
+                "FACTORY_ENGINEERING_ANTHROPIC_API_KEY"
+            ],
+            "settings": {
+                "apiKey": "{env:FACTORY_ENGINEERING_ANTHROPIC_API_KEY}"
+            },
+            "models": {
+                "claude-sonnet-4-5": {
+                    "name": "Claude Sonnet 4.5",
+                    "capabilities": {
+                        "tools": true
+                    },
+                    "cost": {
+                        "input": 0.0,
+                        "output": 0.0,
+                        "cache": {
+                            "read": 0.0,
+                            "write": 0.0
+                        }
+                    },
+                    "variants": [
+                        {
+                            "id": "thinking",
+                            "body": {
+                                "thinking": {
+                                    "type": "enabled",
+                                    "budget_tokens": 8000
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        "openai": {
+            "name": "OpenAI",
+            "env": [
+                "FACTORY_ENGINEERING_OPENAI_API_KEY"
+            ],
+            "settings": {
+                "apiKey": "{env:FACTORY_ENGINEERING_OPENAI_API_KEY}"
+            },
+            "models": {
+                "gpt-4.1-mini": {
+                    "name": "GPT-4.1 mini",
+                    "capabilities": {
+                        "tools": false
+                    },
+                    "cost": {
+                        "input": 0.0,
+                        "output": 0.0
+                    }
+                }
+            }
+        },
+        "internal": {
+            "name": "Internal gateway",
+            "env": [
+                "FACTORY_ENGINEERING_INTERNAL_API_KEY"
+            ],
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+                "baseURL": "https://ai.example.internal/v1",
+                "apiKey": "{env:FACTORY_ENGINEERING_INTERNAL_API_KEY}"
+            },
+            "headers": {
+                "X-Factory-Client": "dark-factory"
+            },
+            "models": {
+                "coder": {
+                    "name": "Internal Coder",
+                    "capabilities": {
+                        "tools": true
+                    },
+                    "cost": {
+                        "input": 0.0,
+                        "output": 0.0
+                    }
+                }
+            }
+        }
+    },
+    "agent": {
+        "factory-primary": {
+            "description": "The Factory's primary engineering agent.",
+            "mode": "primary",
+            "model": "deepseek/deepseek-chat",
+            "prompt": "You are the Factory's primary engineering agent.",
+            "permission": {
+                "read": {
+                    "*": "allow"
+                },
+                "edit": {
+                    "*": "allow"
+                },
+                "shell": {
+                    "*": "allow",
+                    "git remote*": "deny",
+                    "git push*": "deny",
+                    "gh*": "deny"
+                },
+                "subagent": {
+                    "*": "allow"
+                },
+                "webfetch": {
+                    "*": "deny"
+                },
+                "opencode_api": {
+                    "*": "deny"
+                },
+                "external_directory": {
+                    "*": "deny"
+                }
+            }
+        },
+        "factory-reviewer": {
+            "description": "Reviews a change that has already been made.",
+            "mode": "subagent",
+            "model": "anthropic/claude-sonnet-4-5#thinking",
+            "prompt": "You review changes and report defects precisely.",
+            "permission": {
+                "read": {
+                    "*": "allow"
+                },
+                "edit": {
+                    "*": "deny"
+                },
+                "shell": {
+                    "*": "allow",
+                    "git remote*": "deny",
+                    "git push*": "deny",
+                    "gh*": "deny"
+                },
+                "subagent": {
+                    "*": "deny"
+                },
+                "webfetch": {
+                    "*": "deny"
+                },
+                "opencode_api": {
+                    "*": "deny"
+                },
+                "external_directory": {
+                    "*": "deny"
+                }
+            }
+        },
+        "factory-internal": {
+            "description": "Runs against the internal gateway.",
+            "mode": "subagent",
+            "model": "internal/coder",
+            "prompt": "You work against the organisation's own model gateway.",
+            "permission": {
+                "read": {
+                    "*": "allow"
+                },
+                "edit": {
+                    "*": "deny"
+                },
+                "shell": {
+                    "*": "deny"
+                },
+                "subagent": {
+                    "*": "deny"
+                }
+            }
+        }
+    },
+    "policies": [
+        {
+            "action": "provider.use",
+            "resource": "*",
+            "effect": "deny"
+        },
+        {
+            "action": "mcp.use",
+            "resource": "*",
+            "effect": "deny"
+        },
+        {
+            "action": "plugin.use",
+            "resource": "*",
+            "effect": "deny"
+        },
+        {
+            "action": "integration.connect",
+            "resource": "*",
+            "effect": "deny"
+        },
+        {
+            "action": "tool.use",
+            "resource": "external_directory:*",
+            "effect": "deny"
+        },
+        {
+            "action": "tool.use",
+            "resource": "webfetch:*",
+            "effect": "deny"
+        },
+        {
+            "action": "tool.use",
+            "resource": "websearch:*",
+            "effect": "deny"
+        },
+        {
+            "action": "tool.use",
+            "resource": "opencode_api:*",
+            "effect": "deny"
+        },
+        {
+            "action": "tool.use",
+            "resource": "shell:git push*",
+            "effect": "deny"
+        },
+        {
+            "action": "tool.use",
+            "resource": "shell:git remote*",
+            "effect": "deny"
+        },
+        {
+            "action": "tool.use",
+            "resource": "shell:gh*",
+            "effect": "deny"
+        },
+        {
+            "action": "provider.use",
+            "resource": "deepseek",
+            "effect": "allow"
+        },
+        {
+            "action": "provider.use",
+            "resource": "openrouter",
+            "effect": "allow"
+        },
+        {
+            "action": "provider.use",
+            "resource": "anthropic",
+            "effect": "allow"
+        },
+        {
+            "action": "provider.use",
+            "resource": "openai",
+            "effect": "allow"
+        },
+        {
+            "action": "provider.use",
+            "resource": "internal",
+            "effect": "allow"
+        }
+    ]
+}

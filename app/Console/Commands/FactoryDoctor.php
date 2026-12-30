@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\OpenCode\DistributionTarget;
+use App\OpenCode\OpenCodeConfiguration;
 use App\OpenCode\OpenCodeException;
 use App\OpenCode\OpenCodeRelease;
 use App\Queue\InternalQueue;
@@ -278,6 +279,7 @@ class FactoryDoctor extends Command
         ));
 
         $this->checkOpenCodeCache();
+        $this->checkOpenCodeConfiguration();
     }
 
     /**
@@ -340,6 +342,77 @@ class FactoryDoctor extends Command
         $this->reportNote('OpenCode cache capacity', $free === false
             ? 'not measured'
             : $this->bytes((float) $free).' available (about 270 MiB per artifact)');
+    }
+
+    /**
+     * Whether the administrator-owned native configuration is there and says
+     * what the Factory requires it to say.
+     *
+     * Mechanical only, and labelled as such: the document is read, validated
+     * against the Factory's mandatory policies, provider and model references
+     * and credential rules, and fingerprinted. Nothing is installed into any
+     * container, no OpenCode is started and no provider is contacted — so this
+     * never establishes that OpenCode *resolves* that configuration the way
+     * the document reads.
+     *
+     * Credentials are reported by presence and never by value, and a missing
+     * optional provider key is informational: a provider nobody has selected
+     * needs no credential, and ordinary workspace administration does not
+     * depend on any of them.
+     */
+    private function checkOpenCodeConfiguration(): void
+    {
+        $service = app(OpenCodeConfiguration::class);
+
+        foreach (['system_path' => $service->systemPath(), 'state_path' => $service->statePath()] as $setting => $path) {
+            if (! str_starts_with($path, '/') || str_contains($path, '..')) {
+                $this->reportFail('OpenCode configuration', sprintf(
+                    'The configured "factory.opencode.configuration.%s" [%s] is not an absolute container path.',
+                    $setting,
+                    $path,
+                ));
+
+                return;
+            }
+        }
+
+        try {
+            $configuration = $service->approved();
+            $credentials = $service->credentialsFor(configuration: $configuration);
+        } catch (OpenCodeException $e) {
+            $this->reportFail('OpenCode configuration', $e->getMessage());
+            $this->reportNote('OpenCode engineering credentials', 'not checked');
+
+            return;
+        }
+
+        $this->reportPass('OpenCode configuration', sprintf(
+            '%s, %d provider%s, %d agents, %d policies',
+            $service->configurationPath(),
+            count($configuration->providerIds()),
+            count($configuration->providerIds()) === 1 ? '' : 's',
+            count($configuration->agentIds()),
+            $configuration->policies()->count(),
+        ));
+
+        $this->reportNote('OpenCode configuration fingerprint', $service->fingerprintOf($configuration));
+
+        $this->reportNote('OpenCode system configuration', sprintf(
+            '%s, installed per workspace (not checked here)',
+            $service->systemPath(),
+        ));
+
+        // Names and presence. Never a value, never a fragment of one, and an
+        // absent key is never a failed check.
+        $described = $credentials->describe();
+
+        $this->reportNote('OpenCode engineering credentials', $described === []
+            ? 'none required by this configuration'
+            : implode(', ', array_map(
+                fn (string $name, string $presence) => $name.' '.$presence,
+                array_keys($described),
+                array_values($described),
+            )));
     }
 
     /*

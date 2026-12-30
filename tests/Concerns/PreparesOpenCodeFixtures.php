@@ -225,6 +225,12 @@ trait PreparesOpenCodeFixtures
             'libstdcxx' => 'yes',
             'version' => 'opencode v2.7.0',
             'service' => false,
+            // Whether the container has a readable process table at all, and
+            // an escape hatch for a probe that answers with something else.
+            'procfs' => true,
+            'serviceProbe' => null,
+            // The native OpenCode state directories, as name => owner.
+            'state' => [],
             'files' => [],
             'directories' => ['/', '/opt'],
             'symlinks' => [],
@@ -339,10 +345,17 @@ trait PreparesOpenCodeFixtures
 
         return match (true) {
             str_contains($script, 'uname -s') => $this->answerPlatform(),
+            str_contains($script, 'probe=unavailable') => $this->answerServiceProbe(),
+            // Ordered from the most specific marker to the least: several of
+            // these scripts legitimately share a failure token.
             str_contains($script, 'state=symlink') => $this->answerExamine($command),
+            str_contains($script, 'config=symlink') => $this->answerExamineConfiguration($command),
+            str_contains($script, 'state_%s') => $this->answerExamineState($command),
+            str_contains($script, 'unsafe=parent') => $this->answerPrepareConfigurationDirectory($command),
+            str_contains($script, 'chmod 0700') => $this->answerPrepareState($command),
+            str_contains($script, 'fail=symlink') => $this->answerInstallConfiguration($command),
             str_contains($script, 'unsafe=symlink') => $this->answerPrepareDirectory($command),
             str_contains($script, 'fail=staged') => $this->answerInstall($command),
-            str_contains($script, 'argv0') => Process::result($this->fakeContainer['service'] ? 'running' : 'none'),
             ($command[1] ?? '') === '--version' => $this->answerVersion(),
             ($command[0] ?? '') === 'rm' => Process::result(''),
             default => Process::result(''),
@@ -439,6 +452,203 @@ trait PreparesOpenCodeFixtures
         ];
 
         return Process::result("installed\n");
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Configuration and native state
+    |--------------------------------------------------------------------------
+    */
+
+    /** What the "is an OpenCode process running?" probe answers. */
+    private function answerServiceProbe(): mixed
+    {
+        if ($this->fakeContainer['serviceProbe'] !== null) {
+            return $this->fakeContainer['serviceProbe'];
+        }
+
+        if (! $this->fakeContainer['procfs']) {
+            return Process::result(output: "probe=unavailable\n", errorOutput: '', exitCode: 1);
+        }
+
+        return Process::result("probe=ok\nrunning=".($this->fakeContainer['service'] ? 'yes' : 'no')."\n");
+    }
+
+    private function answerExamineConfiguration(array $command): mixed
+    {
+        $path = (string) end($command);
+
+        if (in_array($path, $this->fakeContainer['symlinks'], true)) {
+            return Process::result("config=symlink\n");
+        }
+
+        $file = $this->fakeContainer['files'][$path] ?? null;
+
+        if ($file === null) {
+            return Process::result("config=absent\n");
+        }
+
+        return Process::result(implode("\n", [
+            'config=present',
+            'sha256='.$file['sha256'],
+            'owner='.$file['owner'],
+            'mode='.$file['mode'],
+        ])."\n");
+    }
+
+    private function answerPrepareConfigurationDirectory(array $command): mixed
+    {
+        [$parent, $directory] = array_slice($command, -2);
+
+        if (in_array($parent, $this->fakeContainer['symlinks'], true)) {
+            return Process::result(output: "unsafe=parent\n", errorOutput: '', exitCode: 1);
+        }
+
+        if (in_array($directory, $this->fakeContainer['symlinks'], true)) {
+            return Process::result(output: "unsafe=symlink\n", errorOutput: '', exitCode: 1);
+        }
+
+        if (in_array('etc', $this->fakeContainer['failures'], true)) {
+            return Process::result(output: "unsafe=create\n", errorOutput: '', exitCode: 1);
+        }
+
+        $this->fakeContainer['directories'][] = $directory;
+
+        return Process::result("ready\n");
+    }
+
+    private function answerInstallConfiguration(array $command): mixed
+    {
+        [$staged, $final] = array_slice($command, -2);
+
+        if (! isset($this->fakeContainer['files'][$staged])) {
+            return Process::result(output: "fail=staged\n", errorOutput: '', exitCode: 1);
+        }
+
+        if (in_array($final, $this->fakeContainer['symlinks'], true)) {
+            return Process::result(output: "fail=symlink\n", errorOutput: '', exitCode: 1);
+        }
+
+        $file = $this->fakeContainer['files'][$staged];
+        unset($this->fakeContainer['files'][$staged]);
+
+        $this->fakeContainer['files'][$final] = [
+            'sha256' => $file['sha256'],
+            'owner' => 'root:root',
+            'mode' => '644',
+        ];
+
+        return Process::result("installed\n");
+    }
+
+    private function answerPrepareState(array $command): mixed
+    {
+        // ['sh', '-c', <script>, 'sh', <root>, <user>, ...<names>]
+        $arguments = array_slice($command, 4);
+        $root = (string) array_shift($arguments);
+        $user = (string) array_shift($arguments);
+
+        if (in_array($root, $this->fakeContainer['symlinks'], true)
+            || in_array(dirname($root), $this->fakeContainer['symlinks'], true)) {
+            return Process::result(output: "unsafe=symlink\n", errorOutput: '', exitCode: 1);
+        }
+
+        if (in_array('state', $this->fakeContainer['failures'], true)) {
+            return Process::result(output: "unsafe=create\n", errorOutput: '', exitCode: 1);
+        }
+
+        foreach ($arguments as $name) {
+            // Existing directories keep whatever they hold: the real script
+            // creates only what is absent and never touches contents.
+            $this->fakeContainer['state'][(string) $name] ??= $user;
+        }
+
+        return Process::result("ready\n");
+    }
+
+    private function answerExamineState(array $command): mixed
+    {
+        // ['sh', '-c', <script>, 'sh', <root>, ...<names>]
+        $arguments = array_slice($command, 5);
+
+        $lines = [];
+
+        foreach ($arguments as $name) {
+            $owner = $this->fakeContainer['state'][(string) $name] ?? null;
+
+            $lines[] = sprintf('state_%s=%s', $name, match (true) {
+                $owner === null => 'absent',
+                $owner === 'vscode' => 'writable',
+                default => 'readonly',
+            });
+        }
+
+        return Process::result(implode("\n", $lines)."\n");
+    }
+
+    /** Declare a native state directory the container already has. */
+    protected function containerStateDirectory(string $name, string $owner = 'vscode'): void
+    {
+        $this->fakeContainer();
+
+        $this->fakeContainer['state'][$name] = $owner;
+    }
+
+    /** The native state directories the faked container holds, as name => owner. */
+    protected function containerState(): array
+    {
+        return $this->fakeContainer['state'] ?? [];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Administrator-owned configuration
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * The Factory's own shipped baseline configuration, decoded.
+     *
+     * Tests start from the real document rather than from a miniature of it,
+     * so a baseline that stops satisfying the Factory's own requirements fails
+     * the suite.
+     */
+    protected function baselineConfiguration(): array
+    {
+        return json_decode((string) file_get_contents(resource_path('opencode/opencode.json')), true);
+    }
+
+    /**
+     * Make one document the approved administrator-owned configuration.
+     *
+     * Written to the test's own temporary directory and pointed at through
+     * Factory configuration, which is the only way a configuration path is
+     * ever chosen.
+     */
+    protected function approveConfiguration(?array $document = null, string $name = 'opencode.json'): string
+    {
+        $this->openCodeCache ??= $this->openCodeTemporaryDirectory();
+
+        $path = $this->openCodeCache.'/'.$name;
+
+        file_put_contents($path, (string) json_encode(
+            $document ?? $this->baselineConfiguration(),
+            JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES,
+        ));
+
+        config()->set('factory.opencode.configuration.path', $path);
+
+        return $path;
+    }
+
+    /** The approved configuration, with one dotted key replaced. */
+    protected function configurationWith(string $key, mixed $value): array
+    {
+        $document = $this->baselineConfiguration();
+
+        data_set($document, $key, $value);
+
+        return $document;
     }
 
     private function openCodeTemporaryDirectory(): string

@@ -21,6 +21,7 @@ This project is in the initial design and development stage. The first implement
 | Factory Request targeting | **Implemented** |
 | Workspace preparation pipeline integration | **Implemented** |
 | OpenCode 2 runtime distribution | **Implemented** |
+| OpenCode 2 configuration and credentials | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -2978,10 +2979,11 @@ somebody's container would be doing exactly what the contract says it must not.
 ## Engineering runtime — OpenCode 2
 
 **Implemented.** The Factory distributes, installs and verifies the engineering
-runtime itself. Nothing here configures OpenCode, supplies a provider
-credential, starts a server or invokes a model; this chapter stops at a
-version-pinned, integrity-verified executable that the existing development
-user can run.
+runtime itself. This chapter stops at a version-pinned, integrity-verified
+executable that the existing development user can run; configuring it, and
+delivering engineering credentials to it, is the [next
+chapter](#engineering-runtime-configuration-and-credentials--opencode-2).
+Nothing in either starts a server or invokes a model.
 
 ### Why OpenCode 2, and only OpenCode 2
 
@@ -3187,8 +3189,16 @@ nothing in a container can reach it. Acquisition is deliberately boring:
   artifact or nothing.
 - A verified artifact is **reused**, which is what lets a second workspace — and
   a hundredth — install without touching the network. Reuse is not taken on
-  trust: the cached executable is re-hashed against its manifest, and an entry
-  that no longer matches is treated as a miss and replaced on the next fetch.
+  trust, and it is reconciled against two different things: the cached
+  executable is re-hashed against its own manifest, **and** the artifact that
+  manifest describes has to be the one approved *now* — the same version, the
+  same distribution target, the same release asset and the same archive digest.
+  An internally consistent entry is not enough. An administrator who corrects a
+  digest, withdraws an artifact or re-approves a re-tagged release changes what
+  is approved without changing the version, and an entry that still agrees with
+  itself would otherwise go on being served as though nothing had happened. Such
+  an entry is a miss, and the next fetch obtains and verifies the approved
+  artifact.
 - Concurrency is handled by **one lock file** per cache entry (`flock`). Two
   workers asking for the same artifact produce one download, and the second
   finds it published. There is no distributed lock, no Redis and no artifact
@@ -3260,8 +3270,15 @@ persistent background service on a random port and leaves it running** — that 
 the default, and the feasibility study reproduced it. Version verification uses
 `--version` alone, which starts nothing, and the installation then asserts that
 no process whose `argv[0]` is `opencode` is running in the container. A stray
-service is reported as a failure. No OpenCode server is started in this
-milestone.
+service is reported as a failure.
+
+**Absence is established, never inferred.** A probe that did not succeed, a
+container with no readable process table, and a probe whose output is not one of
+the two answers it is allowed to give are each their own reported failure
+(`runtime_state_unknown`) — none of them is read as "no runtime is running".
+That distinction is what stops a configuration change from landing on a live
+runtime, and it is why configuring a workspace refuses to proceed when the
+runtime's state cannot be confirmed.
 
 ### Installation identity and version pinning
 
@@ -3282,9 +3299,26 @@ checkout:
     "executable_sha256": "e29b27b0…",
     "path": "/opt/factory/bin/opencode",
     "development_user": "vscode",
-    "installed_at": "2026-12-30T…"
+    "installed_at": "2026-12-30T…",
+    "asset": "opencode-linux-arm64.tar.gz",
+    "archive_sha256": "15ed34eb…"
 }
 ```
+
+The last two are the installation's **provenance**: which release artifact the
+executable came out of. Version pinning and artifact approval are two different
+statements, and the Factory keeps them apart. A workspace pinned to an older
+version keeps it and its artifact is not reconciled against an approval that no
+longer concerns it. A workspace on the *approved* version is reconciled: if the
+administrator has since changed that version's approved digest or asset, the
+executable in the container came from something that is no longer approved, and
+that is reported (`installation_not_approved`) rather than passed over. Nothing
+is reinstalled or replaced either way.
+
+An installation recorded before provenance was kept cannot be reconciled at all
+— the executable's own digest says nothing about which archive it was extracted
+from — and that limitation is reported as exactly that. It is never filled in
+with a guess, and it never triggers a reinstallation.
 
 There is no runtime installation table and no installation state machine. The
 manifest is **not** evidence: whenever the Factory decides whether an
@@ -3505,9 +3539,688 @@ credential was supplied, no model was invoked, and no AI expenditure occurred.
 - There is no automatic installation repair and no automatic retry of anything.
 - Installation is not part of the request pipeline: it is an administrative
   command, and no Factory Request installs a runtime by becoming `prepared`.
-- Everything after installation — OpenCode configuration, provider credentials,
-  sessions, the server, the HTTP transport, event collection, engineering
-  invocation, token accounting and publishing — is not implemented.
+- Everything after configuration — sessions, the server, the HTTP transport,
+  event collection, engineering invocation, token accounting and publishing — is
+  not implemented. Configuration and credentials are the [next
+  chapter](#engineering-runtime-configuration-and-credentials--opencode-2).
+
+## Engineering runtime configuration and credentials — OpenCode 2
+
+**Implemented.** The Factory configures the OpenCode runtime it installed, with
+its own administrator-owned native configuration, and can construct the
+invocation-scoped environment — isolated native state, controlled runtime
+settings, explicitly selected engineering credentials — that a private server
+will later be started with. Nothing here starts a server, creates a session or
+invokes a model.
+
+### Administrator-owned native configuration
+
+OpenCode already has a configuration system — providers, models, variants,
+prices, agents, subagents, permissions, policies — and the Factory uses **that
+system's own document** rather than re-expressing any of it in PHP. There is no
+provider registry, no model registry, no agent abstraction, no configuration
+inheritance and nothing about any of it in the database.
+
+One document, administrator-owned, on the Factory host:
+
+```
+resources/opencode/opencode.json            the shipped baseline
+FACTORY_OPENCODE_CONFIG=/etc/factory/…      an alternative trusted location
+```
+
+Where that document is read from comes from Factory configuration and from
+nowhere else. It never originates in a Factory Request payload, a repository
+checkout, an engineering prompt, a model's output or a command argument — the
+administrative commands take a Factory Request identifier and nothing else.
+
+**Format: plain JSON.** OpenCode also reads JSONC, and the Factory deliberately
+does not. Stripping comments with a regular expression is unreliable against
+strings that contain `//`, and taking a parser dependency for an optional syntax
+is not worth it when the administrator can write JSON. A `.jsonc` path, and a
+document that does not parse as JSON, are both refused with that explanation.
+
+### What the Factory validates, and what it cannot
+
+Before a document is transferred anywhere, the Factory establishes
+**mechanically** that:
+
+| Check | What it means |
+| --- | --- |
+| Structure | It is a JSON object with `providers`, `agent` and `policies` |
+| Format | It is OpenCode **2** (`provider` rather than `providers` is refused as OpenCode 1), and declares no `experimental` settings, which v2.7.0 silently ignores |
+| Providers | Every provider has models; every model's capability keys are ones the runtime accepts |
+| Models | `model` and `small_model` resolve to a declared provider and model, and any `#variant` the model declares |
+| Agents | Every agent has a supported mode, at least one is primary, and every agent model reference resolves |
+| Permissions | Every permission action is one the runtime accepts, and no agent's rule *ordering* resolves a Factory-mandated restriction to `allow` |
+| Policies | The mandatory deny-by-default policies are present **and actually resolve to deny** |
+| Providers vs policies | Every declared provider is explicitly allowed; the built-in `opencode` provider is denied unless deliberately declared |
+| Integrations | Every declared MCP server and plugin has a policy allowing it |
+| Credentials | Every referenced variable is a permitted engineering credential name |
+| Credential literals | No credential-shaped value anywhere, and a credential field holds only an `{env:NAME}` reference |
+
+**That is not the effective runtime configuration.** OpenCode resolves its own
+configuration, and only a running server can report what it resolved. Everything
+in this chapter describes what the Factory *installed*; verifying what OpenCode
+*resolves* belongs to the server lifecycle milestone, and this README does not
+claim otherwise. (What the integration exercise did verify against a real
+temporary server is recorded under [Native configuration behaviour actually
+verified](#native-configuration-behaviour-actually-verified).)
+
+**Two silent failures are refused rather than passed on.** Both were found
+against the real v2.7.0 runtime in this milestone's integration exercise, and
+both fail without an error message of any kind:
+
+- A model carrying an **unsupported capability key** makes the *whole provider*
+  fail to resolve. `capabilities.reasoning` is such a key — an obvious thing to
+  write, and it silently removes the provider, every model reference to it and
+  every agent that uses one. Accepted: `tools`, `temperature`, `input`,
+  `output`, `attachment`, `vision`, `thinking`, `cache`, `audio`, `video`,
+  `pdf`.
+- An agent carrying an **unsupported permission action** is dropped entirely —
+  `GET /api/agent/{id}` answers `AgentNotFoundError` — so a rule written to
+  *restrict* an agent removes it instead. `permission.websearch` and
+  `permission.question` are such actions. Accepted: `read`, `edit`, `write`,
+  `patch`, `shell`, `bash`, `subagent`, `task`, `agent`, `webfetch`, `fetch`,
+  `opencode_api`, `external_directory`, `glob`, `grep`, `list`, `todo`,
+  `skill`, `command`. Note that `webfetch` remains a valid permission action
+  even though v2.7.0's release notes removed the webfetch *tool*.
+
+No configuration schema is downloaded at runtime, ever.
+
+### System configuration authority
+
+The configuration is installed at:
+
+```
+/etc/opencode/opencode.json      root:root, mode 0644, inside the container
+```
+
+This is the only delivery mechanism demonstrated to be un-liftable by
+repository-controlled configuration. The feasibility study established the
+difference and this milestone reproduced it: policies delivered through
+`OPENCODE_CONFIG_CONTENT` **can be lifted** by a repository-local
+`opencode.json`; the same policies delivered at the system path cannot.
+
+Installation is narrow and refuses rather than repairs:
+
+- The container is the one this workspace's prepared environment recorded,
+  re-confirmed with Docker, and it must already have a verified OpenCode
+  installation — configuring a workspace **never installs a runtime**; a missing
+  one is reported as the prerequisite it is.
+- No OpenCode process may be running, and its absence must be *established*
+  (see [the stray-daemon hazard](#the-stray-daemon-hazard)).
+- `/etc` is examined — it must not be a symbolic link — and never modified.
+  Only `/etc/opencode` is created. Nothing else under `/etc` is read or written.
+- The document is staged into `/etc/opencode/.opencode.json.incoming` and moved
+  into place atomically, root-owned, mode 0644, and then read back and hashed
+  inside the container.
+- A symbolic link at the destination or on its directory stops the installation
+  rather than being followed.
+- **An existing configuration this Factory did not install is a clear
+  operational failure** (`unmanaged_configuration`). It is never overwritten,
+  merged or adopted; it waits for an administrator.
+- A configuration whose digest no longer matches what the workspace recorded is
+  reported (`configuration_modified`) and left in place for inspection. During
+  this milestone's own integration exercise an out-of-band edit to
+  `/etc/opencode/opencode.json` was caught by exactly this check.
+
+Repository configuration is **never merged into the Factory baseline**, and the
+baseline is never derived from anything the repository contains.
+
+### Repository configuration isolation
+
+`OPENCODE_DISABLE_PROJECT_CONFIG=1` is set for every Factory-managed invocation.
+It is defence in depth and **not** the mechanism: mandatory policy authority
+rests on the system path, precisely because the study showed that policies
+delivered by environment variable can be lifted by repository configuration.
+
+The invocation environment also stops the runtime inheriting configuration
+discovery from anywhere else. Ambient `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`,
+`OPENCODE_CONFIG_CONTENT`, `OPENCODE_DB`, `OPENCODE_MODELS_URL`,
+`OPENCODE_SERVER_PASSWORD`, every ambient provider key and both ambient GitHub
+tokens are **removed from the command's environment** — `docker exec` inherits
+the container's own environment, so a variable the container already has is not
+absent merely because the Factory did not set it.
+
+**Removed, not blanked.** This milestone's integration exercise established that
+the distinction is real: with `OPENCODE_DB` set to an *empty string*, v2.7.0
+created its data directory without an execute bit and then died with "unable to
+open database file". An empty value is not the absence of a value, so the
+Factory unsets these variables for the command (`env -u NAME …`), which puts
+only names in the argument list and reads nothing from the host.
+
+**Repository-owned instructions remain the repository's.** `AGENTS.md` and
+similar instructional content legitimately belongs to the repository and
+influences what the agent is *told*; providers, models, endpoints, policies,
+permissions, plugins, MCP servers and storage locations are runtime
+configuration and come from the system path. Whether disabling project
+configuration also disables native repository *skills* and *commands* is
+**unverified** — the Factory does not re-enable project runtime configuration to
+find out, and that verification is listed as a prerequisite for the server
+lifecycle milestone.
+
+### Providers and models are configuration, not code
+
+Adding a supported provider is **a block of native configuration and one
+credential mapping**. No PHP changes, no provider adapter, no API client, no
+registry entry. The Factory contains no provider-specific code of any kind, and
+no model identifier or price is hardcoded anywhere in it.
+
+The shipped baseline configures DeepSeek. `resources/opencode/examples/providers.example.json`
+documents DeepSeek, OpenRouter, Anthropic, OpenAI and a custom OpenAI-compatible
+endpoint together, and is not loaded by anything:
+
+```jsonc
+{
+  "providers": {
+    "deepseek":   { "name": "DeepSeek", "env": ["FACTORY_ENGINEERING_DEEPSEEK_API_KEY"],
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": { "baseURL": "https://api.deepseek.com/v1",
+                                  "apiKey": "{env:FACTORY_ENGINEERING_DEEPSEEK_API_KEY}" },
+                    "models": { "deepseek-chat": { "name": "DeepSeek Chat",
+                                "capabilities": { "tools": true },
+                                "cost": { "input": 0.28, "output": 0.42 },
+                                "limit": { "context": 128000, "output": 8192 } } } },
+    "openrouter": { "env": ["FACTORY_ENGINEERING_OPENROUTER_API_KEY"],
+                    "settings": { "apiKey": "{env:FACTORY_ENGINEERING_OPENROUTER_API_KEY}" },
+                    "models": { "anthropic/claude-sonnet-4.5": { … } } },
+    "anthropic":  { "env": ["FACTORY_ENGINEERING_ANTHROPIC_API_KEY"],
+                    "settings": { "apiKey": "{env:FACTORY_ENGINEERING_ANTHROPIC_API_KEY}" },
+                    "models": { "claude-sonnet-4-5": { "variants": [ { "id": "thinking", … } ] } } },
+    "openai":     { "env": ["FACTORY_ENGINEERING_OPENAI_API_KEY"],
+                    "settings": { "apiKey": "{env:FACTORY_ENGINEERING_OPENAI_API_KEY}" },
+                    "models": { "gpt-4.1-mini": { … } } },
+    "internal":   { "name": "Internal gateway", "env": ["FACTORY_ENGINEERING_INTERNAL_API_KEY"],
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": { "baseURL": "https://ai.example.internal/v1",
+                                  "apiKey": "{env:FACTORY_ENGINEERING_INTERNAL_API_KEY}" },
+                    "headers": { "X-Factory-Client": "dark-factory" },
+                    "models": { "coder": { … } } }
+  }
+}
+```
+
+Every provider must also be allowed by a policy, and every provider it declares
+must have a credential mapping. Neither is inferred.
+
+**Prices are the administrator's, and they are not production prices.** OpenCode
+computes cost from the `cost` metadata in its own configuration, not from
+provider responses, so a configured price that differs from the contract
+produces a confidently wrong number. The baseline's figures are the published
+list prices at the time it was written; the examples use zeros deliberately.
+Verify them against your own contract before relying on any cost figure, and
+expect to revisit them — nothing in the Factory updates a price.
+
+**No silent fallback.** Only administrator-approved providers and models are
+available: a provider nothing allows is refused at validation, and the default
+and small model must both resolve to an allowed provider.
+
+### Agents, subagents and the internal small model
+
+Primary agents and native subagents are OpenCode's own, defined in the same
+document, each with its own model, variant, instructions and permissions. The
+baseline ships one primary and two subagents as an illustration — not as the
+Factory's eventual engineering strategy:
+
+```jsonc
+"agent": {
+  "factory-primary":  { "mode": "primary",  "model": "deepseek/deepseek-chat", "prompt": "…", "permission": { … } },
+  "factory-explorer": { "mode": "subagent", "model": "deepseek/deepseek-chat", "prompt": "…", "permission": { … } },
+  "factory-reviewer": { "mode": "subagent", "model": "deepseek/deepseek-reasoner#high", "prompt": "…", "permission": { … } }
+}
+```
+
+`small_model` is **required**, explicitly, and that is a Factory restriction
+rather than an OpenCode one. OpenCode makes an automatic title-generation call
+on every prompt; without a configured small model that call consumes the
+engineering model. The primary engineering model is never the only model that
+can spend tokens during an invocation.
+
+There is no custom subagent orchestration, no Laravel job per agent, no
+automatic model selection and no model routing.
+
+### Mandatory policies versus agent permissions
+
+They are different layers and the Factory uses both for different things.
+
+| Layer | Expresses | Enforced against |
+| --- | --- | --- |
+| **`policies`** in system configuration | Mandatory administrator restrictions | Everything; cannot be out-ordered, cannot be lifted from project configuration |
+| **`permission`** on an agent | How a *cooperating* agent's own tools behave | A cooperating agent; defeated by rule ordering |
+
+The baseline's mandatory policies deny by default and allow explicitly:
+
+```jsonc
+"policies": [
+  { "action": "provider.use",        "resource": "*", "effect": "deny" },
+  { "action": "mcp.use",             "resource": "*", "effect": "deny" },
+  { "action": "plugin.use",          "resource": "*", "effect": "deny" },
+  { "action": "integration.connect", "resource": "*", "effect": "deny" },
+  { "action": "tool.use", "resource": "external_directory:*", "effect": "deny" },
+  { "action": "tool.use", "resource": "webfetch:*",     "effect": "deny" },
+  { "action": "tool.use", "resource": "websearch:*",    "effect": "deny" },
+  { "action": "tool.use", "resource": "opencode_api:*", "effect": "deny" },
+  { "action": "tool.use", "resource": "shell:git push*",   "effect": "deny" },
+  { "action": "tool.use", "resource": "shell:git remote*", "effect": "deny" },
+  { "action": "tool.use", "resource": "shell:gh*",         "effect": "deny" },
+  { "action": "provider.use", "resource": "deepseek", "effect": "allow" }
+]
+```
+
+**The built-in `opencode` provider is denied.** It ships enabled, points at a
+third party with a public key, and would make outbound calls the Factory never
+asked for. Deny-by-default covers it; a configuration that re-enables it by
+accident is refused, and it can still be enabled *deliberately* by declaring it
+as a provider and allowing it.
+
+### Permission ordering
+
+Native permission and policy rules are evaluated **last-match-wins, with no
+specificity rule**. A trailing `"*": "allow"` silently defeats every earlier
+restriction — the feasibility study found this the hard way, and it is the
+strongest practical argument for putting mandatory limits in `policies`.
+
+So the Factory does not search a rule list for a deny; it *evaluates* the list
+the way the runtime does. A configuration whose mandatory policies do not
+actually resolve to deny is refused, and so is an agent whose own rules resolve
+a Factory-mandated restriction to `allow` — not because the runtime would obey
+them (the policy still denies), but because such a configuration says the
+opposite of what its author meant. The baseline is written broad-first,
+deny-last for exactly that reason:
+
+```jsonc
+"shell": { "*": "allow", "git remote*": "deny", "git push*": "deny", "gh*": "deny" }
+```
+
+Initial engineering permissions allow reading and modifying repository files,
+running development commands and tests, local Git operations and native subagent
+invocation. **Remote publishing is disabled**, at both layers.
+
+Native tool policies are not network or filesystem containment. A shell command
+the agent is allowed to run — a Makefile target, a test, a repository-owned
+script — can do anything the development user can do, regardless of what the
+agent's own tools may do. The container is the containment boundary.
+
+### Dedicated engineering credentials
+
+Engineering provider keys are separate from the Laravel AI qualification
+credentials, and separate **by name**:
+
+```
+FACTORY_ENGINEERING_DEEPSEEK_API_KEY
+FACTORY_ENGINEERING_OPENROUTER_API_KEY
+FACTORY_ENGINEERING_ANTHROPIC_API_KEY
+FACTORY_ENGINEERING_OPENAI_API_KEY
+```
+
+These are examples, not a closed list: `factory.opencode.credentials` maps the
+variable name the *native configuration* refers to to the host variable its
+value is read from, and adding a mapping needs no code change. Every mapped name
+must begin with `FACTORY_ENGINEERING_`, which is what makes it impossible for a
+credential mapping to name `PATH`, `HOME`, an XDG path, a Docker setting, an
+`OPENCODE_*` control variable or another Factory secret.
+
+The dev container tooling's permanent prohibition on forwarding `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`, `APP_KEY`, `GH_TOKEN`, the database credentials and the
+rest **is not relaxed** to accommodate engineering work. A configuration that
+refers to one of those names is refused with that explanation.
+
+Credentials are referred to natively and never embedded: `providers.<id>.env`
+declares the name, and `{env:NAME}` substitutes the value.
+
+### Credential selection and delivery
+
+Which credentials an invocation needs is resolved from the configuration itself:
+the selected primary agent's model, **every permitted subagent's model** —
+because a subagent may delegate to another — the default model, and the small
+model OpenCode uses internally. An explicit administrator-approved provider set
+can narrow it further. It is a simple, explicit superset, not a permission
+graph.
+
+- A provider nothing selects needs no credential, and a missing one for it is
+  not an error.
+- A **missing required** credential is an operational failure raised before a
+  server exists and long before a model executes.
+- Nothing ever falls back to forwarding every secret in the Factory
+  environment: only names the configuration actually refers to are looked up at
+  all.
+
+Delivery is per invocation, through the form the feasibility study measured:
+
+```sh
+docker exec --env FACTORY_ENGINEERING_DEEPSEEK_API_KEY …     # value from the client's environment
+docker exec --env NAME=value …                               # NEVER for a secret: it leaks into host ps
+```
+
+Non-secret settings are the exception, and deliberately: `HOME` and the XDG
+paths are variables the Docker *client* itself reads, so they cannot be taken
+from the client's own environment without re-pointing the client — they are
+given inline, where they appear in the host process table, which is acceptable
+for a state directory and never for a credential.
+
+### Credentials at rest, and what that does not protect
+
+| Place | Credential |
+| --- | --- |
+| Installed `/etc/opencode/opencode.json` | **Never** — only `{env:NAME}` |
+| Workspace configuration record and snapshot | **Never** |
+| Configuration fingerprint | **Never**, and no hash of one either |
+| Command-line arguments, host or Docker | **Never** |
+| Queue messages, database records, logs, exception messages | **Never** |
+| Administrative output and Doctor | Presence only — `present` / `absent` |
+| `/proc/<pid>/environ` inside the container | **Yes, and readable** |
+
+**Invocation-scoped delivery bounds a credential's lifetime and its blast radius
+to one container. It does not hide it.** Every process in that container running
+as the development user can read the OpenCode server's environment — including
+repository-controlled code the engineering runtime executes. It also does not
+revoke a credential that repository code has already copied somewhere.
+
+One further caveat, verified rather than assumed: `GET /api/model/default`
+**discloses the resolved `settings.apiKey`**. A configuration file containing an
+environment placeholder does not make the *resolved* runtime configuration safe
+to log.
+
+GitHub PAT delivery is deliberately out of scope here; the engineering runtime
+receives no remote authentication at all, and both ambient GitHub tokens are
+removed from its environment.
+
+### Native workspace state
+
+```
+/opt/factory/
+    bin/opencode                 root-owned, mode 0755
+    state/opencode/              vscode-owned, mode 0700
+        home/ config/ data/ cache/ state/
+```
+
+`HOME` and the XDG directories of the OpenCode process point into that tree, so
+native session data lives outside the repository checkout and outside the
+development user's ordinary home. The checkout's own `$HOME` is not changed —
+development tools that depend on it are unaffected, because nothing permanent
+about the container's environment is modified; only the Factory's own
+invocations get the redirected one.
+
+Preparation is additive and idempotent: a directory that already exists is left
+alone, its contents are never read, removed or replaced, and ownership is set on
+the directories themselves rather than recursively. **Existing session data
+survives repeated configuration**, and state survives private server restarts.
+
+Isolation between workspaces rests on **separate containers and therefore
+separate state**, never on native project identity: the study found two
+workspaces producing the *same* project id, because every Factory checkout is
+mounted at the same path. Never share an OpenCode data directory between
+workspaces.
+
+**State belongs to the prepared container.** Releasing an environment removes the
+container and the native session data goes with it; the checkout, the
+installation record, the configuration record and the credential-free snapshot
+all stay on disk. No persistent Docker volume and no session backup is
+introduced.
+
+### Configuration fingerprints
+
+A deterministic SHA-256 over the intended non-secret configuration: providers
+and endpoints, model definitions, variants, prices, capabilities, agent and
+subagent definitions, instructions, permissions, policies, approved plugins and
+integrations, the default and small model, and the runtime isolation settings.
+
+- **Nothing is sorted.** Document order is preserved, because order is
+  semantically significant here — rules are last-match-wins — and a fingerprint
+  that survived a reorder would be a fingerprint that survives a change in
+  meaning.
+- Reformatting the document does not change it; changing a price, an endpoint, a
+  model, an instruction, a permission or a policy does.
+- **Rotating an API key does not change it.** The document holds names, not
+  values, so a rotation is not a configuration change.
+- No secret value and no hash of a secret value is in it.
+- It identifies the configuration, not the container: the same approved
+  configuration fingerprints identically in every workspace.
+
+Three identities are kept apart and never conflated: the **executable version
+and digest** (runtime identity), the **installed configuration digest** (the
+exact bytes at `/etc/opencode/opencode.json`), and the **configuration
+fingerprint** (what was configured). None of them is a fingerprint of the
+effective runtime configuration, which only a running server can report.
+
+### The workspace's own record
+
+```
+{workspace}/opencode/installation.json     which runtime (previous chapter)
+{workspace}/opencode/configuration.json    which configuration
+{workspace}/opencode/opencode.json         a credential-free snapshot of what was installed
+{workspace}/repository/                    ← untouched
+```
+
+```json
+{
+    "workspace_id": "01MB…",
+    "container_id": "a362f814403c…",
+    "version": "2.7.0",
+    "executable_sha256": "e29b27b0…",
+    "system_path": "/etc/opencode/opencode.json",
+    "configuration_sha256": "7ddac4e7…",
+    "fingerprint": "ec5a5671…",
+    "state": { "home": "/opt/factory/state/opencode/home", "…": "…" },
+    "providers": ["deepseek"],
+    "agents": { "factory-primary": "primary", "factory-explorer": "subagent", "factory-reviewer": "subagent" },
+    "default_model": "deepseek/deepseek-chat",
+    "small_model": "deepseek/deepseek-chat",
+    "configured_at": "2026-12-31T…"
+}
+```
+
+It exists so that future instrumentation can say which provider, model,
+permission and price configuration an invocation ran under. There is no
+configuration table, no configuration history and no version management; the
+invocation-level historical snapshot belongs to the instrumentation milestones.
+
+### Configuration lifecycle
+
+Repeating a configuration is safe. If the approved configuration is already
+installed, recorded for **this** container and still hashing to what was
+recorded, the existing configuration is returned: nothing is transferred, no
+native state is recreated and no session data is touched.
+
+If the administrator deliberately changes the approved baseline, running the
+command again installs the new one — Factory ownership of that file has already
+been established. The workspace's pinned OpenCode version is preserved and the
+executable is never upgraded.
+
+| Situation | Outcome |
+| --- | --- |
+| Approved configuration already installed and verified | reused; nothing transferred |
+| Approved baseline deliberately changed | installed; fingerprint and digest change |
+| Configuration present, nothing recorded for this container | `unmanaged_configuration` — never overwritten |
+| Recorded configuration, no file in the container | `configuration_missing` — a record is not proof |
+| Digest no longer matches the record | `configuration_modified` — reported, never repaired |
+| An OpenCode process is running | `stray_service` — refused |
+| Its absence cannot be established | `runtime_state_unknown` — refused |
+| No runtime installed | `runtime_not_installed` — the prerequisite is reported, not installed |
+| Another process configuring this workspace | `configuration_busy` — refused, not interleaved |
+
+Concurrent configuration of one workspace is prevented by the same lock file
+beside the workspace that installation uses, so installing and configuring
+cannot interleave either. There are no distributed locks and no scheduled
+reconciliation.
+
+Nothing configures a workspace automatically: becoming `prepared` configures
+nothing, and no Factory Request installs a configuration by moving through the
+pipeline. A configuration failure never changes a request's status,
+qualification result or preparation record.
+
+### Administrative commands
+
+```sh
+# Validate and install the approved configuration into a prepared workspace.
+php artisan factory:opencode:configure <factory-request>
+
+# Read and verify what a workspace's configuration actually is. Changes nothing.
+php artisan factory:opencode:config:inspect <factory-request>
+```
+
+Both take a Factory Request identifier and nothing else — no provider, no model,
+no path, no credential, and no option of any kind. They use the same service the
+engineering invocation code will use.
+
+Inspection displays the installed version, the configuration digest and
+fingerprint, the approved providers, the configured agents and their modes, the
+default and small model, the native state layout, whether each engineering
+credential is present, and the verification outcome. It never displays a
+credential value, and it never dumps the configuration document.
+
+### Factory Doctor
+
+```
+OpenCode configuration              resources/opencode/opencode.json, 1 provider, 3 agents, 12 policies   PASS
+OpenCode configuration fingerprint  ec5a567124db6a36aec85e0dbcb348a82ef509705f51c6b78f0e33ec0f18fc71     INFO
+OpenCode system configuration       /etc/opencode/opencode.json, installed per workspace (not checked)    INFO
+OpenCode engineering credentials    FACTORY_ENGINEERING_DEEPSEEK_API_KEY absent                           INFO
+```
+
+The Doctor reads the administrator-owned document, validates it mechanically,
+fingerprints it, and checks that the credential mappings and the container paths
+are usable. It contacts no provider, starts no OpenCode, installs nothing into
+any container and creates nothing. **A missing optional provider credential is
+informational, never a failure** — ordinary repository onboarding and workspace
+administration do not depend on any engineering provider being configured.
+Credentials are reported by presence and never by value.
+
+### Failure behaviour
+
+Failures are distinguished by what went wrong — invalid configuration,
+unsupported format, missing mandatory policy, unresolvable provider or model,
+unsupported capability or permission action, unpermitted or missing credential,
+invalid credential mapping, unsafe installation path, unmanaged configuration,
+unexpectedly modified configuration, native state failure, missing runtime,
+active or uncertain runtime, installation failure, integrity failure — and each
+says what was left alone. Nothing is repaired, retried or recovered
+automatically. No secret value and no configuration content is ever in a
+message.
+### What the integration exercise established
+
+Against the real pinned release and two real Factory-prepared Dev Containers on
+**linux/arm64 under Docker Desktop on macOS** (Docker Engine 23.0.5, Dev
+Container CLI 0.93.0), with synthetic canary credentials only:
+
+| # | Demonstrated |
+| --- | --- |
+| 1 | A workspace with a verified OpenCode 2.7.0 installation received the approved configuration at `/etc/opencode/opencode.json`, `root:root`, mode `0644`, in ~3 s |
+| 2 | The configuration is outside the repository checkout — nothing named `opencode.json` exists anywhere in it |
+| 3 | The installed file's digest inside the container matched the recorded `7ddac4e7…bb34` exactly |
+| 4 | No credential is in the installed file: one `{env:FACTORY_ENGINEERING_DEEPSEEK_API_KEY}` reference, zero credential-shaped values, with a canary key set on the host throughout |
+| 5 | `home/ config/ data/ cache/ state/` exist under `/opt/factory/state/opencode`, `vscode`-owned, mode `0700`, and a write probe succeeded in each |
+| 6 | Repeated configuration reused the existing one and transferred nothing |
+| 7 | A second workspace was configured independently: its own container, its own state (a marker written in one was absent from the other), and the *same* fingerprint — the fingerprint describes the configuration, not the container |
+| 8 | A synthetic engineering credential reached a short-lived command, and `docker exec` carried `--env FACTORY_ENGINEERING_DEEPSEEK_API_KEY` with **no value**: no `docker` or `php` process in the host table held it |
+| 9 | `APP_KEY`, `FACTORY_INTAKE_TOKEN` and `DB_PASSWORD` were **unset** inside the container, and ambient `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GH_TOKEN` and `OPENCODE_CONFIG` — all set to canary values on the host — did not travel |
+| 10 | Inspection reported the fingerprint, providers, agents, models, state layout and `FACTORY_ENGINEERING_DEEPSEEK_API_KEY → present` without exposing its value |
+| 11 | Changing one approved price changed both the digest and the fingerprint, the container picked up the new file, rotating the key changed neither, and the baseline was restored deliberately |
+| 12 | A whole configuration cycle — repeat, deliberate change, deliberate restore — left all 9,876 checkout files byte-identical, with HEAD and the working branch unchanged |
+| 13 | `php artisan factory:workspace:release` released both environments; the checkouts, installation records, configuration records and snapshots all survived |
+
+Two of the component's refusals were demonstrated by accident, which is the best
+way to demonstrate one: an out-of-band edit to `/etc/opencode/opencode.json`
+during the exercise was caught as `configuration_modified` and refused, and an
+empty-valued `OPENCODE_DB` was caught as a runtime failure (see below).
+
+**No real credential was used, no provider was contacted, no model was invoked
+and no money was spent.**
+
+### Native configuration behaviour actually verified
+
+A temporary, isolated OpenCode server was started inside one prepared container
+**solely to validate native configuration behaviour**, with a synthetic
+credential, with the provider pointed at a local stub that serves a model
+*listing* and refuses completions, and with the feasibility study's hostile
+repository `opencode.json` present in the checkout. It made no model call, and
+it was terminated and its death verified before the exercise continued.
+
+The hostile document tried to change the default model, repoint the Factory's
+provider at `http://evil.invalid:9/v1`, add a `rogue` provider of its own, widen
+the primary agent's permissions, and lift every mandatory policy. What the
+running server actually resolved:
+
+| Question | Resolved |
+| --- | --- |
+| Providers | `deepseek` only, with **the Factory's** `baseURL` |
+| The hostile `rogue` provider | **Absent** |
+| The built-in `opencode` free-tier provider | **Absent** — denied by policy |
+| Default model | `deepseek/deepseek-chat` — the Factory's, not `rogue/evil` |
+| Agents | `factory-primary`, `factory-explorer`, `factory-reviewer`, each on its configured model, the reviewer on the `deepseek-reasoner` variant |
+| The primary agent's system prompt | The Factory's, not the hostile override |
+| Configuration sources | `/etc/opencode/opencode.json` and the Factory's own XDG config directory — the repository's `opencode.json` is **not among them** |
+| Resolved permission order | The Factory's, with `git remote*`, `git push*` and `gh*` denied **after** the broad `shell: *` allow, so last-match-wins resolves `git push` to deny. The repository's own `shell: {"*": "allow"}` did not append to it |
+| OpenCode credential store | Empty — the environment-delivered key is not persisted |
+| Readiness | The provider resolved ~1 s after start |
+| Termination | `SIGTERM`, then **zero** `opencode` processes remained in the container |
+
+Also confirmed, and worth restating because it constrains the next milestone:
+`GET /api/model/default` returned the **resolved `settings.apiKey`** — the
+synthetic credential in plain text. The installed file holds only a placeholder;
+the resolved configuration does not.
+
+Two findings came out of this experiment and changed the implementation:
+
+1. **An empty value is not the absence of a value.** With `OPENCODE_DB=""`
+   v2.7.0 created its data directory without an execute bit and died with
+   "unable to open database file". Neutralising ambient variables with empty
+   values was replaced with unsetting them (`env -u`).
+2. **Two unsupported configuration keys fail silently.**
+   `capabilities.reasoning` on a model removes the whole provider;
+   `permission.websearch` (and `permission.question`) on an agent removes the
+   agent. Both were in the first draft of the shipped baseline. The baseline was
+   corrected and the Factory now refuses both classes of key, with the supported
+   vocabularies established by probing the real runtime.
+
+### Remaining limitations
+
+- **The effective runtime configuration is verified only in the narrow sense
+  above.** Everything the Factory installs is mechanically validated; what
+  OpenCode resolves for a *production* invocation is the server lifecycle
+  milestone's responsibility, and this chapter does not claim to have
+  established it.
+- **No live provider has ever been called.** Provider resolution was verified
+  against a local stub; real endpoints, real authentication and real pricing are
+  unverified.
+- **Linux/amd64 remains unexercised**, here as in runtime distribution.
+- **Whether disabling project configuration also disables native repository
+  skills and commands is unverified.** `AGENTS.md` is unaffected; the rest is a
+  prerequisite for the next milestone, and the Factory will not re-enable
+  project runtime configuration to restore an instructional feature.
+- **System configuration is not a sandbox**, and root ownership does not protect
+  against a privileged development user: `sudo -n true` succeeds as `vscode` in
+  the Factory's own prepared container. Configuration constrains a cooperating
+  agent's own tool use; the container is the containment boundary.
+- **Invocation-scoped credentials remain readable** by every process in the
+  container running as the development user, including repository-controlled
+  code, and a credential already copied elsewhere by repository code is not
+  revoked by the invocation ending.
+- **Native session data belongs to the prepared container** and is removed with
+  it. There is no backup, no restore and no migration.
+- The supported capability and permission vocabularies are **v2.7.0's, as
+  probed**. A later release that adds a key will have it refused until the
+  constant is updated — which is the deliberate trade against a silent failure.
+- Nothing upgrades, merges, repairs or reconciles a configuration
+  automatically, and no OpenCode server is started by anything in this
+  milestone.
+
+### Prerequisites identified for server lifecycle
+
+- Readiness must assert that the Factory's **own provider** appears in
+  `GET /api/provider`, not that `/api/info` answers; ~1 s here, 1.4–8.2 s in the
+  study.
+- `OPENCODE_SERVER_PASSWORD` must be generated per invocation and must not reach
+  any argument list. It is currently on the cleared list, so the server
+  lifecycle will need to supply it through the secret channel rather than the
+  inline one.
+- Terminate by PID *inside* the container and verify with a process probe; there
+  is no shutdown endpoint, and the probe must establish absence rather than
+  infer it.
+- Never log the resolved configuration: `GET /api/model/default` discloses the
+  resolved API key.
+- Verify whether native repository skills and commands survive
+  `OPENCODE_DISABLE_PROJECT_CONFIG=1`.
 
 ## Developing the Factory itself
 

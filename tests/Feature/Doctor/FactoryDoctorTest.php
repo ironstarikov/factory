@@ -427,6 +427,112 @@ class FactoryDoctorTest extends TestCase
 
     /*
     |--------------------------------------------------------------------------
+    | Engineering runtime configuration
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_the_native_configuration_is_reported_with_its_fingerprint(): void
+    {
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('resources/opencode/opencode.json')
+            ->expectsOutputToContain('1 provider, 3 agents, 12 policies')
+            ->expectsOutputToContain('/etc/opencode/opencode.json')
+            ->assertSuccessful();
+    }
+
+    public function test_a_missing_native_configuration_fails_its_check(): void
+    {
+        Process::fake($this->healthyHost());
+
+        config()->set('factory.opencode.configuration.path', $this->workspace.'/absent.json');
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('No administrator-owned OpenCode configuration exists')
+            ->assertFailed();
+    }
+
+    public function test_a_configuration_missing_a_mandatory_policy_fails_its_check(): void
+    {
+        Process::fake($this->healthyHost());
+
+        $document = json_decode((string) file_get_contents(resource_path('opencode/opencode.json')), true);
+        $document['policies'] = array_values(array_filter(
+            $document['policies'],
+            fn (array $rule) => $rule['action'] !== 'mcp.use',
+        ));
+
+        file_put_contents($path = $this->workspace.'/opencode.json', (string) json_encode($document));
+        config()->set('factory.opencode.configuration.path', $path);
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('does not establish the Factory\'s mandatory restrictions')
+            ->assertFailed();
+
+        @unlink($path);
+    }
+
+    public function test_an_invalid_credential_mapping_fails_its_check(): void
+    {
+        Process::fake($this->healthyHost());
+
+        config()->set('factory.opencode.credentials', ['OPENAI_API_KEY' => 'OPENAI_API_KEY']);
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('is not a dedicated engineering credential name')
+            ->assertFailed();
+    }
+
+    public function test_an_unusable_runtime_configuration_path_fails_its_check(): void
+    {
+        Process::fake($this->healthyHost());
+
+        config()->set('factory.opencode.configuration.state_path', 'opt/factory/state/opencode');
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('is not an absolute container path')
+            ->assertFailed();
+    }
+
+    public function test_a_missing_optional_provider_credential_never_fails_the_run(): void
+    {
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('FACTORY_ENGINEERING_DEEPSEEK_API_KEY absent')
+            ->assertSuccessful();
+    }
+
+    public function test_a_present_credential_is_reported_by_presence_and_never_by_value(): void
+    {
+        Process::fake($this->healthyHost());
+
+        $_SERVER['FACTORY_ENGINEERING_DEEPSEEK_API_KEY'] = 'synthetic-canary-doctor';
+
+        try {
+            $this->artisan('factory:doctor')
+                ->expectsOutputToContain('FACTORY_ENGINEERING_DEEPSEEK_API_KEY present')
+                ->doesntExpectOutputToContain('synthetic-canary-doctor')
+                ->assertSuccessful();
+        } finally {
+            unset($_SERVER['FACTORY_ENGINEERING_DEEPSEEK_API_KEY']);
+        }
+    }
+
+    public function test_the_configuration_check_installs_nothing_and_starts_no_runtime(): void
+    {
+        Http::fake();
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')->assertSuccessful();
+
+        Http::assertNothingSent();
+        Process::assertNotRan(fn ($process) => str_contains((string) $process->command, 'opencode'));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Application dependencies
     |--------------------------------------------------------------------------
     */

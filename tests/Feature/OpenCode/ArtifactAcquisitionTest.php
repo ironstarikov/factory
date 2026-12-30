@@ -220,6 +220,91 @@ class ArtifactAcquisitionTest extends TestCase
 
     /*
     |--------------------------------------------------------------------------
+    | Approval, not merely internal consistency
+    |--------------------------------------------------------------------------
+    |
+    | A cache entry has to agree with itself *and* with what is approved now.
+    | Version pinning is not the same statement as continued approval of a
+    | particular artifact: an administrator who corrects a digest, withdraws an
+    | artifact or re-approves a re-tagged release changes what is approved
+    | without changing the version.
+    |
+    */
+
+    public function test_a_cache_entry_whose_approved_checksum_has_changed_is_not_served(): void
+    {
+        $archive = $this->releaseArchive('the-executable');
+        $this->approveRelease(['linux-arm64' => $archive]);
+        $this->fakeDownload($archive);
+
+        $this->distribution()->fetch($this->target);
+
+        // The same version, a different approved artifact — and the cache
+        // entry is still perfectly consistent with its own manifest.
+        $replacement = $this->releaseArchive('a-corrected-executable');
+        $this->approveRelease(['linux-arm64' => $replacement]);
+
+        $this->assertNull($this->distribution()->cached($this->target));
+    }
+
+    public function test_an_entry_whose_approval_changed_is_replaced_on_the_next_fetch(): void
+    {
+        $archive = $this->releaseArchive('the-executable');
+        $this->approveRelease(['linux-arm64' => $archive]);
+        $this->fakeDownload($archive);
+
+        $this->distribution()->fetch($this->target);
+
+        $replacement = $this->releaseArchive('a-corrected-executable');
+        $this->approveRelease(['linux-arm64' => $replacement]);
+        $this->fakeDownload($replacement);
+
+        $refetched = $this->distribution()->fetch($this->target);
+
+        $this->assertSame(hash('sha256', 'a-corrected-executable'), $refetched->executableSha256);
+        $this->assertSame(hash('sha256', $replacement), $refetched->archiveSha256);
+        $this->assertSame('a-corrected-executable', file_get_contents($refetched->path));
+    }
+
+    public function test_a_cache_entry_recorded_against_another_release_asset_is_not_served(): void
+    {
+        $archive = $this->releaseArchive('the-executable');
+        $this->approveRelease(['linux-arm64' => $archive]);
+        $this->fakeDownload($archive);
+
+        $artifact = $this->distribution()->fetch($this->target);
+
+        // The administrator approves the same bytes under a different asset
+        // name, which is a different approved artifact.
+        $releases = config('factory.opencode.releases');
+        $releases['2.7.0']['linux-arm64']['asset'] = 'opencode-linux-arm64-renamed.tar.gz';
+        config()->set('factory.opencode.releases', $releases);
+
+        $this->assertNull($this->distribution()->cached($this->target));
+        $this->assertFileExists($artifact->path);
+    }
+
+    public function test_a_cache_entry_from_another_version_is_not_served_for_this_one(): void
+    {
+        $archive = $this->releaseArchive('the-executable');
+        $this->approveRelease(['linux-arm64' => $archive]);
+        $this->fakeDownload($archive);
+
+        $artifact = $this->distribution()->fetch($this->target);
+
+        // Its manifest, moved into the directory a newer version would use.
+        $newer = dirname(dirname($artifact->path)).'/2.8.0/linux-arm64';
+        mkdir($newer, 0o700, true);
+        copy($artifact->path, $newer.'/opencode');
+        copy(dirname($artifact->path).'/manifest.json', $newer.'/manifest.json');
+
+        $this->approveRelease(['linux-arm64' => $archive], version: '2.8.0');
+
+        $this->assertNull($this->distribution()->cached($this->target));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Integrity
     |--------------------------------------------------------------------------
     */

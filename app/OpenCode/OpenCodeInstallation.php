@@ -241,6 +241,8 @@ class OpenCodeInstallation
             throw OpenCodeException::installationInconsistent('the installed executable is not executable');
         }
 
+        $provenance = $this->reconcileProvenance($recorded, $installed);
+
         $verified = $this->verifyRuntime($prepared, $recorded['version']);
 
         return (new InstalledRuntime(
@@ -252,12 +254,79 @@ class OpenCodeInstallation
             path: $path,
             developmentUser: $prepared->remoteUser,
             installedAt: $recorded['installed_at'],
+            asset: $recorded['asset'] === '' ? null : $recorded['asset'],
+            archiveSha256: $recorded['archive_sha256'] === '' ? null : $recorded['archive_sha256'],
         ))->asReused([
             sprintf('the recorded installation is this container\'s [%s]', substr($prepared->containerId, 0, 12)),
             sprintf('the executable digest matches the recorded %s', substr($present['sha256'], 0, 12)),
             sprintf('it is owned by %s, mode %s', $present['owner'], $present['mode']),
+            ...$provenance,
             ...$verified,
         ]);
+    }
+
+    /**
+     * Reconcile a recorded installation against the artifact that is approved
+     * *now*.
+     *
+     * Version pinning and artifact approval are two different things, and this
+     * is where they are kept apart. A workspace pinned to an older version
+     * keeps it, deliberately, and its artifact is not reconciled against an
+     * approval that no longer concerns it. A workspace on the approved version
+     * is a different case: if the administrator has changed that version's
+     * approved digest — a re-tagged release, a corrected checksum, a withdrawn
+     * artifact — then the executable in the container was installed from
+     * something that is no longer approved, and saying nothing about that
+     * would be the wrong silence.
+     *
+     * An installation whose record predates artifact provenance cannot be
+     * reconciled at all: the executable's own digest says nothing about which
+     * archive it was extracted from. That limitation is reported as what it
+     * is. Nothing is reinstalled, replaced or invented either way.
+     *
+     * @param  array{version: string, asset: string, archive_sha256: string, ...}  $recorded
+     * @return array<int, string>
+     *
+     * @throws OpenCodeException
+     */
+    private function reconcileProvenance(array $recorded, DistributionTarget $target): array
+    {
+        try {
+            $release = $this->distribution->release();
+
+            if ($recorded['version'] !== $release->version) {
+                return [sprintf(
+                    'it is pinned to OpenCode %s, so its artifact was not reconciled against the approval of %s',
+                    $recorded['version'],
+                    $release->version,
+                )];
+            }
+
+            $artifact = $release->artifactFor($target);
+        } catch (OpenCodeException) {
+            return ['the approved release could not be read, so its release artifact was not reconciled'];
+        }
+
+        if ($recorded['asset'] === '' || $recorded['archive_sha256'] === '') {
+            return [
+                'its release artifact is not recorded, so provenance against the current approval could not be '
+                    .'established — the installation predates artifact provenance and was left exactly as it is',
+            ];
+        }
+
+        if ($recorded['asset'] !== $artifact->asset || ! hash_equals($artifact->sha256, $recorded['archive_sha256'])) {
+            throw OpenCodeException::installationNotApproved(
+                $artifact->asset,
+                $artifact->sha256,
+                $recorded['archive_sha256'],
+            );
+        }
+
+        return [sprintf(
+            'it was installed from the approved release artifact %s, archive digest %s',
+            $artifact->asset,
+            substr($artifact->sha256, 0, 12),
+        )];
     }
 
     /*
@@ -326,6 +395,8 @@ class OpenCodeInstallation
             path: $path,
             developmentUser: $prepared->remoteUser,
             installedAt: now()->toIso8601String(),
+            asset: $artifact->asset,
+            archiveSha256: $artifact->archiveSha256,
             verified: [
                 sprintf('the verified host artifact %s was transferred', substr($artifact->executableSha256, 0, 12)),
                 sprintf('it is installed at %s, owned by %s, mode %s', $path, $present['owner'], $present['mode']),
@@ -420,7 +491,7 @@ class OpenCodeInstallation
             throw OpenCodeException::versionMismatch($expected, $matches[1]);
         }
 
-        $this->refuseStrayService($prepared);
+        $this->confirmNoRuntimeRunning($prepared);
 
         return [
             sprintf('the development user [%s] executed it', $prepared->remoteUser),
@@ -430,7 +501,15 @@ class OpenCodeInstallation
     }
 
     /**
-     * Require that no OpenCode process is running in the container.
+     * Require positive confirmation that no OpenCode process is running in the
+     * container.
+     *
+     * Absence has to be *established*, not inferred. A probe that failed, a
+     * container with no readable process table, and a probe whose output is
+     * not one of the two answers it is allowed to give are all "unknown" — and
+     * unknown is not "no". Reading a failure as an absence is how a
+     * configuration change lands on a live runtime, so each of those is its
+     * own reported failure rather than a silent pass.
      *
      * Read out of "/proc" rather than with pgrep, which plenty of slim images
      * do not have, and matched on argv[0] alone so that the probe cannot match
@@ -439,18 +518,37 @@ class OpenCodeInstallation
      * @throws OpenCodeException
      * @throws WorkspaceException
      */
-    private function refuseStrayService(PreparedWorkspace $prepared): void
+    public function confirmNoRuntimeRunning(PreparedWorkspace $prepared): void
     {
         $result = $this->asDevelopmentUser($prepared, ['sh', '-c', <<<'SH'
+            if [ ! -d /proc/1 ]; then echo 'probe=unavailable'; exit 1; fi
+            found=no
             for d in /proc/[0-9]*; do
+                [ -r "$d/cmdline" ] || continue
                 argv0=$(head -c 4096 "$d/cmdline" 2>/dev/null | tr '\0' '\n' | head -n 1)
-                case "$argv0" in */opencode|opencode) echo running; exit 0 ;; esac
+                case "$argv0" in */opencode|opencode) found=yes ;; esac
             done
-            echo none
+            printf 'probe=ok\nrunning=%s\n' "$found"
             SH]);
 
-        if (trim($result->output) === 'running') {
+        if ($result->failed()) {
+            throw OpenCodeException::runtimeStateUnknown('the process probe did not complete inside the container');
+        }
+
+        $facts = $this->parse($result->output);
+
+        if (($facts['probe'] ?? '') !== 'ok') {
+            throw OpenCodeException::runtimeStateUnknown('the container has no readable process table');
+        }
+
+        $running = $facts['running'] ?? '';
+
+        if ($running === 'yes') {
             throw OpenCodeException::strayService();
+        }
+
+        if ($running !== 'no') {
+            throw OpenCodeException::runtimeStateUnknown('the process probe answered with something else');
         }
     }
 
@@ -524,7 +622,7 @@ class OpenCodeInstallation
      * refused rather than ignored: it is the Factory's own file, and quietly
      * overwriting one it cannot read would be a repair.
      *
-     * @return array{container_id: string, version: string, target: string, executable_sha256: string, installed_at: string}|null
+     * @return array{container_id: string, version: string, target: string, executable_sha256: string, installed_at: string, asset: string, archive_sha256: string}|null
      *
      * @throws OpenCodeException
      */
@@ -564,6 +662,10 @@ class OpenCodeInstallation
             'target' => $target,
             'executable_sha256' => $digest,
             'installed_at' => (string) ($manifest['installed_at'] ?? ''),
+            // Written since artifact provenance was recorded. An older record
+            // has neither, and that is reported rather than filled in.
+            'asset' => (string) ($manifest['asset'] ?? ''),
+            'archive_sha256' => strtolower((string) ($manifest['archive_sha256'] ?? '')),
         ];
     }
 
@@ -653,31 +755,11 @@ class OpenCodeInstallation
      */
     private function withLock(PreparedWorkspace $prepared, callable $callback): mixed
     {
-        $directory = dirname($this->manifestPath($prepared));
-
-        if (! is_dir($directory) && ! @mkdir($directory, 0o700, true) && ! is_dir($directory)) {
-            throw OpenCodeException::manifestNotWritable(sprintf('[%s] could not be created', $directory));
-        }
-
-        $handle = @fopen($directory.DIRECTORY_SEPARATOR.'.lock', 'c');
-
-        if ($handle === false) {
-            throw OpenCodeException::manifestNotWritable(sprintf('a lock file could not be created in [%s]', $directory));
-        }
-
-        try {
-            if (! flock($handle, LOCK_EX | LOCK_NB)) {
-                throw OpenCodeException::installationBusy($prepared->workspaceId());
-            }
-
-            try {
-                return $callback();
-            } finally {
-                flock($handle, LOCK_UN);
-            }
-        } finally {
-            fclose($handle);
-        }
+        return WorkspaceLock::hold(
+            dirname($this->manifestPath($prepared)),
+            fn () => OpenCodeException::installationBusy($prepared->workspaceId()),
+            $callback(...),
+        );
     }
 
     /** @throws WorkspaceException */

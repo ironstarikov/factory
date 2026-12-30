@@ -193,6 +193,8 @@ class RuntimeInstallationTest extends TestCase
             'executable_sha256' => $runtime->executableSha256,
             'path' => '/opt/factory/bin/opencode',
             'development_user' => 'vscode',
+            'asset' => 'opencode-linux-arm64.tar.gz',
+            'archive_sha256' => hash('sha256', $this->archive),
         ], collect(json_decode((string) file_get_contents($manifest), true))->except('installed_at')->all());
     }
 
@@ -706,6 +708,123 @@ class RuntimeInstallationTest extends TestCase
             $this->assertSame('runtime_execution_failed', $e->type);
             $this->assertStringContainsString('may not execute it', $e->getMessage());
         }
+    }
+
+    public function test_a_failed_process_probe_cannot_establish_that_no_runtime_is_running(): void
+    {
+        // A probe that did not succeed is "unknown", and unknown is not "no".
+        $this->fakeContainer(['procfs' => false]);
+
+        try {
+            $this->installation()->install($this->prepared);
+            $this->fail('An unestablished runtime state must be reported.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('runtime_state_unknown', $e->type);
+            $this->assertStringContainsString('never inferred from a probe that did not succeed', $e->getMessage());
+        }
+    }
+
+    public function test_unexpected_probe_output_cannot_establish_that_no_runtime_is_running(): void
+    {
+        $this->fakeContainer(['serviceProbe' => Process::result("probe=ok\nrunning=perhaps\n")]);
+
+        try {
+            $this->installation()->install($this->prepared);
+            $this->fail('An unrecognised probe answer must be reported.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('runtime_state_unknown', $e->type);
+        }
+    }
+
+    public function test_an_empty_probe_answer_cannot_establish_that_no_runtime_is_running(): void
+    {
+        $this->fakeContainer(['serviceProbe' => Process::result('')]);
+
+        try {
+            $this->installation()->install($this->prepared);
+            $this->fail('An empty probe answer must be reported.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('runtime_state_unknown', $e->type);
+        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Artifact provenance
+    |--------------------------------------------------------------------------
+    |
+    | A workspace pinned to an older version keeps it, deliberately. That is a
+    | different statement from "the artifact it was installed from is still
+    | approved", and the two are reconciled separately.
+    |
+    */
+
+    public function test_the_installation_records_the_release_artifact_it_came_from(): void
+    {
+        $runtime = $this->installation()->install($this->prepared);
+
+        $this->assertSame('opencode-linux-arm64.tar.gz', $runtime->asset);
+        $this->assertSame(hash('sha256', $this->archive), $runtime->archiveSha256);
+    }
+
+    public function test_an_installation_from_an_artifact_that_is_no_longer_approved_is_reported(): void
+    {
+        $this->installation()->install($this->prepared);
+
+        // The same version, a corrected digest: the executable in the
+        // container was installed from something that is no longer approved.
+        $this->approveRelease(['linux-arm64' => $this->releaseArchive('a-corrected-executable')]);
+
+        try {
+            $this->installation()->inspect($this->prepared);
+            $this->fail('An installation from an unapproved artifact must be reported.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('installation_not_approved', $e->type);
+            $this->assertStringContainsString('no longer the approved', $e->getMessage());
+        }
+
+        // Nothing was replaced, reinstalled or repaired.
+        $this->assertSame(
+            hash('sha256', 'the-executable'),
+            $this->containerFileAt('/opt/factory/bin/opencode')['sha256'],
+        );
+    }
+
+    public function test_an_installation_without_recorded_provenance_reports_the_limitation(): void
+    {
+        $this->installation()->install($this->prepared);
+
+        $path = $this->workspace->path.'/opencode/installation.json';
+        $manifest = json_decode((string) file_get_contents($path), true);
+        unset($manifest['asset'], $manifest['archive_sha256']);
+        file_put_contents($path, (string) json_encode($manifest));
+
+        $this->containerTransfers = [];
+
+        $runtime = $this->installation()->inspect($this->prepared);
+
+        $this->assertNull($runtime->asset);
+        $this->assertContains(
+            'its release artifact is not recorded, so provenance against the current approval could not be '
+                .'established — the installation predates artifact provenance and was left exactly as it is',
+            $runtime->verified,
+        );
+        $this->assertSame([], $this->transfers());
+    }
+
+    public function test_a_pinned_older_version_is_not_reconciled_against_the_current_approval(): void
+    {
+        $this->installation()->install($this->prepared);
+
+        $this->approveRelease(['linux-arm64' => $this->releaseArchive('a-newer-executable')], version: '2.8.0');
+
+        $runtime = $this->installation()->inspect($this->prepared);
+
+        $this->assertSame('2.7.0', $runtime->version);
+        $this->assertContains(
+            'it is pinned to OpenCode 2.7.0, so its artifact was not reconciled against the approval of 2.8.0',
+            $runtime->verified,
+        );
     }
 
     /*

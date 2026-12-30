@@ -37,6 +37,18 @@ final readonly class InstalledRuntime
         /** When it was installed, as an ISO-8601 string. */
         public string $installedAt,
         /**
+         * The release asset it was installed from, when the record says.
+         *
+         * Older records predate it. A missing value is reported as a
+         * limitation and never substituted with a guess: provenance that was
+         * not recorded cannot be reconstructed from what is in the container,
+         * because the extracted executable's digest says nothing about which
+         * archive it came out of.
+         */
+        public ?string $asset = null,
+        /** SHA-256 of the release archive it was installed from, when the record says. */
+        public ?string $archiveSha256 = null,
+        /**
          * What was verified, in the order it was verified.
          *
          * @var array<int, string>
@@ -58,6 +70,8 @@ final readonly class InstalledRuntime
             'path' => $this->path,
             'development_user' => $this->developmentUser,
             'installed_at' => $this->installedAt,
+            'asset' => $this->asset,
+            'archive_sha256' => $this->archiveSha256,
         ];
     }
 
@@ -73,6 +87,8 @@ final readonly class InstalledRuntime
             path: $this->path,
             developmentUser: $this->developmentUser,
             installedAt: $this->installedAt,
+            asset: $this->asset,
+            archiveSha256: $this->archiveSha256,
             verified: $verified,
             reused: true,
         );
