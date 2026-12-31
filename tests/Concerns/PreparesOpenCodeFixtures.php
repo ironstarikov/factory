@@ -43,6 +43,12 @@ trait PreparesOpenCodeFixtures
     /** Synthetic credential names this test put in the process environment. */
     private array $providedCredentials = [];
 
+    /** Every API request the transport made, as method, target and marker. */
+    private array $transportRequests = [];
+
+    /** Every subscription the transport opened. */
+    private array $transportStreams = [];
+
     /*
     |--------------------------------------------------------------------------
     | Configuration
@@ -107,6 +113,8 @@ trait PreparesOpenCodeFixtures
         }
 
         $this->providedCredentials = [];
+        $this->transportRequests = [];
+        $this->transportStreams = [];
     }
 
     /*
@@ -289,6 +297,12 @@ trait PreparesOpenCodeFixtures
             // SIGKILL, and a process table that cannot be read.
             'launch' => 'ok',
             'http' => 'ok',
+            // Scripted API answers, as "METHOD /path" or "/path" => status
+            // and body, for the transport's own tests.
+            'responses' => [],
+            // What a subscription emits, and for how many polls it stays open.
+            'streamFrames' => [],
+            'streamIterations' => 1,
             'terminate' => 'graceful',
             'hidepid' => 'no',
             'unreadable' => 0,
@@ -408,7 +422,8 @@ trait PreparesOpenCodeFixtures
             str_contains($script, 'launch=no_directory') => $this->answerLaunch($command),
             str_contains($script, 'alive=recycled') => $this->answerIdentity($command),
             str_contains($script, 'pids=%s') => $this->answerSweep($command),
-            str_contains($script, 'status=died') => $this->answerHttpProbe($command),
+            str_contains($script, 'hasbody=$5') => $this->answerTransportRequest($command),
+            str_contains($script, 'api --server "$server" GET "$target"') => $this->answerTransportStream($command),
             str_contains($script, 'outcome=already_gone') => $this->answerTermination($command),
             str_contains($script, 'probe=unavailable') => $this->answerServiceProbe(),
             // Ordered from the most specific marker to the least: several of
@@ -697,17 +712,45 @@ trait PreparesOpenCodeFixtures
         ?string $ticks = null,
         string $uid = '1000',
         bool $zombie = false,
+        string $variable = 'FACTORY_OPENCODE_SERVER',
     ): void {
         $this->fakeContainer();
 
         $this->fakeContainer['processes'][$pid] = [
+            'pid' => $pid,
             'argv0' => $argv0,
+            'variable' => $variable,
             'marker' => $marker,
             'port' => $port,
             'ticks' => $ticks ?? (string) ($this->fakeContainer['clock'] += 1000),
             'uid' => $uid,
             'zombie' => $zombie,
         ];
+    }
+
+    /** Where the pinned executable is installed inside a prepared container. */
+    private function installedExecutable(): string
+    {
+        return (string) config('factory.opencode.install_path');
+    }
+
+    /** Every API request the transport made in this test. */
+    protected function transportRequests(): array
+    {
+        return $this->transportRequests;
+    }
+
+    /** Every subscription the transport opened in this test. */
+    protected function transportStreams(): array
+    {
+        return $this->transportStreams;
+    }
+
+    /** Forget what the transport did, so a test can assert about what follows. */
+    protected function forgetTransportRecords(): void
+    {
+        $this->transportRequests = [];
+        $this->transportStreams = [];
     }
 
     /** The faked container's process table, as pid => facts. */
@@ -769,7 +812,6 @@ trait PreparesOpenCodeFixtures
         return Process::result(implode("\n", array_filter([
             'probe=ok',
             'boot='.$this->fakeContainer['boot'],
-            'client='.($this->fakeContainer['client'] ? 'curl' : 'native'),
             'logdir='.($this->fakeContainer['logdir'] ? 'yes' : 'no'),
             'checked='.($this->fakeContainer['procNet'] ? 'yes' : 'no'),
             'free='.($this->fakeContainer['procNet'] ? implode(',', $free) : ''),
@@ -791,7 +833,9 @@ trait PreparesOpenCodeFixtures
         $ticks = (string) ($this->fakeContainer['clock'] += 1000);
 
         $this->fakeContainer['processes'][$pid] = [
+            'pid' => $pid,
             'argv0' => (string) $bin,
+            'variable' => 'FACTORY_OPENCODE_SERVER',
             'marker' => $this->inlineEnvironment('FACTORY_OPENCODE_SERVER'),
             'port' => (int) $port,
             'ticks' => $ticks,
@@ -867,42 +911,198 @@ trait PreparesOpenCodeFixtures
         ])."\n");
     }
 
-    /** The one HTTP request the lifecycle makes, answered from the table. */
-    private function answerHttpProbe(array $command): mixed
+    /**
+     * One authenticated API request, answered from the simulated table.
+     *
+     * The shape it answers in is the pinned native client's own, measured
+     * against the real executable: the body on standard output, an exact
+     * "HTTP <code> <reason>" line on standard error for every response outside
+     * 2xx, nothing at all on standard error for one inside it, and an exit
+     * status that is zero for 2xx and one for everything else.
+     */
+    private function answerTransportRequest(array $command): mixed
     {
-        [, $port, , $pid] = array_pad($this->scriptArguments($command), 4, '');
+        [, $server, $method, $target] = array_pad($this->scriptArguments($command), 4, '');
 
-        $facts = $this->fakeContainer['processes'][(int) $pid] ?? null;
-        $head = "probe=ok\nclient=".($this->fakeContainer['client'] ? 'curl' : 'native')."\n";
+        $port = (int) substr((string) strrchr((string) $server, ':'), 1);
+        $path = (string) strtok((string) $target, '?');
+
+        $this->transportRequests[] = [
+            'method' => (string) $method,
+            'target' => (string) $target,
+            'path' => $path,
+            'server' => (string) $server,
+            'marker' => $this->inlineEnvironment('FACTORY_OPENCODE_TRANSPORT'),
+            'password' => $this->namedEnvironment('OPENCODE_SERVER_PASSWORD'),
+        ];
+
+        $facts = $this->processListeningOn($port);
+
+        // A route this test scripted explicitly wins over everything else.
+        $scripted = $this->fakeContainer['responses'][$method.' '.$path]
+            ?? $this->fakeContainer['responses'][$path]
+            ?? null;
+
+        if ($scripted !== null) {
+            return $this->nativeClientResult(
+                (int) ($scripted['status'] ?? 200),
+                (string) ($scripted['body'] ?? ''),
+            );
+        }
 
         if ($facts === null || $facts['zombie']) {
-            return Process::result($head."status=died\n");
+            return $this->nativeClientRefused();
         }
 
         return match ((string) $this->fakeContainer['http']) {
-            'unauthorised' => Process::result($head."status=unauthorised\ncode=401\n"),
-            'timeout' => Process::result($head."status=timeout\ncode=000\n"),
-            'unavailable' => Process::result("probe=unavailable\n"),
-            'wrong_pid' => Process::result($head."status=ok\ncode=200\nbody=".(string) json_encode([
+            'unauthorised' => $this->nativeClientRejectedThePassword(),
+            'timeout' => $this->nativeClientRefused(),
+            'unavailable' => Process::result(output: '', errorOutput: 'Error: No such container', exitCode: 1),
+            'wrong_pid' => $this->nativeClientResult(200, (string) json_encode([
                 'version' => $this->openCodeVersion(),
-                'pid' => (int) $pid + 1,
+                'pid' => (int) $facts['pid'] + 1,
                 'hostname' => 'container',
-            ])."\n"),
-            'wrong_version' => Process::result($head."status=ok\ncode=200\nbody=".(string) json_encode([
+            ])),
+            'wrong_version' => $this->nativeClientResult(200, (string) json_encode([
                 'version' => '2.6.0',
-                'pid' => (int) $pid,
+                'pid' => (int) $facts['pid'],
                 'hostname' => 'container',
-            ])."\n"),
-            'garbage' => Process::result($head."status=ok\ncode=200\nbody=not-json\n"),
-            default => Process::result($head."status=ok\ncode=200\nbody=".(string) json_encode([
+            ])),
+            'garbage' => $this->nativeClientResult(200, 'not-json'),
+            default => $this->nativeClientResult(200, (string) json_encode([
                 'version' => $this->openCodeVersion(),
-                'pid' => (int) $pid,
+                'pid' => (int) $facts['pid'],
                 'hostname' => 'container',
                 'urls' => ['http://127.0.0.1:'.$port],
                 'capabilities' => ['persistentPty' => true],
-            ])."\n"),
+            ])),
         };
     }
+
+    /**
+     * One subscription, answered as a running transport process.
+     *
+     * The process is registered in the simulated table carrying the transport
+     * marker, which is what makes "closing a stream terminates its own client
+     * and nothing else" a thing a test can assert rather than hope for.
+     */
+    private function answerTransportStream(array $command): mixed
+    {
+        [, $server, $target] = array_pad($this->scriptArguments($command), 3, '');
+
+        $pid = (int) $this->fakeContainer['nextPid']++;
+
+        $this->fakeContainer['processes'][$pid] = [
+            'pid' => $pid,
+            'argv0' => $this->installedExecutable(),
+            'variable' => 'FACTORY_OPENCODE_TRANSPORT',
+            'marker' => $this->inlineEnvironment('FACTORY_OPENCODE_TRANSPORT'),
+            'port' => (int) substr((string) strrchr((string) $server, ':'), 1),
+            'ticks' => (string) ($this->fakeContainer['clock'] += 1000),
+            'uid' => (string) $this->fakeContainer['uid'],
+            'zombie' => false,
+        ];
+
+        $this->transportStreams[] = [
+            'target' => (string) $target,
+            'pid' => $pid,
+            'marker' => $this->inlineEnvironment('FACTORY_OPENCODE_TRANSPORT'),
+            'password' => $this->namedEnvironment('OPENCODE_SERVER_PASSWORD'),
+        ];
+
+        $description = Process::describe()->runsFor(iterations: $this->fakeContainer['streamIterations']);
+
+        foreach ($this->fakeContainer['streamFrames'] as $frame) {
+            $description->output($frame);
+        }
+
+        return $description->exitCode(0);
+    }
+
+    /** What the native client prints for one response. */
+    private function nativeClientResult(int $status, string $body): mixed
+    {
+        if ($status >= 200 && $status < 300) {
+            // Measured: no code at all is printed for a successful response.
+            return Process::result(output: $body, errorOutput: '', exitCode: 0);
+        }
+
+        return Process::result(
+            output: $body,
+            errorOutput: sprintf("HTTP %d %s\n", $status, self::REASONS[$status] ?? 'Status'),
+            exitCode: 1,
+        );
+    }
+
+    /** What the native client prints when the server refuses its password. */
+    private function nativeClientRejectedThePassword(): mixed
+    {
+        return Process::result(
+            output: '',
+            // Prose and a stack trace, which is all the client gives: no status
+            // line, because the refusal happens during its own handshake.
+            errorOutput: "Error: Server at http://127.0.0.1:4321 rejected the password\n"
+                ."    at cli.server-connection.resolve (/\$bunfs/root/chunk-bzpa7az8.js:2:1143)\n",
+            exitCode: 1,
+        );
+    }
+
+    /** What the native client prints when nothing is listening. */
+    private function nativeClientRefused(): mixed
+    {
+        return Process::result(
+            output: '',
+            errorOutput: "Error: Could not reach server at http://127.0.0.1:4321: ECONNREFUSED: Unable to connect.\n",
+            exitCode: 1,
+        );
+    }
+
+    /** The process in the simulated table listening on one port, if any. */
+    private function processListeningOn(int $port): ?array
+    {
+        foreach ($this->fakeContainer['processes'] as $pid => $facts) {
+            if ((int) $facts['port'] === $port && ($facts['variable'] ?? '') === 'FACTORY_OPENCODE_SERVER') {
+                return ['pid' => $pid, ...$facts];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The value of a variable delivered by name, read the way Docker would:
+     * from this process's own environment.
+     */
+    private function namedEnvironment(string $name): ?string
+    {
+        $named = false;
+
+        foreach ($this->lastExec as $index => $argument) {
+            if ($argument === '--env' && ($this->lastExec[$index + 1] ?? '') === $name) {
+                $named = true;
+            }
+        }
+
+        if (! $named) {
+            return null;
+        }
+
+        $value = getenv($name);
+
+        return is_string($value) && $value !== '' ? $value : '';
+    }
+
+    /** Reason phrases the native client prints alongside a status code. */
+    private const REASONS = [
+        400 => 'Bad Request',
+        401 => 'Unauthorized',
+        403 => 'Forbidden',
+        404 => 'Not Found',
+        409 => 'Conflict',
+        429 => 'Too Many Requests',
+        500 => 'Internal Server Error',
+        503 => 'Service Unavailable',
+    ];
 
     /** Terminate one positively identified process. */
     private function answerTermination(array $command): mixed

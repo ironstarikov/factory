@@ -372,6 +372,48 @@ return [
 
         /*
         |----------------------------------------------------------------------
+        | The API transport
+        |----------------------------------------------------------------------
+        |
+        | Communication with an already-running Factory-owned server, through
+        | "docker exec" into the workspace's own container and container-local
+        | loopback. The HTTP client is the pinned OpenCode executable itself,
+        | because it is the only one guaranteed to be in a repository's own
+        | image: of the prepared containers on the development host, one had
+        | curl, two were Alpine with busybox wget and no curl, and one was
+        | Debian slim with none of the three.
+        |
+        | None of this is configurable per repository or per request. A
+        | repository cannot choose how long a request may take, how long a
+        | stream may stay silent, or how its own server is addressed.
+        |
+        */
+        'transport' => [
+            /*
+            | Timeouts, in seconds.
+            |
+            | A request deadline bounds one "docker exec": the native client
+            | costs about 100 ms warm inside the container on top of Docker's
+            | own ~250 ms per exec, and makes two HTTP requests rather than one
+            | because it insists on a version handshake before each call. The
+            | default is a ceiling for an API call, not a budget for model work.
+            |
+            | The stream idle timeout is how long a subscription may produce no
+            | byte *at all* before it is declared gone. The native feed emits
+            | heartbeat comments, so silence is evidence rather than ambiguity;
+            | it must still be comfortably longer than the heartbeat interval.
+            |
+            | The stream shutdown grace period is how long a transport client
+            | inside the container is given on SIGTERM before SIGKILL follows.
+            | It applies to the client, never to the server.
+            */
+            'request_timeout' => env('FACTORY_OPENCODE_REQUEST_TIMEOUT', 60),
+            'stream_idle_timeout' => env('FACTORY_OPENCODE_STREAM_IDLE_TIMEOUT', 120),
+            'stream_shutdown_timeout' => env('FACTORY_OPENCODE_STREAM_SHUTDOWN_TIMEOUT', 10),
+        ],
+
+        /*
+        |----------------------------------------------------------------------
         | Dedicated engineering credentials
         |----------------------------------------------------------------------
         |

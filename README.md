@@ -23,6 +23,7 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 runtime distribution | **Implemented** |
 | OpenCode 2 configuration and credentials | **Implemented** |
 | OpenCode 2 server process lifecycle | **Implemented** |
+| OpenCode 2 API transport | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -1419,13 +1420,31 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Identify a server by four facts together — the pinned executable as `argv[0]`, the development user's uid, the recorded start time, and the launch marker in the process environment — and re-establish all four inside the container in the same command that signals it.
 - Reuse `WorkspaceLock` so a server lifecycle cannot interleave with installation or configuration, allow only one Factory-owned server per workspace, and keep the lifecycle safe when the owning Factory process crashes and its filesystem lock is released — the ownership record refuses the next start, not the lock.
 - Refuse a start over a running, interrupted, orphaned or uncertain claim, never round an unreadable process table down to "stopped", and never reclaim, adopt, restart or redispatch an orphan: there is no scanner, no scheduler and no automatic recovery.
-- Verify startup with the minimum HTTP probe a lifecycle needs — `GET /api/info`, never `GET /api/model/default`, which discloses the resolved provider API key — through `curl` where the image has it and the pinned executable addressed with `--server` where it does not, rejecting authentication failures, startup failures and mismatched process identities.
+- Verify startup with the minimum HTTP probe a lifecycle needs — `GET /api/info`, never `GET /api/model/default`, which discloses the resolved provider API key — made through the Factory's one authenticated transport rather than a second HTTP client of its own, rejecting authentication failures, startup failures and mismatched process identities.
 - Report a *started* server and say plainly that it is not an engineering-ready one: provider resolution, the effective runtime configuration and model reachability are asserted nowhere in this milestone.
 - Terminate the specific owned process inside the container with bounded graceful termination and forced termination of the verified process if necessary, positively establish its absence, sweep the container for anything else carrying the launch marker, and remove the ownership record only then — retaining it and reporting the uncertainty when termination cannot be confirmed.
 - Preserve native session state, the data directory, the installed configuration, the executable and the container across every shutdown and restart, and signal nothing the Factory has not identified.
 - Attempt bounded cleanup after an ordinary startup failure, retain enough to identify the process by hand when cleanup cannot be confirmed, detect interrupted lifecycles without recovering from them, and leave a Factory Request's status, qualification result and preparation record untouched whatever happens.
 - Provide one minimal administrative command, `factory:opencode:server`, defaulting to reporting and accepting no port, password, container, host path, provider, model or credential.
 - Verify all of the above with automated tests that need no Docker, no OpenCode binary and no paid AI services, against a simulated container process table, and exercise the real pinned executable in two real prepared containers with synthetic credentials only.
+
+**Done — OpenCode 2 API transport:**
+
+- Communicate with an already-running Factory-owned server through `docker exec` into the workspace's own container and container-local loopback, publishing no port, introducing no networking service, installing nothing and changing no repository Dev Container definition.
+- Settle the HTTP client on evidence rather than preference: survey what prepared containers actually ship (one of four had `curl`; one had neither `curl`, `wget` nor `nc`), measure the pinned native `opencode api` client against a real server and against a controlled HTTP server that answers any status on demand, and report what it does and does not provide.
+- Use that pinned executable as the Factory's **only** HTTP client — present by construction, digest-verified, version-pinned — always addressed with `--server`, which is what keeps a CLI invocation from registering the persistent background service that is its documented default.
+- Support authenticated requests, every HTTP method the API uses, query parameters encoded by the transport, JSON request bodies delivered on standard input so they appear in no host argument list, response bodies, bounded request deadlines and sanitised transport errors.
+- Report the exact status of every response outside 2xx, and report a successful one as *successful with no observed status* rather than as a fabricated 200, because the native client emits no code for 2xx at all and inventing one is how a transport starts lying quietly.
+- Recognise authentication rejection structurally — a non-zero exit with no status line, against a server just proved running — rather than depending on upstream prose, whose accompanying stack trace differs between the glibc and musl builds of one release.
+- Consolidate the startup HTTP probe onto the same transport, so the Factory has one authenticated client rather than two that can drift, and drop the curl-or-native fallback entirely.
+- Retain the ephemeral server password in memory for the owning invocation only, inside a connection handle bound to one workspace, container, kernel boot, port, launch marker, process id and process start time — refusing serialisation in every form PHP offers, showing nothing in any diagnostic, and never recovering credentials or adopting an orphaned server.
+- Refuse a stale connection handle for requests, for subscriptions and for `stop()`, so a handle left over from a replaced server can neither address nor terminate its successor.
+- Correct the startup prerequisite validation race by verifying the installed runtime, the installed configuration and the invocation's credential selection *under* workspace coordination rather than before it.
+- Consume native SSE incrementally, handling arbitrary chunk boundaries, heartbeats, cancellation, disconnection, idle timeouts and transport subprocess failures, and never yielding an incomplete frame.
+- Terminate a stream's own transport subprocess inside the container on close — because killing a `docker exec` demonstrably does not stop what it started — identified by a marker variable distinct from the server lifecycle's, so a transport sweep cannot reach the server those streams were reading from, and without stopping the server, interrupting a session or implying that engineering work was cancelled.
+- Log no request body, no response body and no event data by default, since the native configuration routes resolve the engineering provider API keys into their responses, and introduce no automatic HTTP retries of any kind.
+- Provide one minimal administrative command, `factory:opencode:api`, which owns a whole invocation — start, address, stop — and accepts no port, password, container, host path, provider, credential or request header.
+- Verify all of the above with automated tests that need no Docker and no OpenCode binary, against a fixture that answers in the real client's measured shape, and exercise the real pinned executable against two real prepared containers — one of them without `curl` — with synthetic credentials only.
 
 **Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `prepared`. A qualified request acquires a complete development environment and stops there; nothing reads the source, writes a file, runs a development command, publishes a branch or opens a pull request on a request's behalf.
 
@@ -3571,9 +3590,9 @@ credential was supplied, no model was invoked, and no AI expenditure occurred.
 - There is no automatic installation repair and no automatic retry of anything.
 - Installation is not part of the request pipeline: it is an administrative
   command, and no Factory Request installs a runtime by becoming `prepared`.
-- Everything after configuration — sessions, the server, the HTTP transport,
-  event collection, engineering invocation, token accounting and publishing — is
-  not implemented. Configuration and credentials are the [next
+- Everything after configuration — sessions, event interpretation, engineering
+  invocation, token accounting and publishing — is not implemented.
+  Configuration and credentials are the [next
   chapter](#engineering-runtime-configuration-and-credentials--opencode-2).
 
 ## Engineering runtime configuration and credentials — OpenCode 2
@@ -4282,6 +4301,35 @@ supervisor, no restart policy, no reconciliation job and no database table.
 | `App\OpenCode\RunningServer` | A server established as running — and explicitly *not* established as engineering-ready. |
 | `App\OpenCode\ServerStatus` | What a workspace's lifecycle is: absent, running, interrupted, orphaned or uncertain. |
 | `App\OpenCode\ServerShutdown` | A termination that was positively established, and what it deliberately left alone. |
+| `App\OpenCode\ServerConnection` | The authenticated handle one start returns: the invocation's password, bound to one specific launched process. |
+| `App\OpenCode\ContainerProcesses` | Reading and signalling processes inside a container, shared with the API transport. |
+
+A start now returns an **`App\OpenCode\ServerConnection`** alongside the
+running server. The previous revision of this chapter dropped the server
+password the moment a server was verified, which made a started server
+un-addressable; addressing it is the [API transport
+chapter's](#engineering-runtime-api-transport--opencode-2) subject, and that
+chapter explains what bounds the retention.
+
+Two things about the start sequence changed with it, and both are corrections
+rather than additions:
+
+- **Every launch prerequisite is now verified under the workspace lock.** The
+  installed runtime, the installed configuration and the invocation's
+  credential selection used to be checked *before* the lock was taken, which
+  left a window in which another process could install a different runtime,
+  reinstall a different configuration, or change the credential selection those
+  checks had just approved — and the server would then launch against
+  prerequisites that had been verified and were no longer true. Only the
+  container confirmation and a first claim read happen outside the lock now,
+  and both are re-done inside it.
+- **A stop may be handed the connection** of the server the caller means. A
+  handle that does not describe the workspace's current server is refused
+  rather than honoured, which is what stops a handle left over from a replaced
+  server from terminating its successor; the workspace is the same, the
+  container is the same, and the record looks exactly as healthy as it did
+  before. A stop with no connection is an operator saying "stop whatever this
+  workspace records", which is a different and deliberate request.
 
 ### A started server is not an engineering-ready server
 
@@ -4609,9 +4657,10 @@ machine-readable `type`. Nothing is retried, repaired, reclaimed or restarted.
 | `server_ownership_unresolved` | An interrupted or uncertain claim; a start would be starting a second server over a possible live one. |
 | `server_start_failed` | The process did not start, or started unidentifiably. |
 | `server_not_ready` | The process started and the endpoint never answered. |
-| `server_authentication_rejected` | The endpoint answered 401 to the password it was started with. |
+| `server_authentication_rejected` | The endpoint rejected the password it was started with. |
 | `server_identity_mismatch` | What is at that PID, or what answered on that port, is not what was launched. |
-| `server_probe_unavailable` | The probe could not run inside the container. |
+| `server_probe_unavailable` | The startup probe could not be made at all — the container could not run the command. |
+| `stale_connection` | A connection handle was used, or offered to a stop, after the server it was opened against was replaced. |
 | `server_not_running` | There is no server to stop. |
 | `server_termination_unconfirmed` | Termination could not be established; the record was retained. |
 | `server_cleanup_unconfirmed` | A start failed and what it left behind could not be confirmed terminated; the record was retained with everything needed to identify it by hand. |
@@ -4632,9 +4681,6 @@ for a human.
   configuration resolved, that any provider resolved, or that any model can be
   reached. That is 5.1.3d's, and the study measured the Factory's own provider
   appearing 1.4–8.2 s after the endpoint first answered.
-- **No HTTP transport exists yet.** One route, `GET /api/info`, is reachable,
-  and only during startup verification. Sessions, prompts, events and SSE are
-  5.1.3c's.
 - **Termination was only exercised on an idle server.** Termination during a
   long tool call, with `shell` tool calls marked `background` or `persistent`,
   or with a persistent PTY (which has an explicit `handoff` operation implying
@@ -4645,9 +4691,6 @@ for a human.
   `SIGTERM`.** The real server stopped on `SIGTERM` every time; the `SIGKILL`
   escalation and the unconfirmed-termination path are covered by regression
   tests only.
-- **The fallback probe matches upstream prose** to recognise a rejected
-  password. It is the only place in the component that reads what a subprocess
-  said; the executable is pinned, so the message is pinned with it.
 - **Native state preservation was established at the filesystem level** — the
   same database file, same inode, all tables intact across a restart. That
   sessions *continue* across a restart is the study's finding, not this
@@ -4664,6 +4707,334 @@ for a human.
   running as the development user, including repository-controlled code. The
   container is the containment boundary, and
   `php artisan factory:workspace:release` is the only guaranteed one.
+
+## Engineering runtime API transport — OpenCode 2
+
+**Implemented.** This chapter describes how the Factory talks to a running
+Factory-owned OpenCode server: the transport mechanism, the evidence behind
+choosing it, authenticated requests, native SSE streaming, and what a
+connection handle is allowed to be. It assumes the [server lifecycle
+chapter](#engineering-runtime-server-lifecycle--opencode-2).
+
+It stops at transport. Nothing here creates a session, submits a prompt,
+interprets an event, establishes runtime readiness, accounts for cost or
+publishes anything.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\OpenCodeTransport` | Authenticated requests and subscriptions against one connected server. |
+| `App\OpenCode\ServerConnection` | The invocation-scoped password, bound to one specific launched process. |
+| `App\OpenCode\OpenCodeResponse` | One answer: the status that was observed, the body, and nothing invented. |
+| `App\OpenCode\OpenCodeStream` | One open SSE response, framed, cancellable, and owning its container-side client. |
+| `App\OpenCode\ServerSentEvent` | One frame off the wire, uninterpreted. |
+| `App\OpenCode\StreamClosure` | What closing a stream actually established. |
+| `App\OpenCode\ContainerProcesses` | Reading and signalling container processes, shared with the server lifecycle. |
+
+### The transport decision
+
+Requests reach the server through **`docker exec` into the workspace's own
+container, addressing `127.0.0.1` inside it, with the pinned OpenCode
+executable as the HTTP client**. No port is published, no networking service is
+introduced, no bridge address is used, nothing is installed, and no repository
+Dev Container definition is changed.
+
+The container side of that was settled by the feasibility study: on Docker
+Desktop for macOS the container bridge IP is unroutable from the host (`curl`
+timed out at 6 s), while container-execution transport worked on every host
+platform, streamed SSE correctly, published nothing, and let two workspaces
+bind the same port without conflict.
+
+What this milestone had to settle is the **client**, and the starting point is
+that there is no HTTP client a development container is guaranteed to have. A
+development container is built from the repository's own image, and the Factory
+does not get to impose dependencies on it. Surveyed on the development host:
+
+| Prepared container | `curl` | `wget` | `nc` | `python3` | `perl` | `bash` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Debian 12 devcontainer base | yes | yes | yes | yes | yes | yes |
+| Alpine (busybox) × 2 | **no** | yes | yes | no | no | no |
+| Debian slim | **no** | **no** | **no** | no | yes | yes |
+
+So the choice is between the one executable the Factory itself installs —
+digest-verified, version-pinned, root-owned in `/opt/factory/bin`, present by
+construction — and shipping a second binary of its own. The second would mean a
+new third-party supply chain, new pinned digests per architecture and libc, and
+a new artifact in every container, for a component whose entire design is about
+pinned provenance and credential isolation. The native client was measured
+first.
+
+#### What `opencode api --server <url>` actually does
+
+Measured against the real pinned 2.7.0 executable, against a real server, and
+against a controlled HTTP server that could answer any status on demand.
+
+| Capability | Result |
+| --- | --- |
+| HTTP methods | **Yes.** `GET`, `POST`, `DELETE` and the rest, as the first positional argument. |
+| Path and query parameters | **Yes.** Inline in the path, and through `--param key=value`. |
+| JSON request bodies | **Yes**, through `-d`. **No** `-d @file` support: `@/path` is sent as the literal string and the server answers 400. |
+| Request headers | **Yes**, through `-H name:value`. |
+| Response bodies | **Yes**, on standard output, for successful *and* failed responses. |
+| Status codes **outside** 2xx | **Yes, exactly.** `HTTP <code> <reason>` on standard error, and exit 1. Confirmed for 400, 401, 403, 404, 429 and 500 against the code the server actually sent. |
+| Status codes **inside** 2xx | **No. Nothing at all.** 200, 201 and 204 are indistinguishable: exit 0, no code, empty standard error. `--print-logs --log-level all` prints no code either. |
+| Authentication failure | **Not as a status.** A wrong password is refused during the client's own handshake and reported as an English sentence plus a Bun stack trace whose chunk names differ between the glibc and musl builds of one release. |
+| Requests per call | **Two.** Every call makes an unsolicited `GET /api/info` version handshake before the actual request. |
+| Incremental SSE | **Yes.** Real chunks, with heartbeats: 143 bytes at t=2 s, 586 at t=4 s on a stream triggered mid-flight. |
+| Per-call latency | ~100–130 ms warm inside the container, against ~10 ms for `curl`, on top of Docker's own ~250 ms per exec. |
+| Secrets in `argv` | **None.** The password is read from `OPENCODE_SERVER_PASSWORD` in the client's environment. |
+| Stray daemons | **None, with `--server`.** Without it, an `opencode` invocation registers a persistent background service on a random port holding whatever credentials were in that environment — the documented default. |
+
+**The decision: the pinned native client, as the Factory's only HTTP client.**
+It satisfies every transport requirement with one documented gap, and the gap
+is handled by refusing to paper over it rather than by adding a binary.
+
+#### The gap, and what is done about it
+
+A successful response arrives as `successful: true` with a **null** status, and
+`statusDescription()` says so in as many words. It is never reported as 200.
+
+Against OpenCode 2.7.0 that costs nothing — every successful route measured
+answered 200 (`/api/info`, `/api/agent`, `/api/command`, `/api/config`,
+`/api/config/shell`, `/api/provider`, `/api/model`, `/api/model/default`,
+`/api/session`, `POST /api/session`, `/api/skill`, `/api/vcs`,
+`/api/experimental/job`) — but "the pinned server happens to only ever say 200"
+is a fact about the server, not a status report. Conflating them is how a
+transport starts lying quietly, and this one is held to the same rule the
+server lifecycle is: absence is established, never inferred.
+
+Authentication failure is recognised **structurally**: the client exits
+non-zero, prints no `HTTP <code>` line at all, and the server it was pointed at
+is one the Factory has just proved is running. The upstream sentence is matched
+as corroboration, not as the test. A 401 that comes from a route rather than
+from the handshake is reported as the status it is.
+
+The hidden second request is accepted and stated. It doubles the traffic of
+every call and couples every call to a version handshake the Factory does not
+control; nothing here can suppress it.
+
+### Connection ownership
+
+The ephemeral server password is retained **in memory, inside a
+`ServerConnection`, for the lifetime of the invocation that generated it** —
+and everything else about the class exists to bound what that costs.
+
+- **It is bound to one server, not one workspace.** A handle names the
+  workspace, the container, the kernel boot, the port, the launch marker, the
+  process id and the process start time in clock ticks, and all of them are
+  compared against the workspace's own ownership record before it is used. A
+  retained password plus a reused port is otherwise all it takes to address —
+  or stop — the server that replaced the one a handle was opened against.
+- **It is never written down.** `describe()` does not show the password,
+  `__debugInfo()` does not show it, and `serialize()`, `json_encode()` and
+  `__sleep()` **throw**. A connection in a queued job payload, a cache entry, a
+  session or a failed-job record is a category error, and the class refuses to
+  make it possible.
+- **It is not recovered and not adopted.** A handle whose server is gone is
+  refused; there is no reconnection, no re-pointing and no credential recovery
+  of any kind.
+- **It carries no provider credential.** A transport command delivers the
+  server password and nothing else. The server already holds the keys it needs,
+  in its own process, for as long as it runs; copying them into every
+  short-lived client beside it would widen a credential's exposure for nothing.
+  The isolated `HOME` and XDG locations *are* still delivered, because the
+  native client reads them and one started without them would read the
+  development user's real home.
+
+### Requests
+
+```php
+$response = $transport->request(
+    $prepared,
+    $running->connection,
+    'POST',
+    '/api/session',
+    query: ['directory' => '/workspaces/repository'],
+    body: ['title' => 'a factory session'],
+);
+```
+
+- The path must be a plain absolute path under `/api` with no query string, no
+  host and no control characters. Query parameters are given as parameters and
+  encoded here, so no caller can place a second query string, an anchor or a
+  newline into the target.
+- Bodies are given as arrays and encoded here, then **written to the command's
+  standard input** and assembled inside the container — so a prompt or a
+  repository fragment appears in no host process argument list.
+- Every request is bounded by `FACTORY_OPENCODE_REQUEST_TIMEOUT` (60 s). A
+  client that overruns it is terminated *inside the container* before the
+  failure is reported, because killing a `docker exec` does not stop what it
+  started.
+- **There are no retries, of any kind, ever.** A retried `POST` against a
+  session API is a duplicated instruction.
+
+### Streaming
+
+```php
+$stream = $transport->stream($prepared, $running->connection, '/api/event');
+
+foreach ($stream->events() as $event) {
+    // $event->data is the exact bytes between "data: " and the blank line.
+}
+
+$stream->close();
+```
+
+A stream is **two processes**, and almost everything about it follows from
+that. The host-side `docker exec` client is what the generator reads from; the
+in-container `opencode api` process is what holds the HTTP connection. The two
+come apart in the worst way, and this was measured rather than assumed:
+
+```
+in-container api processes while streaming:
+ 1012 /opt/factory/bin/opencode api --server http://127.0.0.1:4321 GET /api/event
+host exec pid=50304; killing it
+after killing the host client:
+ 1012 /opt/factory/bin/opencode api --server http://127.0.0.1:4321 GET /api/event
+```
+
+So closing a stream terminates a process **inside** the container, identified
+by that stream's own marker, and establishes that nothing carrying it remains.
+The marker variable is `FACTORY_OPENCODE_TRANSPORT`, deliberately a different
+name from the server lifecycle's `FACTORY_OPENCODE_SERVER`: "terminate
+everything carrying this stream's marker" must not be able to reach the server
+those streams were reading from, and the name is the only thing standing
+between those two outcomes.
+
+What closing a stream must *not* do is the other half, and it is stated in the
+failure messages as well as here: **it does not stop the server, interrupt a
+session, or cancel any engineering work.** A consumer that has seen enough is
+making a statement about its subscription.
+
+Framing is handled by the transport because framing is a transport concern. A
+read returns whatever bytes have arrived, so a chunk boundary may fall
+anywhere — mid-field, mid-JSON, between the two newlines that end a frame.
+Bytes are buffered and only complete frames are yielded, and an incomplete
+trailing frame is never yielded at all. Heartbeats arrive as frames rather than
+being swallowed, because "the stream is quiet" and "the stream is gone" are
+different facts and only one of them is a disconnection.
+
+A stream ends in one of three ways, and reports which:
+
+| Ending | Reported as |
+| --- | --- |
+| The consumer stopped reading | `close()` → `StreamClosure`, `disconnected: false` |
+| The far end went away | the generator returns, `disconnected()` is true, nothing is raised |
+| Nothing arrived at all for `FACTORY_OPENCODE_STREAM_IDLE_TIMEOUT` (120 s) | `stream_timed_out`, after the container-side client is terminated |
+
+Nothing here interprets an event. There is no event taxonomy, no payload
+schema, no durable-sequence handling, no session correlation and no
+persistence.
+
+### Sensitive data
+
+- **No request or response body is ever logged.** `OpenCodeResponse::describe()`
+  reports a length and a SHA-256 digest and never a fragment of content; the
+  administrative command prints the same and says why.
+- **`GET /api/config` resolves the provider API key into its response.** That
+  is not a hypothetical: in the container experiment the body was 5 040 bytes
+  and contained the synthetic engineering canary verbatim. A transport that
+  logged bodies by default would publish engineering credentials into the
+  Factory's logs the first time anything read the effective configuration.
+- **No event data is logged either.** Engineering events quote repository
+  content, tool output and model responses; `ServerSentEvent::describe()`
+  reports a type, an id and a byte count.
+- **Every secret still travels by name.** `docker exec --env NAME` takes the
+  value from the Docker client's own environment; `--env NAME=value` would put
+  it in the host process table, and nothing secret is ever delivered that way.
+
+### Configuration
+
+```php
+'transport' => [
+    'request_timeout' => env('FACTORY_OPENCODE_REQUEST_TIMEOUT', 60),
+    'stream_idle_timeout' => env('FACTORY_OPENCODE_STREAM_IDLE_TIMEOUT', 120),
+    'stream_shutdown_timeout' => env('FACTORY_OPENCODE_STREAM_SHUTDOWN_TIMEOUT', 10),
+],
+```
+
+None of it is configurable per repository or per request. A repository cannot
+choose how long a request may take, how long a stream may stay silent, or how
+its own server is addressed.
+
+### Failures
+
+| `type` | Meaning |
+| --- | --- |
+| `stale_connection` | The handle does not describe this workspace's current server. Nothing was requested, signalled or stopped. |
+| `connection_not_established` | A connection was asked for against a launch with no process identity. |
+| `connection_not_serialisable` | Something tried to serialise a handle holding the password. |
+| `invalid_transport_request` | The method, path, query parameter or body was refused before anything was sent. |
+| `transport_authentication_rejected` | The server refused this invocation's password. |
+| `transport_unreachable` | Nothing answered on the endpoint, or the client exited without reporting a status. |
+| `transport_timed_out` | The request overran its deadline; the message says whether its container-side client was confirmed terminated. |
+| `transport_unavailable` | The command could not be run in the container at all — which is not a server that has stopped. |
+| `stream_timed_out` | A subscription produced no byte at all for the idle interval, heartbeats included. |
+
+### Administrative command
+
+```bash
+php artisan factory:opencode:api <request> [path] [--method=] [--body=file] [--stream] [--frames=] [--keep]
+```
+
+It starts a private server, addresses it, and stops it — **one whole
+invocation, which is the point**: the password is generated when the server
+starts and is gone when the process exits, so there is no "connect to the
+server I started earlier" verb here and there could not be one. It accepts no
+port, password, container ID, host path, provider, credential or request
+header, and a request body is read from a file rather than an argument, because
+a prompt on a command line is a prompt in the host process table.
+
+### What the containers actually did
+
+Verified against the real pinned 2.7.0 executable in **two real prepared
+containers** on linux/arm64, built from their own repository Dev Container
+definitions, with synthetic credentials only. No provider was contacted, no
+model was invoked and nothing was spent.
+
+| Demonstrated | Evidence |
+| --- | --- |
+| Authenticated requests | `GET /api/info` answered in 169–242 ms and reported the process the Factory launched. |
+| Accurate status reporting | 404 for two unknown routes and a `DELETE`, 403 for `/api/experimental/machine`, 400 for a malformed body — each the exact code with its reason phrase and the server's own error body. |
+| No invented status | A successful response reported `2xx (the native client reports no code for a successful response)`. |
+| Methods, query and bodies | `POST /api/session` with a JSON body created a session; `?limit=1` returned exactly one; `GET /api/session/{id}` round-tripped the title. |
+| Authentication rejection | A handle identical in every respect but the password was refused as `transport_authentication_rejected`, and the correct password worked immediately afterwards. |
+| Incremental SSE | Frames at 166 ms, 640 ms and 640 ms after subscribing, including a `session.created` for a session created *mid-stream* and a native heartbeat. |
+| Timeout handling | `GET /api/event` as a bounded request was cut at 3 s (4 492 ms wall), reported `transport_timed_out`, and its container-side client was confirmed terminated. |
+| Disconnection handling | The server was stopped underneath two open subscriptions; the reading stream ended as a disconnection without raising, reported itself closed, and still confirmed its client gone. |
+| Cancellation without stopping the server | Closing a subscription terminated in-container process 1964 and left the server as the same running PID, still answering, with every session intact. |
+| Two workspace servers | Two containers, two ports, each answering with its own PID and hostname; `docker port` printed nothing for either. |
+| A container without curl | Workspace B was Alpine/musl with `wget` and `nc` and **no curl**; every request and the `POST` with a JSON body worked there identically. |
+| Stale handle rejection | A handle to a stopped server, a handle to its replacement (PID 2584/port 4359 → PID 3095/port 4302) and a handle from the other workspace were each refused, for requests, for subscriptions and for `stop()`. |
+| No credential disclosure | Neither the password nor the engineering canary appeared in any host Docker argument list or in any `/proc/*/cmdline` in the container; a transport client's own environment held **0** engineering credentials while the server process held 1. |
+| Native state untouched | A new server with a new password read a session the previous server created. |
+
+### Remaining limitations
+
+- **A 2xx status is never reported.** The native client does not emit one, and
+  this does not invent one. A caller that genuinely has to tell 200 from 201
+  cannot get that from this transport.
+- **Authentication failure is not a status code.** It is classified
+  structurally and corroborated by upstream prose. The executable is pinned, so
+  the prose is pinned with it, but a future release could change the shape of
+  this without changing a status code, because there is no status code.
+- **Every call costs two HTTP requests** and a 268 MB process spawn, ~100–130 ms
+  warm plus Docker's own ~250 ms per exec. That is the price of the only client
+  guaranteed to be present.
+- **Response headers are unavailable.** The native client prints no headers, so
+  nothing can be read from them — `Retry-After` under genuine rate limiting
+  included.
+- **Streaming is polled.** The host-side handle is read on a 50 ms interval
+  rather than selected on; frames arrive within that of the socket.
+- **Only one concurrent subscription per invocation was exercised end to end.**
+  Two open subscriptions were exercised across a server shutdown, but many
+  concurrent streams under load were not.
+- **Stream closure during a long tool call is unverified**, as it is for the
+  server lifecycle. A transport client that ignores `SIGTERM` was never
+  exercised against a real process; the `SIGKILL` escalation is covered by
+  regression tests only.
+- **`linux/amd64` remains unexercised**, here as in every preceding chapter.
+- **Nothing establishes readiness.** A server that answers `/api/info` may
+  still have no providers resolved. That remains 5.1.3d's.
 
 ## Developing the Factory itself
 

@@ -21,17 +21,26 @@ namespace App\OpenCode;
  * hard-coded false here rather than left out, because an absent field reads as
  * an oversight and a false one reads as a boundary.
  *
- * Nothing here is a secret. The server password is generated for one
- * invocation, delivered to the process by name, used by the verification probe
- * and then dropped; it is deliberately not a property of this object, which
- * means a started server cannot be re-probed over HTTP later and the only
- * operations left on it are the process-level ones a lifecycle needs.
+ * Nothing here is a secret, and the one thing that *holds* a secret says so
+ * about itself. The server password is generated for one invocation and lives
+ * in the ServerConnection below, which cannot be serialised, shows nothing in
+ * any diagnostic, and refuses to address or stop any server but the exact one
+ * it was opened against. Everything else here is safe to print.
  */
 final readonly class RunningServer
 {
     public function __construct(
         /** The durable, non-secret claim on this process. */
         public ServerOwnership $ownership,
+        /**
+         * The authenticated handle on this server, for this invocation.
+         *
+         * Valid for as long as the invocation that started the server, and
+         * bound to that server specifically: a handle left over from a server
+         * that has been stopped and replaced is refused rather than
+         * re-pointed.
+         */
+        public ServerConnection $connection,
         /** The version the server itself reported over its own endpoint. */
         public string $version,
         /** The hostname the server itself reported, which is the container's. */

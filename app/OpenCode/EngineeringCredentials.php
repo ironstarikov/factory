@@ -35,6 +35,21 @@ final readonly class EngineeringCredentials
     ) {}
 
     /**
+     * No credentials at all.
+     *
+     * For operations that talk to an already-running server rather than
+     * starting one. An API request authenticates with the invocation's server
+     * password and needs no provider key whatever, so delivering one would
+     * widen a credential's exposure to every short-lived transport process for
+     * no reason: the server already holds the keys it needs, in its own
+     * environment, for as long as it runs and no longer.
+     */
+    public static function none(): self
+    {
+        return new self(providers: [], names: [], values: [], missing: [], sources: []);
+    }
+
+    /**
      * Resolve the credentials one invocation needs.
      *
      * An explicit approved provider set is a *check*, not a filter. It used to

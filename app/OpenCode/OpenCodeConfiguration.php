@@ -6,6 +6,7 @@ use App\Workspaces\CommandResult;
 use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\WorkspaceException;
+use Illuminate\Contracts\Process\InvokedProcess;
 
 /**
  * The Factory's OpenCode 2 configuration and credential management.
@@ -319,6 +320,93 @@ class OpenCodeConfiguration
     }
 
     /**
+     * The environment an API transport command runs with.
+     *
+     * The same isolation as an engineering invocation — the native state
+     * locations, the switches, the ambient names neutralised — and
+     * deliberately **no provider credentials at all**. A transport command
+     * talks to a server that is already running and authenticates with that
+     * server's own password; the provider keys live in the server process and
+     * have no business being copied into every short-lived client the Factory
+     * starts beside it.
+     *
+     * The state locations still matter, and are not optional: the native
+     * client reads its own HOME and XDG directories, so a client started
+     * without them would write into the development user's real home and read
+     * whatever configuration is there.
+     *
+     * @throws OpenCodeException
+     */
+    public function transportEnvironment(string $password): InvocationEnvironment
+    {
+        return (new InvocationEnvironment(
+            settings: $this->runtimeSettings(),
+            cleared: self::CLEARED,
+            credentials: EngineeringCredentials::none(),
+            state: $this->stateDirectories(),
+        ))->withServerPassword($password);
+    }
+
+    /**
+     * Start one long-running command inside a prepared container with an
+     * invocation-scoped environment, and return the running process.
+     *
+     * The streaming counterpart of executeWithEnvironment(), with the same
+     * three delivery channels and the same refusal to let a name be delivered
+     * by two of them. It imposes no timeout: a stream has no natural length,
+     * and the caller is the only thing that knows what it is waiting for.
+     *
+     * @param  array<int, string>  $command
+     * @param  array<string, string>  $settings  Extra non-secret values, delivered inline.
+     *
+     * @throws OpenCodeException
+     * @throws WorkspaceException
+     */
+    public function streamWithEnvironment(
+        PreparedWorkspace $prepared,
+        array $command,
+        InvocationEnvironment $environment,
+        array $settings = [],
+    ): InvokedProcess {
+        $secrets = $this->disjointSecrets($environment, $settings);
+
+        return $this->containers->streamAsDevelopmentUser(
+            $prepared,
+            $command,
+            environment: $secrets,
+            cleared: $environment->cleared,
+            settings: array_merge($environment->settings, $settings),
+        );
+    }
+
+    /**
+     * The secrets one command will be given, having established that no name
+     * is delivered by more than one channel.
+     *
+     * @param  array<string, string>  $settings
+     * @return array<string, string>
+     *
+     * @throws OpenCodeException
+     */
+    private function disjointSecrets(InvocationEnvironment $environment, array $settings): array
+    {
+        $secrets = $environment->secrets();
+
+        foreach (array_keys($settings) as $name) {
+            if (array_key_exists($name, $environment->settings)
+                || array_key_exists($name, $secrets)
+                || in_array($name, $environment->cleared, true)) {
+                throw OpenCodeException::conflictingEnvironmentName(
+                    (string) $name,
+                    'it is already delivered by another channel, and a name may only be delivered once'
+                );
+            }
+        }
+
+        return $secrets;
+    }
+
+    /**
      * Run one short command inside a prepared container with an
      * invocation-scoped engineering environment.
      *
@@ -339,6 +427,7 @@ class OpenCodeConfiguration
      *
      * @param  array<int, string>  $command
      * @param  array<string, string>  $settings  Extra non-secret values, delivered inline.
+     * @param  string|null  $input  Written to the command's standard input, so it is in no argument list.
      *
      * @throws OpenCodeException
      * @throws WorkspaceException
@@ -349,19 +438,9 @@ class OpenCodeConfiguration
         InvocationEnvironment $environment,
         ?int $timeout = null,
         array $settings = [],
+        ?string $input = null,
     ): CommandResult {
-        $secrets = $environment->secrets();
-
-        foreach (array_keys($settings) as $name) {
-            if (array_key_exists($name, $environment->settings)
-                || array_key_exists($name, $secrets)
-                || in_array($name, $environment->cleared, true)) {
-                throw OpenCodeException::conflictingEnvironmentName(
-                    (string) $name,
-                    'it is already delivered by another channel, and a name may only be delivered once'
-                );
-            }
-        }
+        $secrets = $this->disjointSecrets($environment, $settings);
 
         return $this->containers->executeAsDevelopmentUser(
             $prepared,
@@ -370,6 +449,7 @@ class OpenCodeConfiguration
             timeout: $timeout ?? $this->timeout(),
             cleared: $environment->cleared,
             settings: array_merge($environment->settings, $settings),
+            input: $input,
         );
     }
 

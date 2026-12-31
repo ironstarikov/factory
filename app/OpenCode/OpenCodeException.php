@@ -1018,4 +1018,112 @@ class OpenCodeException extends RuntimeException
             $because,
         ));
     }
+
+    /*
+    |--------------------------------------------------------------------------
+    | The API transport
+    |--------------------------------------------------------------------------
+    */
+
+    public static function connectionNotEstablished(string $because): self
+    {
+        return self::because('connection_not_established', sprintf(
+            'No authenticated connection to the OpenCode server could be established: %s. Nothing was requested.',
+            $because,
+        ));
+    }
+
+    public static function connectionNotSerialisable(): self
+    {
+        return self::because('connection_not_serialisable',
+            'An OpenCode server connection cannot be serialised. It holds the invocation-scoped server password, and '
+                .'anything that serialises it — a queued job payload, a cache entry, a session, a failed-job record — '
+                .'would write that password somewhere with an expiry that has nothing to do with the invocation. Pass '
+                .'the connection within the invocation that opened it, or start a server of your own.'
+        );
+    }
+
+    public static function staleConnection(string $because): self
+    {
+        return self::because('stale_connection', sprintf(
+            'This OpenCode server connection no longer describes a server the Factory can address: %s. Nothing was '
+                .'requested, signalled or stopped. A connection is bound to one workspace, one container and one '
+                .'launched process on purpose, because a retained password and a reused port are otherwise all it '
+                .'takes to address the server that replaced the one this connection was opened against. There is no '
+                .'reconnection and no adoption: open a connection to a server this invocation started.',
+            $because,
+        ));
+    }
+
+    public static function invalidTransportRequest(string $because): self
+    {
+        return self::because('invalid_transport_request', sprintf(
+            'That OpenCode API request was refused before it was sent: %s.',
+            $because,
+        ));
+    }
+
+    public static function transportAuthenticationRejected(string $because): self
+    {
+        return self::because('transport_authentication_rejected', sprintf(
+            'The OpenCode server rejected this invocation\'s authentication: %s. Nothing was retried. The password is '
+                .'generated per invocation and held only in memory, so a rejection means the server being addressed '
+                .'is not the server this invocation started.',
+            $because,
+        ));
+    }
+
+    public static function transportUnreachable(string $method, string $path, string $because): self
+    {
+        return self::because('transport_unreachable', sprintf(
+            'The OpenCode server did not answer "%s %s" over the container transport: %s. Nothing was retried: a '
+                .'retried request against a session API is a duplicated instruction, and this transport has no '
+                .'automatic retries at all.',
+            $method,
+            $path,
+            $because,
+        ));
+    }
+
+    public static function transportTimedOut(string $method, string $path, int $seconds, bool $terminated): self
+    {
+        return self::because('transport_timed_out', sprintf(
+            'The OpenCode API request "%s %s" did not complete within %d seconds. %s Nothing was retried.',
+            $method,
+            $path,
+            $seconds,
+            $terminated
+                ? 'Its client inside the container was terminated, which was confirmed.'
+                : 'Its client inside the container could not be confirmed terminated, so a process may still be '
+                    .'holding that request open; killing a "docker exec" does not stop what it started.',
+        ));
+    }
+
+    public static function transportUnavailable(string $method, string $path, bool $terminated): self
+    {
+        return self::because('transport_unavailable', sprintf(
+            'The OpenCode API request "%s %s" could not be made at all: the command could not be run in the '
+                .'development container. %s Nothing was retried, and nothing about the server\'s state is implied — a '
+                .'container the Factory cannot reach is not a server that has stopped.',
+            $method,
+            $path,
+            $terminated
+                ? 'Any client it may have started was terminated, which was confirmed.'
+                : 'Whether it started a client that is still running could not be established.',
+        ));
+    }
+
+    public static function streamTimedOut(string $path, int $seconds, bool $terminated): self
+    {
+        return self::because('stream_timed_out', sprintf(
+            'The OpenCode event stream on "%s" produced nothing at all for %d seconds, and the native feed emits '
+                .'heartbeats, so it is not merely quiet. %s No engineering work was cancelled and no session was '
+                .'interrupted: closing a subscription says nothing about the work it was watching.',
+            $path,
+            $seconds,
+            $terminated
+                ? 'Its transport process inside the container was terminated, which was confirmed.'
+                : 'Its transport process inside the container could not be confirmed terminated.',
+        ));
+    }
 }

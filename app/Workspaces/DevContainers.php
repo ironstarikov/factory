@@ -2,6 +2,7 @@
 
 namespace App\Workspaces;
 
+use Illuminate\Contracts\Process\InvokedProcess;
 use Illuminate\Contracts\Process\ProcessResult;
 use Illuminate\Process\Exceptions\ProcessTimedOutException;
 use Illuminate\Support\Facades\Process;
@@ -1110,12 +1111,70 @@ class DevContainers
         ?int $timeout = null,
         array $cleared = [],
         array $settings = [],
+        ?string $input = null,
     ): CommandResult {
         if ($prepared->remoteUser === '') {
             throw WorkspaceException::commandExecutionFailed('the prepared environment records no development user');
         }
 
-        return $this->dockerExec($prepared, $prepared->remoteUser, $command, $environment, $timeout, $cleared, $settings);
+        return $this->dockerExec($prepared, $prepared->remoteUser, $command, $environment, $timeout, $cleared, $settings, $input);
+    }
+
+    /**
+     * Start one long-running command in this workspace's container as its
+     * development user, and return the running process rather than its result.
+     *
+     * The same delivery rules as executeAsDevelopmentUser(), and the same
+     * argument validation: this is that method with the waiting taken out, so
+     * nothing about how a secret travels changes because the output is read
+     * incrementally instead of all at once.
+     *
+     * No timeout is imposed on the subprocess. A stream has no natural length,
+     * and a deadline that cannot distinguish "quiet" from "gone" would end an
+     * invocation's event feed in the middle of a long tool call. Bounding the
+     * wait is the caller's business, and the caller is the only thing that
+     * knows what it is waiting for.
+     *
+     * The returned handle is the *host-side* client. Killing it does not stop
+     * the process inside the container — that was measured, not assumed — so a
+     * caller that starts something here owns terminating it in the container
+     * too.
+     *
+     * @param  array<int, string>  $command
+     * @param  array<string, string>  $environment  Secrets: delivered by name, value from this process.
+     * @param  array<int, string>  $cleared  Variable names to unset for the command.
+     * @param  array<string, string>  $settings  Non-secret values, delivered inline.
+     *
+     * @throws WorkspaceException
+     */
+    public function streamAsDevelopmentUser(
+        PreparedWorkspace $prepared,
+        array $command,
+        array $environment = [],
+        array $cleared = [],
+        array $settings = [],
+    ): InvokedProcess {
+        if ($prepared->remoteUser === '') {
+            throw WorkspaceException::commandExecutionFailed('the prepared environment records no development user');
+        }
+
+        $invocation = $this->dockerInvocation(
+            $prepared,
+            $prepared->remoteUser,
+            $command,
+            $environment,
+            $cleared,
+            $settings,
+        );
+
+        try {
+            return Process::env($this->environment($prepared->workspaceId(), $environment))
+                // An argument list, not a command string: nothing here reaches
+                // a shell.
+                ->start($invocation['invocation']);
+        } catch (Throwable) {
+            throw WorkspaceException::dockerMissing();
+        }
     }
 
     /**
@@ -1141,7 +1200,61 @@ class DevContainers
         ?int $timeout,
         array $cleared = [],
         array $settings = [],
+        ?string $input = null,
     ): CommandResult {
+        $invocation = $this->dockerInvocation($prepared, $user, $command, $environment, $cleared, $settings, $input !== null);
+
+        $result = $this->run(
+            $invocation['invocation'],
+            $prepared->workspaceId(),
+            $timeout ?? $this->commandTimeout(),
+            'A command in the development container',
+            'FACTORY_DEVCONTAINER_COMMAND_TIMEOUT',
+            extraEnvironment: $environment,
+            input: $input,
+        );
+
+        if (! $result->successful()) {
+            $this->refuseUnreachableDocker($result);
+
+            if (preg_match('/No such container|is not running|is paused/i', $result->errorOutput()) === 1) {
+                throw WorkspaceException::commandExecutionFailed('the development environment is no longer available');
+            }
+        }
+
+        return new CommandResult(
+            command: $invocation['command'],
+            exitCode: (int) $result->exitCode(),
+            output: $result->output(),
+            errorOutput: $result->errorOutput(),
+        );
+    }
+
+    /**
+     * The validated "docker exec" argument list for one command, as one user.
+     *
+     * Shared by the waiting and the streaming paths so that the three delivery
+     * channels — named secrets, cleared names, inline settings — are decided in
+     * exactly one place. A second implementation of this is a second set of
+     * rules about where a credential may appear, and there is only ever one.
+     *
+     * @param  array<int, string>  $command
+     * @param  array<string, string>  $environment
+     * @param  array<int, string>  $cleared
+     * @param  array<string, string>  $settings
+     * @return array{invocation: array<int, string>, command: array<int, string>}
+     *
+     * @throws WorkspaceException
+     */
+    private function dockerInvocation(
+        PreparedWorkspace $prepared,
+        string $user,
+        array $command,
+        array $environment,
+        array $cleared = [],
+        array $settings = [],
+        bool $interactive = false,
+    ): array {
         if ($command === [] || array_values($command) !== $command) {
             throw WorkspaceException::invalidCommand();
         }
@@ -1157,6 +1270,13 @@ class DevContainers
         }
 
         $invocation = ['docker', 'exec', '--user', $user];
+
+        // Standard input is only attached when there is something to write to
+        // it. A command given "-i" with nothing to read would wait on a pipe
+        // the Factory never writes to.
+        if ($interactive) {
+            $invocation[] = '--interactive';
+        }
 
         foreach (array_keys($environment) as $name) {
             if (preg_match('/^[A-Z][A-Z0-9_]*$/', (string) $name) !== 1 || in_array($name, self::NEVER, true)) {
@@ -1209,29 +1329,10 @@ class DevContainers
             $command = ['env', ...$unset, '--', ...$command];
         }
 
-        $result = $this->run(
-            [...$invocation, $prepared->containerId, ...$command],
-            $prepared->workspaceId(),
-            $timeout ?? $this->commandTimeout(),
-            'A command in the development container',
-            'FACTORY_DEVCONTAINER_COMMAND_TIMEOUT',
-            extraEnvironment: $environment,
-        );
-
-        if (! $result->successful()) {
-            $this->refuseUnreachableDocker($result);
-
-            if (preg_match('/No such container|is not running|is paused/i', $result->errorOutput()) === 1) {
-                throw WorkspaceException::commandExecutionFailed('the development environment is no longer available');
-            }
-        }
-
-        return new CommandResult(
-            command: $command,
-            exitCode: (int) $result->exitCode(),
-            output: $result->output(),
-            errorOutput: $result->errorOutput(),
-        );
+        return [
+            'invocation' => [...$invocation, $prepared->containerId, ...$command],
+            'command' => $command,
+        ];
     }
 
     /*
@@ -1632,10 +1733,13 @@ class DevContainers
         string $setting,
         ?Workspace $workspace = null,
         array $extraEnvironment = [],
+        ?string $input = null,
     ): ProcessResult {
         try {
-            $result = Process::env($this->environment($workspaceId, $extraEnvironment))
-                ->timeout($timeout)
+            $pending = Process::env($this->environment($workspaceId, $extraEnvironment))
+                ->timeout($timeout);
+
+            $result = ($input === null ? $pending : $pending->input($input))
                 // An argument list, not a command string: nothing here reaches
                 // a shell.
                 ->run($command);

@@ -260,11 +260,12 @@ class ServerLifecycleTest extends TestCase
         }
     }
 
-    public function test_an_image_without_curl_is_probed_with_the_pinned_executable_instead(): void
+    public function test_an_image_without_curl_is_probed_with_the_pinned_executable(): void
     {
         // Of four real Factory-prepared containers on the development host,
         // one shipped curl. The Development Environment Contract does not
-        // require it, so the lifecycle must not either.
+        // require it, so the lifecycle must not either — and since 5.1.3c it
+        // does not ask: the pinned executable is the only client there is.
         $this->fakeContainer(['client' => false]);
 
         $running = $this->server()->start($this->prepared);
@@ -273,22 +274,36 @@ class ServerLifecycleTest extends TestCase
         $this->assertSame($running->pid(), $running->reportedPid);
     }
 
-    public function test_the_fallback_probe_always_addresses_the_server_explicitly(): void
+    public function test_the_container_is_never_asked_whether_it_has_curl(): void
     {
-        $this->fakeContainer(['client' => false]);
+        $this->server()->start($this->prepared);
 
+        foreach ($this->invocations as $invocation) {
+            $this->assertStringNotContainsString(
+                'command -v curl',
+                $invocation['command'],
+                'The lifecycle still looks for an HTTP client it no longer uses.',
+            );
+        }
+    }
+
+    public function test_the_startup_probe_always_addresses_the_server_explicitly(): void
+    {
         $running = $this->server()->start($this->prepared);
-        $probe = $this->invocationContaining('/api/info');
+        $probe = $this->invocationContaining('api --server');
 
         // Any OpenCode CLI invocation that omits "--server" or "--standalone"
         // registers a persistent background service on a random port, holding
         // whatever credentials were in its environment. That is the documented
-        // default, and it is the one thing this probe must never do.
-        $this->assertStringContainsString('--server', $probe['command']);
-        $this->assertStringContainsString('api --server "http://$host:$port"', $probe['command']);
-        // The host and port it is addressed with are arguments, not text.
-        $this->assertContains((string) $running->port(), $probe['arguments']);
-        $this->assertContains('127.0.0.1', $probe['arguments']);
+        // default, and it is the one thing this transport must never do.
+        $this->assertStringContainsString('api --server "$server"', $probe['command']);
+        // The endpoint it is addressed with is an argument, not text.
+        $this->assertContains('http://127.0.0.1:'.$running->port(), $probe['arguments']);
+
+        // And it is one route, chosen because it discloses nothing. The study
+        // found "GET /api/model/default" returns the resolved provider API key.
+        $this->assertSame(['GET'], array_values(array_unique(array_column($this->transportRequests(), 'method'))));
+        $this->assertSame(['/api/info'], array_values(array_unique(array_column($this->transportRequests(), 'path'))));
     }
 
     public function test_an_unprobeable_container_refuses_the_start(): void
@@ -303,7 +318,7 @@ class ServerLifecycleTest extends TestCase
         }
     }
 
-    public function test_a_missing_engineering_credential_fails_before_any_container_is_touched(): void
+    public function test_a_missing_engineering_credential_fails_before_any_server_is_launched(): void
     {
         config()->set('factory.opencode.credentials', [
             'FACTORY_ENGINEERING_DEEPSEEK_API_KEY' => 'FACTORY_ENGINEERING_ABSENT_KEY',
@@ -316,8 +331,43 @@ class ServerLifecycleTest extends TestCase
             $this->assertSame('missing_credentials', $e->type);
         }
 
-        $this->assertSame([], $this->containerCommands);
+        // Credentials are resolved *under the workspace lock* now, against the
+        // configuration this launch just verified, rather than on the host
+        // before the lock against whatever happened to be installed then. So
+        // the container is read first, deliberately — and nothing is launched,
+        // nothing is recorded, and no password is generated.
         $this->assertNull($this->ownershipRecord());
+        $this->assertSame([], $this->containerProcesses());
+
+        foreach ($this->invocations as $invocation) {
+            $this->assertStringNotContainsString('serve --hostname', $invocation['command']);
+        }
+    }
+
+    public function test_every_launch_prerequisite_is_verified_under_the_workspace_lock(): void
+    {
+        $this->server()->start($this->prepared);
+
+        $order = array_map(fn (array $i) => $i['command'], $this->invocations);
+        $positions = [];
+
+        foreach ($order as $index => $command) {
+            // The configuration snapshot read, the runtime version read and
+            // the launch, in the order the lock requires them.
+            match (true) {
+                str_contains($command, 'serve --hostname') => $positions['launch'] = $index,
+                str_contains($command, 'config=symlink') => $positions['configuration'] = $index,
+                default => null,
+            };
+        }
+
+        $this->assertArrayHasKey('configuration', $positions);
+        $this->assertArrayHasKey('launch', $positions);
+        $this->assertLessThan(
+            $positions['launch'],
+            $positions['configuration'],
+            'The installed configuration was not verified before the launch it authorises.',
+        );
     }
 
     /*

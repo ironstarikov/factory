@@ -15,13 +15,15 @@ use App\Workspaces\WorkspaceException;
  * that process, and stop it.
  *
  * What is deliberately absent is most of what a "server manager" usually
- * contains. There is no HTTP client, no transport, no connection pool, no
- * session API, no event stream, no supervisor, no health-check scheduler, no
- * restart policy, no reconciliation job and no database table. The one HTTP
- * request this file makes is "GET /api/info", because without it a started
- * *process* cannot be distinguished from a started *server*, and that is the
- * narrowest question whose answer the lifecycle actually needs. General API
- * transport is the next milestone's, provider readiness the one after that.
+ * contains. There is no connection pool, no session API, no event
+ * interpretation, no supervisor, no health-check scheduler, no restart policy,
+ * no reconciliation job and no database table. The one HTTP request this file
+ * makes is still "GET /api/info", because without it a started *process*
+ * cannot be distinguished from a started *server*, and that is the narrowest
+ * question whose answer the lifecycle actually needs; it no longer makes that
+ * request itself. The authenticated client is OpenCodeTransport, which is the
+ * Factory's only one, so the startup probe and every later API call are the
+ * same code path rather than two HTTP implementations that can drift.
  *
  * Six rules shape the implementation, and each of them is a thing the
  * feasibility study got wrong before it got right:
@@ -49,12 +51,18 @@ use App\Workspaces\WorkspaceException;
  *   in-container process, so an orphan may be a server with live engineering
  *   work attached, and adopting one automatically would attach that work to a
  *   process that never started it.
- * - **The password never lands anywhere.** It is generated per invocation,
- *   delivered to the process by name through the Docker client's own
- *   environment, handed to the verification probe the same way, and dropped.
- *   It is in no argument list, no ownership record, no log and no returned
- *   object — which also means a started server cannot be re-probed over HTTP
- *   later, and that is a property, not a gap.
+ * - **The password never lands anywhere durable.** It is generated per
+ *   invocation, delivered to the process by name through the Docker client's
+ *   own environment, and delivered to every transport client the same way. It
+ *   is in no argument list, no ownership record and no log. It is now retained
+ *   — in memory, inside the ServerConnection this start returns, for the
+ *   lifetime of the owning invocation — because a server nothing can address
+ *   is a server nothing can use. What bounds that retention is the handle
+ *   itself: it cannot be serialised, it shows nothing in any diagnostic, and
+ *   it is bound to one workspace, one container, one port, one launch marker,
+ *   one process id and one process start time, all of which are re-checked
+ *   against the workspace's own record before it is used or honoured by a
+ *   stop.
  */
 class OpenCodeServer
 {
@@ -81,19 +89,12 @@ class OpenCodeServer
     /** How many ports are offered to the container's free-port check at once. */
     private const PORT_CANDIDATES = 8;
 
-    /**
-     * What stands in for a start time that was never recorded.
-     *
-     * A word rather than an empty string: a development command is an argument
-     * array of non-empty arguments, and an empty one is refused before it
-     * reaches Docker.
-     */
-    private const NO_START_TIME = 'none';
-
     public function __construct(
         private readonly OpenCodeInstallation $installation,
         private readonly OpenCodeConfiguration $configuration,
         private readonly DevContainers $containers,
+        private readonly ContainerProcesses $processes,
+        private readonly OpenCodeTransport $transport,
     ) {}
 
     /*
@@ -109,12 +110,27 @@ class OpenCodeServer
      * deadline, the readiness wait has a deadline, nothing prompts, nothing
      * retries a failed start, and nothing waits behind another process.
      *
-     * The order is load-bearing. Credentials are resolved on the host before
-     * any container is touched, so a missing engineering key fails before a
-     * process exists. Workspace identity, the installed runtime and the
-     * installed configuration are each verified before the lock is taken.
-     * Inside the lock, an existing claim refuses the start, a stray runtime
-     * refuses the start, and only then is a password generated.
+     * The order is load-bearing, and it is **not** the order the previous
+     * milestone used. That one verified the installed runtime, read the
+     * installed configuration and resolved the invocation's credentials
+     * *before* taking the workspace lock, which left a window where another
+     * process could install a different runtime, reinstall a different
+     * configuration, or change the credential selection those checks had just
+     * approved — and the server would then launch against prerequisites that
+     * had been verified and were no longer true. Only the container
+     * confirmation and the first claim read happen outside the lock now, both
+     * of which are re-done inside it; **every prerequisite a launch depends on
+     * is established under workspace coordination**, which is the only place
+     * where establishing it means anything.
+     *
+     * Inside the lock the sequence is: read the claim again, verify the
+     * installed runtime, verify the installed configuration, resolve the
+     * engineering credentials for the selected agent and providers, refuse any
+     * stray OpenCode process, and only then generate a password and launch.
+     * Credentials are still resolved before a process exists, so a missing
+     * engineering key fails before anything is running — it is now resolved
+     * against the configuration this launch will actually use rather than
+     * against whatever was installed a moment earlier.
      *
      * @param  array<int, string>|null  $providers  An explicit administrator-approved provider set.
      *
@@ -126,9 +142,6 @@ class OpenCodeServer
         ?string $agent = null,
         ?array $providers = null,
     ): RunningServer {
-        // Host-side and first: an invocation whose credentials cannot be
-        // assembled must fail before anything in a container changes.
-        $environment = $this->configuration->environmentFor($agent, $providers);
         $version = null;
 
         try {
@@ -143,28 +156,35 @@ class OpenCodeServer
             // second start is refused as what it is.
             $this->refuseExistingClaim($prepared);
 
-            $runtime = $this->installation->inspect($prepared);
-
-            if ($runtime === null) {
-                throw OpenCodeException::runtimeNotInstalled($prepared->workspaceId());
-            }
-
-            $version = $runtime->version;
-
-            $configured = $this->configuration->inspect($prepared);
-
-            if ($configured === null) {
-                throw OpenCodeException::configurationNotInstalled($prepared->workspaceId());
-            }
-
             return WorkspaceLock::hold(
                 dirname($this->recordPath($prepared)),
                 fn () => OpenCodeException::serverBusy($prepared->workspaceId()),
-                function () use ($prepared, $runtime, $configured, $environment): RunningServer {
+                function () use ($prepared, $agent, $providers, &$version): RunningServer {
                     // Read again under the lock: the first read was before it,
                     // and a claim that appeared in between is the race this
                     // exists to lose safely.
                     $this->refuseExistingClaim($prepared);
+
+                    $runtime = $this->installation->inspect($prepared);
+
+                    if ($runtime === null) {
+                        throw OpenCodeException::runtimeNotInstalled($prepared->workspaceId());
+                    }
+
+                    $version = $runtime->version;
+
+                    $configured = $this->configuration->inspect($prepared);
+
+                    if ($configured === null) {
+                        throw OpenCodeException::configurationNotInstalled($prepared->workspaceId());
+                    }
+
+                    // Resolved here, against the configuration just verified,
+                    // rather than before the lock against whatever was
+                    // installed then. A credential selection is a statement
+                    // about a configuration, and the two have to be read
+                    // together or neither of them means anything.
+                    $environment = $this->configuration->environmentFor($agent, $providers);
 
                     // No OpenCode process at all may be running: an unrecorded
                     // one is not the Factory's to own, and a second server on
@@ -292,7 +312,7 @@ class OpenCodeServer
         // way back to it.
         $this->writeRecord($prepared, $ownership);
 
-        return $this->verify($prepared, $ownership, $launching, $logPath, $startedAt);
+        return $this->verify($prepared, $ownership, $password, $logPath, $startedAt);
     }
 
     /**
@@ -312,7 +332,7 @@ class OpenCodeServer
     private function verify(
         PreparedWorkspace $prepared,
         ServerOwnership $ownership,
-        InvocationEnvironment $environment,
+        string $password,
         string $logPath,
         int $startedAt,
     ): RunningServer {
@@ -324,32 +344,33 @@ class OpenCodeServer
             throw OpenCodeException::serverIdentityMismatch($identity['because']);
         }
 
-        $probe = $this->probe($prepared, $ownership, $environment, $this->startupTimeout());
+        // The handle the HTTP half of verification is made through, and the
+        // handle this start returns. There is exactly one authenticated client
+        // in the Factory now: the startup probe is an ordinary transport
+        // request to "GET /api/info", not a second HTTP implementation living
+        // in a shell heredoc beside the first.
+        $connection = ServerConnection::to($ownership, (string) $ownership->version, $password);
+
+        $probe = $this->awaitEndpoint($prepared, $ownership, $connection);
         $readyMs = (int) round((hrtime(true) - $startedAt) / 1_000_000);
-
-        if ($probe['status'] === 'unauthorised') {
-            $this->cleanUpAfterFailedStart($prepared, $ownership);
-
-            throw OpenCodeException::serverAuthenticationRejected(
-                'it answered 401 to the password it was started with'
-            );
-        }
-
-        if ($probe['status'] === 'unprobeable') {
-            $this->cleanUpAfterFailedStart($prepared, $ownership);
-
-            throw OpenCodeException::serverProbeUnavailable('the probe did not run inside the container');
-        }
 
         if ($probe['status'] !== 'ok') {
             $this->cleanUpAfterFailedStart($prepared, $ownership);
 
-            throw OpenCodeException::serverNotReady(match ($probe['status']) {
-                'died' => 'the process exited while the endpoint was being waited for',
-                'timeout' => sprintf('it did not answer within %d seconds', $this->startupTimeout()),
-                'unreachable' => 'the probe could not reach the endpoint, and what it answered could not be read',
-                default => 'the probe reported something else',
-            });
+            throw match ($probe['status']) {
+                'unauthorised' => OpenCodeException::serverAuthenticationRejected(
+                    'it rejected the password it was started with'
+                ),
+                'died' => OpenCodeException::serverNotReady('the process exited while the endpoint was being waited for'),
+                'timeout' => OpenCodeException::serverNotReady(sprintf(
+                    'it did not answer within %d seconds',
+                    $this->startupTimeout(),
+                )),
+                'unreadable' => OpenCodeException::serverNotReady(
+                    'the endpoint answered and what it answered could not be read as the information document'
+                ),
+                default => OpenCodeException::serverProbeUnavailable($probe['because']),
+            };
         }
 
         $info = $probe['info'];
@@ -376,6 +397,7 @@ class OpenCodeServer
 
         return new RunningServer(
             ownership: $ownership,
+            connection: $connection,
             version: $version,
             hostname: (string) ($info['hostname'] ?? ''),
             reportedPid: $reportedPid,
@@ -386,12 +408,110 @@ class OpenCodeServer
                 sprintf('process %d is [%s] and carries this invocation\'s launch marker', (int) $ownership->pid, $ownership->executable),
                 sprintf('its start time %s rules out a recycled process id', (string) $ownership->startTicks),
                 sprintf('it is bound to %s, which is container-local, and no host port was published', $this->hostname()),
-                sprintf('its endpoint answered 200 to this invocation\'s own password in %d ms', $readyMs),
+                sprintf('its endpoint answered this invocation\'s own password in %d ms, over the same transport every '
+                    .'later request uses', $readyMs),
                 sprintf('the endpoint reports process %d and OpenCode %s, which are the ones launched', $reportedPid, $version),
                 sprintf('its working directory is the repository checkout [%s]', $ownership->directory),
                 'provider resolution was not asserted: this is a started server, not an engineering-ready one',
             ],
         );
+    }
+
+    /**
+     * Wait for the authenticated endpoint to answer, through the transport.
+     *
+     * One route only. "GET /api/info" reports the version, the PID and the
+     * hostname and discloses nothing — unlike "GET /api/model/default", which
+     * the study found returns the resolved provider API key, and which nothing
+     * in the Factory may call into a log.
+     *
+     * The loop lives here rather than in a shell script because the HTTP call
+     * is now a transport call, and the two things a shell loop could do
+     * cheaply that this has to do deliberately are both worth the cost: each
+     * attempt that fails to reach the endpoint re-asks whether the process is
+     * still there, so a server that exits during startup is reported as having
+     * died rather than as having been slow, and an authentication refusal ends
+     * the wait immediately instead of being retried until the deadline.
+     *
+     * @return array{status: string, because: string, info: array<string, mixed>}
+     *
+     * @throws OpenCodeException
+     * @throws WorkspaceException
+     */
+    private function awaitEndpoint(
+        PreparedWorkspace $prepared,
+        ServerOwnership $ownership,
+        ServerConnection $connection,
+    ): array {
+        $deadline = $this->startupTimeout();
+        $startedAt = hrtime(true);
+        $attempt = 0;
+
+        while (true) {
+            $attempt++;
+
+            try {
+                $response = $this->transport->request(
+                    $prepared,
+                    $connection,
+                    'GET',
+                    '/api/info',
+                    timeout: max(5, (int) min($deadline, 15)),
+                );
+            } catch (OpenCodeException $e) {
+                if ($e->type === 'transport_authentication_rejected') {
+                    return ['status' => 'unauthorised', 'because' => $e->getMessage(), 'info' => []];
+                }
+
+                if ($e->type !== 'transport_unreachable' && $e->type !== 'transport_timed_out') {
+                    return ['status' => 'unprobeable', 'because' => 'the probe did not run inside the container', 'info' => []];
+                }
+
+                // Unreachable is the ordinary state of a server that has not
+                // finished binding. It is only interesting once the process
+                // behind it is gone or the deadline has passed.
+                $identity = $this->identify($prepared, $ownership);
+
+                if ($identity['state'] === 'gone') {
+                    return ['status' => 'died', 'because' => $identity['because'], 'info' => []];
+                }
+
+                if ($this->elapsedSeconds($startedAt) >= $deadline) {
+                    return ['status' => 'timeout', 'because' => $e->getMessage(), 'info' => []];
+                }
+
+                sleep(1);
+
+                continue;
+            }
+
+            if ($response->unauthorised()) {
+                return ['status' => 'unauthorised', 'because' => $response->statusDescription(), 'info' => []];
+            }
+
+            if (! $response->successful) {
+                if ($this->elapsedSeconds($startedAt) >= $deadline) {
+                    return ['status' => 'timeout', 'because' => $response->statusDescription(), 'info' => []];
+                }
+
+                sleep(1);
+
+                continue;
+            }
+
+            $info = $response->json();
+
+            if ($info === null) {
+                return ['status' => 'unreadable', 'because' => 'its body was not a JSON document', 'info' => []];
+            }
+
+            return ['status' => 'ok', 'because' => sprintf('it answered on attempt %d', $attempt), 'info' => $info];
+        }
+    }
+
+    private function elapsedSeconds(int $startedAt): int
+    {
+        return (int) ((hrtime(true) - $startedAt) / 1_000_000_000);
     }
 
     /*
@@ -573,7 +693,7 @@ class OpenCodeServer
      * @throws OpenCodeException
      * @throws WorkspaceException
      */
-    public function stop(PreparedWorkspace $prepared): ServerShutdown
+    public function stop(PreparedWorkspace $prepared, ?ServerConnection $connection = null): ServerShutdown
     {
         try {
             $this->containers->confirmPreparedContainer($prepared);
@@ -581,7 +701,7 @@ class OpenCodeServer
             return WorkspaceLock::hold(
                 dirname($this->recordPath($prepared)),
                 fn () => OpenCodeException::serverBusy($prepared->workspaceId()),
-                function () use ($prepared): ServerShutdown {
+                function () use ($prepared, $connection): ServerShutdown {
                     $ownership = $this->readRecord($prepared);
 
                     if ($ownership === null) {
@@ -595,6 +715,24 @@ class OpenCodeServer
                             $ownership->shortContainerId(),
                             $prepared->shortContainerId(),
                         ));
+                    }
+
+                    // A caller holding a connection is asserting *which*
+                    // server it means, and that assertion is checked under the
+                    // same lock the stop happens under. Without it, a handle
+                    // left over from a server that has since been stopped and
+                    // replaced would terminate its successor — the workspace
+                    // is the same, the container is the same, and the record
+                    // looks exactly as healthy as it did before. A caller that
+                    // passes no connection is an operator saying "stop
+                    // whatever this workspace records", which is a different
+                    // and deliberate request.
+                    if ($connection !== null) {
+                        $mismatch = $connection->mismatch($ownership);
+
+                        if ($mismatch !== null) {
+                            throw OpenCodeException::staleConnection($mismatch);
+                        }
                     }
 
                     return $ownership->identifiesProcess()
@@ -839,7 +977,6 @@ class OpenCodeServer
             else
                 printf 'boot=unknown\n'
             fi
-            if command -v curl >/dev/null 2>&1; then printf 'client=curl\n'; else printf 'client=native\n'; fi
             mkdir -p "$logdir" 2>/dev/null
             if [ -w "$logdir" ]; then printf 'logdir=yes\n'; else printf 'logdir=no\n'; fi
             listening=
@@ -914,92 +1051,17 @@ class OpenCodeServer
      */
     private function identify(PreparedWorkspace $prepared, ServerOwnership $ownership): array
     {
-        $result = $this->asDevelopmentUser($prepared, ['sh', '-c', self::IDENTITY_PROBE, 'sh',
-            (string) $ownership->pid,
-            $ownership->startTicks ?? self::NO_START_TIME,
-            $ownership->marker,
-            (string) $ownership->port,
-            $ownership->executable,
-            self::MARKER,
-        ]);
-
-        if ($result->failed()) {
-            return ['state' => 'unknown', 'because' => 'the process probe did not complete inside the container'];
-        }
-
-        $facts = $this->parse($result->output);
-
-        if (($facts['probe'] ?? '') !== 'ok') {
-            return ['state' => 'unknown', 'because' => 'the container has no readable process table'];
-        }
-
-        return match ((string) ($facts['alive'] ?? '')) {
-            'no' => ['state' => 'gone', 'because' => sprintf('there is no process %d in the container', (int) $ownership->pid)],
-            'zombie' => ['state' => 'gone', 'because' => sprintf('process %d has terminated and not yet been reaped', (int) $ownership->pid)],
-            'recycled' => ['state' => 'gone', 'because' => sprintf(
-                'process %d started at a different time from the one recorded, so the recorded process is gone and '
-                    .'its id has been reused',
-                (int) $ownership->pid,
-            )],
-            'yes' => $this->matchIdentity($facts, $ownership),
-            default => ['state' => 'unknown', 'because' => sprintf(
-                'what is at process %d in the container could not be established',
-                (int) $ownership->pid,
-            )],
-        };
-    }
-
-    /**
-     * @param  array<string, string>  $facts
-     * @return array{state: string, because: string}
-     */
-    private function matchIdentity(array $facts, ServerOwnership $ownership): array
-    {
-        if (($facts['argv0'] ?? '') !== $ownership->executable) {
-            return ['state' => 'mismatch', 'because' => sprintf(
-                'process %d is not the pinned executable [%s]',
-                (int) $ownership->pid,
-                $ownership->executable,
-            )];
-        }
-
-        if (($facts['uid'] ?? '') === '' || ($facts['uid'] ?? '') !== ($facts['me'] ?? "\0")) {
-            return ['state' => 'mismatch', 'because' => sprintf(
-                'process %d does not run as the development user [%s]',
-                (int) $ownership->pid,
-                $ownership->developmentUser,
-            )];
-        }
-
-        if (($facts['port'] ?? '') !== 'yes') {
-            return ['state' => 'mismatch', 'because' => sprintf(
-                'process %d was not invoked with the recorded port %d',
-                (int) $ownership->pid,
-                $ownership->port,
-            )];
-        }
-
-        if (($facts['marker'] ?? '') === 'unknown') {
-            return ['state' => 'unknown', 'because' => sprintf(
-                'the environment of process %d could not be read, so its launch marker could not be checked',
-                (int) $ownership->pid,
-            )];
-        }
-
-        if (($facts['marker'] ?? '') !== 'yes') {
-            return ['state' => 'mismatch', 'because' => sprintf(
-                'process %d does not carry this lifecycle\'s launch marker',
-                (int) $ownership->pid,
-            )];
-        }
-
-        return ['state' => 'owned', 'because' => sprintf(
-            'process %d is [%s], runs as the development user, was invoked with port %d, carries this lifecycle\'s '
-                .'launch marker and started at the recorded time',
+        return $this->processes->identify(
+            $prepared,
             (int) $ownership->pid,
+            $ownership->startTicks,
+            self::MARKER,
+            $ownership->marker,
             $ownership->executable,
             $ownership->port,
-        )];
+            $ownership->developmentUser,
+            $this->timeout(),
+        );
     }
 
     /**
@@ -1012,155 +1074,17 @@ class OpenCodeServer
      */
     private function sweep(PreparedWorkspace $prepared, ServerOwnership $ownership): array
     {
-        $result = $this->asDevelopmentUser($prepared, ['sh', '-c', self::SWEEP_PROBE, 'sh',
+        return $this->processes->sweep(
+            $prepared,
+            self::MARKER,
             $ownership->marker,
             $ownership->executable,
-            self::MARKER,
-        ]);
-
-        $unknown = static fn (string $because): array => ['state' => 'unknown', 'because' => $because, 'pids' => []];
-
-        if ($result->failed()) {
-            return $unknown('the marker sweep did not complete inside the container');
-        }
-
-        $facts = $this->parse($result->output);
-
-        if (($facts['probe'] ?? '') !== 'ok') {
-            return $unknown('the container has no readable process table');
-        }
-
-        if (($facts['self'] ?? '') !== 'yes') {
-            return $unknown(
-                'the sweep did not find its own process in the table it enumerated, so what it enumerated is not this '
-                    .'container\'s processes'
-            );
-        }
-
-        if (($facts['hidden'] ?? '') !== 'no') {
-            return $unknown(
-                '"/proc" in this container does not list other users\' processes, so a server started by another user '
-                    .'would not appear in the sweep at all'
-            );
-        }
-
-        if (preg_match('/^\d+$/', (string) ($facts['unreadable'] ?? '')) !== 1
-            || preg_match('/^\d+$/', (string) ($facts['seen'] ?? '')) !== 1) {
-            return $unknown('the sweep did not report how much of the process table it read');
-        }
-
-        if ((int) $facts['unreadable'] > 0) {
-            return $unknown(sprintf(
-                '%d of the %d process entries in the container could not be read, and an unreadable entry is not an '
-                    .'absent server',
-                (int) $facts['unreadable'],
-                (int) $facts['seen'],
-            ));
-        }
-
-        $pids = array_values(array_filter(
-            array_map(intval(...), explode(',', (string) ($facts['pids'] ?? ''))),
-            static fn (int $pid): bool => $pid > 0,
-        ));
-
-        return [
-            'state' => 'swept',
-            'because' => $pids === []
-                ? sprintf('all %d process entries in the container were read and none carries this launch marker', (int) $facts['seen'])
-                : sprintf('process(es) %s in the container carry this launch marker', implode(', ', $pids)),
-            'pids' => $pids,
-        ];
+            $this->timeout(),
+        );
     }
 
     /**
-     * The minimum HTTP probe a lifecycle needs: does the authenticated local
-     * endpoint answer, and is it the process that was launched?
-     *
-     * Deliberately one route. "GET /api/info" reports the version, the PID and
-     * the hostname and discloses nothing — unlike "GET /api/model/default",
-     * which the study found returns the resolved provider API key, and which
-     * nothing in the Factory may call into a log.
-     *
-     * The password reaches the client without ever being an argument: curl
-     * reads it from a configuration document on standard input, and the
-     * fallback reads it from its own environment. It reaches the container the
-     * way every other secret does: named, never written, taken from the Docker
-     * client's own environment.
-     *
-     * Two clients, because one of them is not always there. Of four real
-     * Factory-prepared containers on the development host, exactly one shipped
-     * curl, and the Development Environment Contract does not require it — the
-     * repository owns its image, and refusing three images out of four for
-     * want of an HTTP client would be the Factory imposing a dependency it has
-     * no business imposing. So curl is preferred, and the pinned OpenCode
-     * executable itself is the fallback: it is present by construction,
-     * authenticates from its environment, and was measured leaving no extra
-     * process behind. It is always addressed with "--server", which is what
-     * keeps a CLI invocation from registering the background service that is
-     * its documented default.
-     *
-     * The fallback's one weakness is stated rather than hidden: it reports
-     * authentication failure in prose, so that one case is recognised by
-     * matching its message. The executable is pinned to an exact version, so
-     * the message is pinned with it, but it is still the only place in this
-     * component that reads what a subprocess said rather than how it exited.
-     *
-     * @return array{status: string, info: array<string, mixed>}
-     *
-     * @throws OpenCodeException
-     * @throws WorkspaceException
-     */
-    private function probe(
-        PreparedWorkspace $prepared,
-        ServerOwnership $ownership,
-        InvocationEnvironment $environment,
-        int $deadline,
-    ): array {
-        $result = $this->execute($prepared, $environment, $ownership->marker, ['sh', '-c', self::HTTP_PROBE, 'sh',
-            $ownership->hostname,
-            (string) $ownership->port,
-            (string) $deadline,
-            (string) $ownership->pid,
-            $ownership->executable,
-        ], timeout: $deadline + 30);
-
-        if ($result->failed()) {
-            return ['status' => 'unreachable', 'info' => []];
-        }
-
-        $facts = $this->parse($result->output);
-
-        if (($facts['probe'] ?? '') !== 'ok') {
-            // Reported rather than raised: a start that cannot be verified is
-            // still a start that has to be cleaned up, and raising from here
-            // would walk past that.
-            return ['status' => 'unprobeable', 'info' => []];
-        }
-
-        $status = (string) ($facts['status'] ?? '');
-
-        if ($status !== 'ok') {
-            return ['status' => $status === '' ? 'unreachable' : $status, 'info' => []];
-        }
-
-        $info = json_decode((string) ($facts['body'] ?? ''), true);
-
-        if (! is_array($info)) {
-            return ['status' => 'unreachable', 'info' => []];
-        }
-
-        return ['status' => 'ok', 'info' => $info];
-    }
-
-    /**
-     * Terminate one positively identified process, and establish that it is
-     * gone.
-     *
-     * Identity is re-checked inside the container immediately before the
-     * signal, in the same command, because anything checked in a previous
-     * command is a check against a process that may since have exited and had
-     * its id reused. A process that fails any identity requirement is reported
-     * and never signalled.
+     * Terminate one positively identified server process.
      *
      * @param  bool  $requireTicks  False only when resolving a launch whose start time was never recorded.
      * @return array{state: string, because: string, signalled: bool, forced: bool}
@@ -1173,289 +1097,16 @@ class OpenCodeServer
         int $pid,
         bool $requireTicks = true,
     ): array {
-        $result = $this->asDevelopmentUser($prepared, ['sh', '-c', self::TERMINATION, 'sh',
-            (string) $pid,
-            $requireTicks ? (string) $ownership->startTicks : self::NO_START_TIME,
+        return $this->processes->terminate(
+            $prepared,
+            $pid,
+            $requireTicks ? $ownership->startTicks : null,
+            self::MARKER,
             $ownership->marker,
             $ownership->executable,
-            (string) $this->shutdownTimeout(),
-            self::MARKER,
-        ], timeout: $this->shutdownTimeout() + 60);
-
-        $uncertain = static fn (string $because): array => [
-            'state' => 'uncertain', 'because' => $because, 'signalled' => false, 'forced' => false,
-        ];
-
-        if ($result->failed()) {
-            return $uncertain('the termination command did not complete inside the container');
-        }
-
-        $facts = $this->parse($result->output);
-
-        if (($facts['probe'] ?? '') !== 'ok') {
-            return $uncertain('the container has no readable process table, so termination could not be established');
-        }
-
-        $signalled = ($facts['signalled'] ?? '') === 'yes';
-        $forced = ($facts['forced'] ?? '') === 'yes';
-
-        return match ((string) ($facts['outcome'] ?? '')) {
-            'already_gone' => [
-                'state' => 'terminated',
-                'because' => sprintf('process %d was already gone, and nothing was signalled', $pid),
-                'signalled' => false,
-                'forced' => false,
-            ],
-            'recycled' => [
-                'state' => 'terminated',
-                'because' => sprintf(
-                    'process %d started at a different time from the one recorded, so the owned process had already '
-                        .'gone and its id had been reused; nothing was signalled',
-                    $pid,
-                ),
-                'signalled' => false,
-                'forced' => false,
-            ],
-            'zombie' => [
-                'state' => 'terminated',
-                'because' => sprintf('process %d had terminated and not yet been reaped; nothing was signalled', $pid),
-                'signalled' => false,
-                'forced' => false,
-            ],
-            'terminated' => [
-                'state' => 'terminated',
-                'because' => $forced
-                    ? sprintf('process %d did not stop within %d seconds of SIGTERM and was terminated with SIGKILL, which was confirmed', $pid, $this->shutdownTimeout())
-                    : sprintf('process %d stopped on SIGTERM, which was confirmed inside the container', $pid),
-                'signalled' => true,
-                'forced' => $forced,
-            ],
-            'alive' => [
-                'state' => 'uncertain',
-                'because' => sprintf(
-                    'process %d is still there after SIGTERM and SIGKILL, so its termination cannot be stated',
-                    $pid,
-                ),
-                'signalled' => $signalled,
-                'forced' => $forced,
-            ],
-            'mismatch' => [
-                'state' => 'mismatch',
-                'because' => sprintf('process %d is not the pinned executable [%s]; nothing was signalled', $pid, $ownership->executable),
-                'signalled' => false,
-                'forced' => false,
-            ],
-            'foreign' => [
-                'state' => 'mismatch',
-                'because' => sprintf('process %d does not run as the development user; nothing was signalled', $pid),
-                'signalled' => false,
-                'forced' => false,
-            ],
-            'unmarked' => [
-                'state' => 'mismatch',
-                'because' => sprintf(
-                    'process %d does not carry this lifecycle\'s launch marker; nothing was signalled, because an '
-                        .'unidentified process is not a server',
-                    $pid,
-                ),
-                'signalled' => false,
-                'forced' => false,
-            ],
-            'unreadable' => $uncertain(sprintf(
-                'process %d could not be read well enough to identify it, so nothing was signalled and its state is '
-                    .'not established',
-                $pid,
-            )),
-            default => $uncertain(sprintf('the termination probe reported something else about process %d', $pid)),
-        };
+            $this->shutdownTimeout(),
+        );
     }
-
-    /*
-    |--------------------------------------------------------------------------
-    | The container probes themselves
-    |--------------------------------------------------------------------------
-    |
-    | POSIX shell, no pgrep, no awk, no bashisms. Each reports "key=value"
-    | lines and nothing else, and none of them ever prints the contents of a
-    | process environment — only whether it contains one known marker. The
-    | start time of a process is read out of "/proc/<pid>/stat" field 22, taken
-    | from after the *last* ") " in the line, because a process's own name sits
-    | in parentheses in field 2 and may contain anything, including that.
-    |
-    */
-
-    private const IDENTITY_PROBE = <<<'SH'
-        pid=$1; want=$2; marker=$3; port=$4; bin=$5; var=$6
-        [ -d /proc/1 ] || { printf 'probe=unavailable\n'; exit 0; }
-        printf 'probe=ok\n'
-        printf 'me=%s\n' "$(id -u)"
-        if [ ! -d "/proc/$pid" ]; then printf 'alive=no\n'; exit 0; fi
-        line=$(cat "/proc/$pid/stat" 2>/dev/null) || { printf 'alive=unknown\n'; exit 0; }
-        rest=${line##*') '}
-        if [ "$(printf '%s' "$rest" | cut -d' ' -f1)" = Z ]; then printf 'alive=zombie\n'; exit 0; fi
-        ticks=$(printf '%s' "$rest" | cut -d' ' -f20)
-        if [ "$want" != none ] && [ "$ticks" != "$want" ]; then printf 'alive=recycled\n'; exit 0; fi
-        printf 'alive=yes\nticks=%s\n' "$ticks"
-        printf 'argv0=%s\n' "$(head -c 4096 "/proc/$pid/cmdline" 2>/dev/null | tr '\0' '\n' | head -n 1)"
-        printf 'uid=%s\n' "$(grep '^Uid:' "/proc/$pid/status" 2>/dev/null | head -n 1 | tr -s '\011 ' ' ' | cut -d' ' -f2)"
-        if head -c 4096 "/proc/$pid/cmdline" 2>/dev/null | tr '\0' '\n' | grep -qx -- "$port"; then
-            printf 'port=yes\n'
-        else
-            printf 'port=no\n'
-        fi
-        if [ ! -r "/proc/$pid/environ" ]; then printf 'marker=unknown\n'; exit 0; fi
-        if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx -- "$var=$marker"; then
-            printf 'marker=yes\n'
-        else
-            printf 'marker=no\n'
-        fi
-        SH;
-
-    private const SWEEP_PROBE = <<<'SH'
-        marker=$1; bin=$2; var=$3
-        [ -d /proc/1 ] || { printf 'probe=unavailable\n'; exit 0; }
-        hidden=unknown
-        if [ -r /proc/self/mounts ]; then
-            hidden=no
-            while read -r source target fstype options rest; do
-                [ "$target" = /proc ] && [ "$fstype" = proc ] || continue
-                case ",$options," in
-                    *,hidepid=0,*|*,hidepid=off,*) ;;
-                    *,hidepid=*) hidden=yes ;;
-                esac
-            done < /proc/self/mounts
-        fi
-        seen=0
-        unreadable=0
-        self=no
-        pids=
-        for d in /proc/[0-9]*; do
-            # A directory that is gone is a process that exited between the
-            # listing and the read, which is ordinary and says nothing.
-            [ -d "$d" ] || continue
-            seen=$((seen + 1))
-            [ "$d" = "/proc/$$" ] && self=yes
-            if [ ! -r "$d/cmdline" ]; then unreadable=$((unreadable + 1)); continue; fi
-            argv0=$(head -c 4096 "$d/cmdline" 2>/dev/null | tr '\0' '\n' | head -n 1)
-            [ "$argv0" = "$bin" ] || continue
-            if [ ! -r "$d/environ" ]; then unreadable=$((unreadable + 1)); continue; fi
-            if tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qx -- "$var=$marker"; then
-                pids="$pids,${d#/proc/}"
-            fi
-        done
-        printf 'probe=ok\nhidden=%s\nseen=%s\nunreadable=%s\nself=%s\npids=%s\n' \
-            "$hidden" "$seen" "$unreadable" "$self" "${pids#,}"
-        SH;
-
-    private const HTTP_PROBE = <<<'SH'
-        host=$1; port=$2; deadline=$3; pid=$4; bin=$5
-        [ -d /proc/1 ] || { printf 'probe=unavailable\n'; exit 0; }
-        if command -v curl >/dev/null 2>&1; then client=curl; else client=native; fi
-        printf 'probe=ok\nclient=%s\n' "$client"
-        waited=0
-        while :; do
-            if [ ! -d "/proc/$pid" ]; then printf 'status=died\n'; exit 0; fi
-            if [ "$client" = curl ]; then
-                # The password is written to curl's own configuration document
-                # on standard input, so it is in no argument list in here
-                # either.
-                out=$(printf 'user = "opencode:%s"\n' "$OPENCODE_SERVER_PASSWORD" \
-                    | curl -s -m 5 -K - -w '\n%{http_code}' "http://$host:$port/api/info" 2>/dev/null)
-                code=$(printf '%s' "$out" | tail -n 1)
-                body=$(printf '%s' "$out" | sed '$d')
-            else
-                # The pinned executable, addressed to this server with
-                # "--server" so that it can never register a background
-                # service, and authenticating from its environment so the
-                # password is in no argument list here either.
-                body=$("$bin" api --server "http://$host:$port" GET /api/info 2>&1)
-                case "$body" in
-                    \{*) code=200 ;;
-                    *'rejected the password'*) code=401 ;;
-                    *) code=000 ;;
-                esac
-            fi
-            case "$code" in
-                200)
-                    printf 'status=ok\ncode=200\n'
-                    printf 'body=%s\n' "$(printf '%s' "$body" | head -c 4096 | tr -d '\n')"
-                    exit 0
-                    ;;
-                401|403)
-                    printf 'status=unauthorised\ncode=%s\n' "$code"
-                    exit 0
-                    ;;
-            esac
-            if [ "$waited" -ge "$deadline" ]; then printf 'status=timeout\ncode=%s\n' "$code"; exit 0; fi
-            sleep 1
-            waited=$((waited + 1))
-        done
-        SH;
-
-    private const TERMINATION = <<<'SH'
-        pid=$1; want=$2; marker=$3; bin=$4; grace=$5; var=$6
-        [ -d /proc/1 ] || { printf 'probe=unavailable\n'; exit 0; }
-        printf 'probe=ok\n'
-
-        state_of() {
-            line=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
-            rest=${line##*') '}
-            s=$(printf '%s' "$rest" | cut -d' ' -f1)
-            t=$(printf '%s' "$rest" | cut -d' ' -f20)
-            return 0
-        }
-
-        # Identity, re-established here and not inherited from an earlier
-        # command: a check made against a process that has since exited and had
-        # its id reused is worse than no check at all.
-        if [ ! -d "/proc/$pid" ]; then printf 'outcome=already_gone\nsignalled=no\n'; exit 0; fi
-        state_of "$pid" || { printf 'outcome=unreadable\nsignalled=no\n'; exit 0; }
-        [ "$s" = Z ] && { printf 'outcome=zombie\nsignalled=no\n'; exit 0; }
-        if [ "$want" != none ] && [ "$t" != "$want" ]; then printf 'outcome=recycled\nsignalled=no\n'; exit 0; fi
-        argv0=$(head -c 4096 "/proc/$pid/cmdline" 2>/dev/null | tr '\0' '\n' | head -n 1)
-        [ "$argv0" = "$bin" ] || { printf 'outcome=mismatch\nsignalled=no\n'; exit 0; }
-        uid=$(grep '^Uid:' "/proc/$pid/status" 2>/dev/null | head -n 1 | tr -s '\011 ' ' ' | cut -d' ' -f2)
-        [ -n "$uid" ] && [ "$uid" = "$(id -u)" ] || { printf 'outcome=foreign\nsignalled=no\n'; exit 0; }
-        [ -r "/proc/$pid/environ" ] || { printf 'outcome=unreadable\nsignalled=no\n'; exit 0; }
-        tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx -- "$var=$marker" \
-            || { printf 'outcome=unmarked\nsignalled=no\n'; exit 0; }
-        want=$t
-
-        gone=no
-        forced=no
-        kill -TERM "$pid" 2>/dev/null
-        i=0
-        while [ "$i" -lt "$grace" ]; do
-            if [ ! -d "/proc/$pid" ]; then gone=yes; break; fi
-            if state_of "$pid"; then
-                [ "$s" = Z ] && { gone=yes; break; }
-                [ "$t" != "$want" ] && { gone=yes; break; }
-            fi
-            sleep 1
-            i=$((i + 1))
-        done
-
-        if [ "$gone" = no ]; then
-            forced=yes
-            kill -KILL "$pid" 2>/dev/null
-            i=0
-            while [ "$i" -lt 10 ]; do
-                if [ ! -d "/proc/$pid" ]; then gone=yes; break; fi
-                if state_of "$pid"; then
-                    [ "$s" = Z ] && { gone=yes; break; }
-                    [ "$t" != "$want" ] && { gone=yes; break; }
-                fi
-                sleep 1
-                i=$((i + 1))
-            done
-        fi
-
-        if [ "$gone" = yes ]; then
-            printf 'outcome=terminated\nsignalled=yes\nforced=%s\n' "$forced"
-        else
-            printf 'outcome=alive\nsignalled=yes\nforced=%s\n' "$forced"
-        fi
-        SH;
 
     /*
     |--------------------------------------------------------------------------
@@ -1694,16 +1345,6 @@ class OpenCodeServer
      */
     private function parse(string $output): array
     {
-        $facts = [];
-
-        foreach (explode("\n", $output) as $line) {
-            [$key, $value] = array_pad(explode('=', trim($line), 2), 2, null);
-
-            if ($value !== null && preg_match('/^[a-z0-9_]+$/', (string) $key) === 1 && ! array_key_exists($key, $facts)) {
-                $facts[$key] = trim((string) $value);
-            }
-        }
-
-        return $facts;
+        return ContainerProcesses::parse($output);
     }
 }
