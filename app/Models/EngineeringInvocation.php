@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Enums\EngineeringInvocationState;
+use App\OpenCode\CollectionOutcome;
 use App\OpenCode\EngineeringSelection;
 use App\OpenCode\InvocationSnapshot;
 use App\OpenCode\PromptSubmission;
@@ -90,6 +91,7 @@ class EngineeringInvocation extends Model
             'shutdown' => 'array',
             'shutdown_confirmed' => 'boolean',
             'held' => 'boolean',
+            'collection' => 'array',
             'notes' => 'array',
             'prepared_at' => 'datetime',
             'server_started_at' => 'datetime',
@@ -325,6 +327,47 @@ class EngineeringInvocation extends Model
         ], fn ($value) => $value !== null));
     }
 
+    /** That native events are being collected, before there is an account of them. */
+    public function beginCollection(): bool
+    {
+        return $this->write(['collection_state' => CollectionOutcome::COLLECTING]);
+    }
+
+    /** How much of the native event stream was collected. Never read as an outcome of the work. */
+    public function recordCollection(CollectionOutcome $collection): bool
+    {
+        return $this->write([
+            'collection_state' => $collection->state,
+            'collection' => $this->encodeJson($collection->describe()),
+        ]);
+    }
+
+    /**
+     * What evidence this invocation left, wherever it can be read from.
+     *
+     * An interrupted Factory process never reported its collection, so its
+     * journal is asked instead. A live one is still writing, and is only said
+     * to be collecting.
+     */
+    public function eventCollection(): string
+    {
+        if ($this->collection_state === null) {
+            return 'none';
+        }
+
+        if ($this->collection_state === CollectionOutcome::COLLECTING) {
+            return $this->isResolved() || $this->ownerAlive() === false
+                ? CollectionOutcome::fromJournal((string) $this->getKey())?->summary() ?? 'its journal is missing'
+                : CollectionOutcome::COLLECTING;
+        }
+
+        return (new CollectionOutcome(
+            state: (string) $this->collection_state,
+            reasons: (array) ($this->collection['reasons'] ?? []),
+            counts: (array) ($this->collection['counts'] ?? []),
+        ))->summary();
+    }
+
     /** One sentence the Factory wrote about something it could not establish. */
     public function note(string $note): bool
     {
@@ -530,6 +573,7 @@ class EngineeringInvocation extends Model
             'execution_state' => $this->execution_state ?? 'none',
             'interruption_state' => $this->interruption_state ?? 'none',
             'shutdown_confirmed' => $this->shutdown_confirmed,
+            'event_collection' => $this->eventCollection(),
             'held' => (bool) $this->held,
             'failure' => $this->failure ?? 'none',
             'resolved_at' => $this->resolved_at?->toIso8601String() ?? 'not resolved',

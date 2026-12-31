@@ -1168,10 +1168,13 @@ class DevContainers
         );
 
         try {
-            return Process::env($this->environment($prepared->workspaceId(), $environment))
-                // An argument list, not a command string: nothing here reaches
-                // a shell.
-                ->start($invocation['invocation']);
+            // An argument list, not a command string: nothing here reaches a
+            // shell. And a handle that retains nothing: what a stream carries
+            // is engineering content, and it is read once by its consumer.
+            return new StreamedProcess(
+                Process::env($this->environment($prepared->workspaceId(), $environment)),
+                $invocation['invocation'],
+            );
         } catch (Throwable) {
             throw WorkspaceException::dockerMissing();
         }

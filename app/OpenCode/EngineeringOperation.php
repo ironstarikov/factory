@@ -34,7 +34,8 @@ use Throwable;
  *  3. the runtime and its configuration are established in the container;
  *  4. a private server is started;
  *  5. it is verified engineering-ready, which a started server is not;
- *  6. a native session is created, or an authorised one continued;
+ *  6. the native event stream is subscribed to and the runtime confirms it,
+ *     then a native session is created, or an authorised one continued;
  *  7. the submission intent is persisted, and only then is the prompt sent;
  *  8. execution is supervised to its deadline;
  *  9. work that reached the deadline is interrupted;
@@ -49,6 +50,14 @@ use Throwable;
  * confirm its own server dead has left a process running in a container that
  * holds the engineering credentials, and {@see InvocationOutcome::successful()}
  * is conjunctive precisely so that cannot be reported as a clean run.
+ *
+ * ## Evidence is not an outcome
+ *
+ * Native events are collected from before the prompt until after the server
+ * is stopped, in between the requests supervision makes. How complete that
+ * collection is gets recorded beside the four outcomes and never among them:
+ * failing to instrument an execution neither stops it, nor changes what it is
+ * reported to have done, nor goes unsaid.
  *
  * ## One invocation per workspace, and no recovery
  *
@@ -65,8 +74,8 @@ use Throwable;
  *
  * Not a strategy, not a queue and not a job. It reads no Factory Request
  * status and writes none; it dispatches nothing; it evaluates no objective; it
- * collects no event stream and calculates no cost. It is called with a request
- * that already has a prepared workspace, and it answers with an outcome.
+ * interprets no event and calculates no cost. It is called with a request that
+ * already has a prepared workspace, and it answers with an outcome.
  */
 class EngineeringOperation
 {
@@ -76,6 +85,7 @@ class EngineeringOperation
         private readonly OpenCodeServer $server,
         private readonly RuntimeReadiness $readiness,
         private readonly EngineeringInvocation $invocation,
+        private readonly EventAcquisition $acquisition,
         private readonly ExecutionSupervision $supervision,
         private readonly ExecutionHolds $holds,
     ) {}
@@ -239,6 +249,8 @@ class EngineeringOperation
         $submission = null;
         $supervised = null;
         $shutdown = null;
+        $collection = null;
+        $collected = null;
         $failure = null;
         $reason = null;
 
@@ -273,6 +285,14 @@ class EngineeringOperation
                     (string) $verified->refusal(),
                 );
             } else {
+                // Before the session as well as before the prompt: the
+                // runtime replays nothing, so what is not being listened for
+                // when it happens is not evidence later.
+                $collection = $this->acquisition->begin(
+                    $prepared, $running, (string) $record->getKey(), $sessionId !== null,
+                );
+                $record->beginCollection();
+
                 // 6 and 7. The submission intent is persisted before the
                 //    prompt is sent, and that ordering is the point: an
                 //    invocation found in "submitting" is one where the honest
@@ -289,6 +309,7 @@ class EngineeringOperation
                     [NativeSessions::REQUEST_KEY => (string) $record->factory_request_id],
                     $messageId,
                 );
+                $collection->drain();
 
                 // The one legitimate way an uncertain submission changes: the
                 // session is read for the identifier this invocation minted.
@@ -301,7 +322,9 @@ class EngineeringOperation
                 //    interrupts what reaches it. Both outcomes come back side
                 //    by side and neither overwrites the other.
                 if ($submission->accepted()) {
-                    $supervised = $this->supervision->execute($prepared, $running, $submission, $deadlineMs);
+                    $supervised = $this->supervision->execute(
+                        $prepared, $running, $submission, $deadlineMs, $collection->drain(...),
+                    );
                     $record->recordExecution($supervised);
                 }
             }
@@ -316,6 +339,10 @@ class EngineeringOperation
             //     "not confirmed stopped" about a process that was never
             //     started is a false alarm.
             if ($running !== null || $supervised?->interruption?->shutdown !== null) {
+                if ($supervised?->interruption?->shutdown === null) {
+                    $collection?->expectServerStop();
+                }
+
                 [$shutdown, $note] = $this->shutDown($prepared, $running, $supervised);
 
                 if ($note !== null) {
@@ -323,6 +350,18 @@ class EngineeringOperation
                 }
 
                 $record->recordShutdown($shutdown, $note);
+            }
+
+            // The stream ends with the server, so what is left of it is read
+            // after the server is gone and before anything is released.
+            if ($collection !== null) {
+                $collected = $collection->finish();
+                $record->recordCollection($collected);
+
+                if (! $collected->transportReleased) {
+                    $notes[] = 'the event subscription\'s own transport process was not confirmed gone from the '
+                        .'container. It is a client that reads events and performs no engineering work';
+                }
             }
         }
 
@@ -347,6 +386,7 @@ class EngineeringOperation
             supervised: $supervised,
             shutdown: $shutdown,
             serverStarted: $running !== null,
+            collection: $collected,
             failure: $failure,
             reason: $reason,
             notes: $notes,

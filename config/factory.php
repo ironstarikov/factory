@@ -461,6 +461,15 @@ return [
             'request_timeout' => env('FACTORY_OPENCODE_REQUEST_TIMEOUT', 60),
             'stream_idle_timeout' => env('FACTORY_OPENCODE_STREAM_IDLE_TIMEOUT', 120),
             'stream_shutdown_timeout' => env('FACTORY_OPENCODE_STREAM_SHUTDOWN_TIMEOUT', 10),
+
+            /*
+            | The largest single event a subscription will buffer, in bytes.
+            |
+            | One frame carries one event, and an event may quote a whole tool
+            | result. A frame past this is discarded as it arrives and counted,
+            | so that one event cannot exhaust the Factory's memory.
+            */
+            'stream_max_frame_bytes' => env('FACTORY_OPENCODE_STREAM_MAX_FRAME_BYTES', 16 * 1024 * 1024),
         ],
 
         /*
@@ -753,6 +762,57 @@ return [
                 */
                 'cleanup_deadline' => env('FACTORY_OPENCODE_CLEANUP_DEADLINE', 120),
             ],
+        ],
+
+        /*
+        |----------------------------------------------------------------------
+        | Native event collection
+        |----------------------------------------------------------------------
+        |
+        | The evidence an invocation leaves behind: an append-only journal of
+        | the safe, structured part of every native event, one file per
+        | invocation. Collection is instrumentation. No value here can fail,
+        | delay past its bounds, or change the outcome of engineering work.
+        |
+        */
+        'collection' => [
+            /*
+            | Where the journals are kept, on the Factory host.
+            |
+            | Outside every workspace, because evidence outlives the workspace
+            | it describes, and never mounted into a container. Nothing here is
+            | deleted automatically.
+            */
+            'path' => env('FACTORY_OPENCODE_EVENT_JOURNALS', storage_path('factory/events')),
+
+            /*
+            | How long a subscription may take to be confirmed by the runtime,
+            | in seconds. Measured at about 250 ms. Reaching it submits the
+            | prompt anyway and records the collection as incomplete.
+            */
+            'subscription_timeout' => env('FACTORY_OPENCODE_SUBSCRIPTION_TIMEOUT', 15),
+
+            /*
+            | How many times a lost subscription is opened again.
+            |
+            | Opening another collects what happens *next*. The runtime replays
+            | nothing, so it recovers nothing, and a collection that was ever
+            | disconnected stays incomplete however many times this succeeds.
+            */
+            'resubscriptions' => env('FACTORY_OPENCODE_RESUBSCRIPTIONS', 3),
+
+            /*
+            | How long the last events are waited for once the server has been
+            | stopped, in milliseconds. The stream ends with the server, so
+            | this is a ceiling and not a delay.
+            */
+            'final_drain' => env('FACTORY_OPENCODE_FINAL_DRAIN', 3000),
+
+            /*
+            | The largest one journal may grow, in bytes. Past it events are
+            | still drained and counted, and no longer recorded.
+            */
+            'max_journal_bytes' => env('FACTORY_OPENCODE_MAX_JOURNAL_BYTES', 256 * 1024 * 1024),
         ],
 
         /*

@@ -55,6 +55,15 @@ final class OpenCodeStream
     /** How many raw bytes have arrived. */
     private int $bytes = 0;
 
+    /** How many frames were discarded for exceeding the frame ceiling. */
+    private int $oversized = 0;
+
+    /** Whether the frame currently arriving is already past the ceiling. */
+    private bool $discarding = false;
+
+    /** When a byte last arrived, or reading began, on the monotonic clock. */
+    private ?int $lastByteAt = null;
+
     /** Why this stream is no longer open, once it is not. */
     private ?string $because = null;
 
@@ -78,6 +87,8 @@ final class OpenCodeStream
         private readonly Closure $terminator,
         /** How long to wait between reads when nothing has arrived, in microseconds. */
         private readonly int $pollMicroseconds = 50_000,
+        /** The largest single frame that will be buffered, in bytes, or null for no ceiling. */
+        private readonly ?int $maxFrameBytes = null,
     ) {}
 
     /**
@@ -102,18 +113,29 @@ final class OpenCodeStream
     public function events(): Generator
     {
         foreach ($this->chunks() as $chunk) {
-            $this->buffer .= $chunk;
-
-            while (($frame = $this->takeFrame()) !== null) {
-                if (trim($frame) === '') {
-                    continue;
-                }
-
-                $this->frames++;
-
-                yield self::parseFrame($frame);
+            foreach ($this->framesIn($chunk) as $event) {
+                yield $event;
             }
         }
+    }
+
+    /**
+     * Every complete frame that has already arrived, without waiting.
+     *
+     * The same stream, read by a consumer that has something else to do: the
+     * Factory supervises an execution and drains its events in between, in
+     * one process. An empty answer means nothing has arrived, and closed()
+     * says whether anything ever will.
+     *
+     * @return array<int, ServerSentEvent>
+     *
+     * @throws OpenCodeException When the stream has been silent past its idle timeout, having closed it.
+     */
+    public function poll(): array
+    {
+        $chunk = $this->closed ? null : $this->read();
+
+        return $chunk === null ? [] : iterator_to_array($this->framesIn($chunk), false);
     }
 
     /**
@@ -125,51 +147,94 @@ final class OpenCodeStream
      */
     public function chunks(): Generator
     {
-        $lastByteAt = hrtime(true);
-
         while (! $this->closed) {
+            $chunk = $this->read();
+
+            if ($chunk !== null) {
+                yield $chunk;
+            } elseif (! $this->closed) {
+                usleep($this->pollMicroseconds);
+            }
+        }
+    }
+
+    /**
+     * One read that never waits: bytes, or null when none had arrived.
+     *
+     * @throws OpenCodeException
+     */
+    private function read(): ?string
+    {
+        $this->lastByteAt ??= hrtime(true);
+
+        $chunk = $this->process->latestOutput();
+
+        if ($chunk === '' && ! $this->process->running()) {
+            // The subprocess ended. Anything already buffered by the handle is
+            // still owed to the consumer: the last frames of a stream are not
+            // less real for arriving as it closed.
             $chunk = $this->process->latestOutput();
 
-            if ($chunk !== '') {
-                $this->bytes += strlen($chunk);
-                $lastByteAt = hrtime(true);
+            $this->disconnected = true;
+            $this->closed = true;
+            $this->because = 'the transport subprocess ended, so the server closed the response or became '
+                .'unreachable';
+        }
 
-                yield $chunk;
+        if ($chunk !== '') {
+            $this->bytes += strlen($chunk);
+            $this->lastByteAt = hrtime(true);
+
+            return $chunk;
+        }
+
+        if (! $this->closed && (int) ((hrtime(true) - $this->lastByteAt) / 1_000_000_000) >= $this->idleTimeout) {
+            // A timeout is a failure and a close at the same time: the
+            // transport process is terminated before the failure is raised,
+            // because leaving one reading inside the container is exactly the
+            // leak this class exists to prevent.
+            $outcome = $this->close();
+
+            throw OpenCodeException::streamTimedOut($this->path, $this->idleTimeout, $outcome->terminated);
+        }
+
+        return null;
+    }
+
+    /**
+     * Every frame one read completed.
+     *
+     * A frame past the ceiling is dropped as it arrives rather than buffered
+     * to its end, and counted: a consumer has to be able to say that an event
+     * was there and could not be read.
+     *
+     * @return Generator<int, ServerSentEvent>
+     */
+    private function framesIn(string $chunk): Generator
+    {
+        $this->buffer .= $chunk;
+
+        while (($frame = $this->takeFrame()) !== null) {
+            if ($this->discarding || ($this->maxFrameBytes !== null && strlen($frame) > $this->maxFrameBytes)) {
+                $this->discarding = false;
+                $this->oversized++;
 
                 continue;
             }
 
-            if (! $this->process->running()) {
-                // The subprocess ended. Anything already buffered by the
-                // handle is still owed to the consumer: the last frames of a
-                // stream are not less real for arriving as it closed.
-                $remainder = $this->process->latestOutput();
-
-                if ($remainder !== '') {
-                    $this->bytes += strlen($remainder);
-
-                    yield $remainder;
-                }
-
-                $this->disconnected = true;
-                $this->closed = true;
-                $this->because = 'the transport subprocess ended, so the server closed the response or became '
-                    .'unreachable';
-
-                return;
+            if (trim($frame) === '') {
+                continue;
             }
 
-            if ((int) ((hrtime(true) - $lastByteAt) / 1_000_000_000) >= $this->idleTimeout) {
-                // A timeout is a failure and a close at the same time: the
-                // transport process is terminated before the failure is
-                // raised, because leaving one reading inside the container is
-                // exactly the leak this class exists to prevent.
-                $outcome = $this->close();
+            $this->frames++;
 
-                throw OpenCodeException::streamTimedOut($this->path, $this->idleTimeout, $outcome->terminated);
-            }
+            yield self::parseFrame($frame);
+        }
 
-            usleep($this->pollMicroseconds);
+        if ($this->maxFrameBytes !== null && strlen($this->buffer) > $this->maxFrameBytes) {
+            // Enough is kept to recognise a terminator split across reads.
+            $this->discarding = true;
+            $this->buffer = substr($this->buffer, -3);
         }
     }
 
@@ -304,6 +369,18 @@ final class OpenCodeStream
     public function frames(): int
     {
         return $this->frames;
+    }
+
+    /** How many frames were too large to be read, and were discarded. */
+    public function oversized(): int
+    {
+        return $this->oversized;
+    }
+
+    /** Whether part of a frame has arrived that was never completed. */
+    public function hasIncompleteFrame(): bool
+    {
+        return $this->discarding || trim($this->buffer) !== '';
     }
 
     public function bytes(): int

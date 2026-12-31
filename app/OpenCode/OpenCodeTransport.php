@@ -348,6 +348,7 @@ class OpenCodeTransport
             marker: $marker,
             idleTimeout: max(1, $idleTimeout ?? $this->streamIdleTimeout()),
             terminator: fn (): array => $this->terminateMarked($prepared, $connection, $marker),
+            maxFrameBytes: $this->streamMaxFrameBytes(),
         );
     }
 
@@ -638,6 +639,11 @@ class OpenCodeTransport
     private function streamIdleTimeout(): int
     {
         return max(1, (int) config('factory.opencode.transport.stream_idle_timeout'));
+    }
+
+    private function streamMaxFrameBytes(): int
+    {
+        return max(1024, (int) config('factory.opencode.transport.stream_max_frame_bytes'));
     }
 
     private function streamShutdownTimeout(): int

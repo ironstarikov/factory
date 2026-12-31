@@ -29,6 +29,7 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 engineering execution completion | **Implemented** |
 | OpenCode 2 engineering interruption and timeouts | **Implemented** |
 | OpenCode 2 durable engineering invocation | **Implemented** |
+| OpenCode 2 native event collection | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -4949,9 +4950,8 @@ A stream ends in one of three ways, and reports which:
 | The far end went away | the generator returns, `disconnected()` is true, nothing is raised |
 | Nothing arrived at all for `FACTORY_OPENCODE_STREAM_IDLE_TIMEOUT` (120 s) | `stream_timed_out`, after the container-side client is terminated |
 
-Nothing here interprets an event. There is no event taxonomy, no payload
-schema, no durable-sequence handling, no session correlation and no
-persistence.
+Nothing in the transport interprets an event. Reading, keeping and accounting
+for them is [native event collection](#native-event-collection--opencode-2).
 
 ### Sensitive data
 
@@ -6560,8 +6560,9 @@ failed to name its message look exactly like one that did.
   stats routes, no cost. The study measured a root session's row reporting
   about a fiftieth of what an invocation actually spent, so the accounting that
   closes that gap is its own milestone.
-- **No event collection.** The native event stream is not subscribed to; the
-  record is assembled from the same polled routes completion detection uses.
+- **The outcomes come from polled routes, not from events.** The native stream
+  is collected as evidence beside them — see [the next
+  chapter](#native-event-collection--opencode-2) — and decides none of them.
 - **Nothing is executed by the Factory's own pipeline.** No queue integration,
   no strategy, no publishing, no objective evaluation. `factory:opencode:invoke`
   is an administrative command, restricted to simulated providers.
@@ -6575,6 +6576,143 @@ failed to name its message look exactly like one that did.
   change until re-measured. The Factory degrades honestly if it stops being
   accepted — the runtime mints an identifier, the record keeps both, and the
   divergence is visible — but the uncertain-submission resolution depends on it.
+
+## Native event collection — OpenCode 2
+
+**Implemented.** While a durable engineering invocation runs, the Factory now
+collects the native event stream and keeps the safe, structured part of it. It
+interprets nothing, reconciles nothing and calculates nothing: this chapter is
+about having evidence, and about knowing how much of it there is.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\EventAcquisition` | Begins a collection against a verified server. |
+| `App\OpenCode\EventCollection` | One invocation's collection: subscribe, drain, reopen, finish. Never raises. |
+| `App\OpenCode\NativeEvent` | Which fields of which event types may be kept, and the shape each must have. |
+| `App\OpenCode\EventSequences` | Gaps, duplicates and late arrivals in the runtime's own numbering. |
+| `App\OpenCode\EventJournal` | The append-only file. |
+| `App\OpenCode\CollectionOutcome` | How complete the evidence is, and every reason it is not. |
+
+### How it runs
+
+There is no worker, queue, thread or second process. Supervision already
+alternates short native requests with short pauses, and the stream is drained
+between them, including during interruption. The longest it goes unread is one
+native request; the events wait in the pipe.
+
+1. After readiness and **before the session is created**, the Factory
+   subscribes and waits for the runtime's own `server.connected`, which is the
+   confirmation that the subscription is live.
+2. The prompt is submitted and execution supervised as before.
+3. The server is stopped, the stream ends with it, and what remained is read.
+4. The transport process is terminated inside the container and the journal is
+   closed.
+
+If the subscription cannot be confirmed within
+`FACTORY_OPENCODE_SUBSCRIPTION_TIMEOUT` (15 s), **the prompt is submitted
+anyway** and the collection says so. Instrumentation does not decide whether
+engineering work happens.
+
+### The journal
+
+`storage/factory/events/<invocation id>.jsonl` (`FACTORY_OPENCODE_EVENT_JOURNALS`),
+mode 0600, outside every workspace because evidence outlives the workspace it
+describes. One JSON object per line, written as it is drained:
+
+| `record` | Meaning |
+| --- | --- |
+| `opened` | Format version and invocation. |
+| `subscribed` | The runtime confirmed subscription number `segment`. |
+| `event` | One event. `at` is when the Factory recorded it, `created` is the runtime's clock, `n` its ordinal among everything received. |
+| `gap`, `duplicate`, `malformed` | What was observed to be wrong, where it was observed. |
+| `disconnected`, `subscription_failed`, `ended` | How a subscription finished. `ended` is only ever the Factory stopping the server. |
+| `incomplete` | A reason, the moment it became true. |
+| `closed` | The outcome, written once and last. |
+
+```json
+{"record":"event","at":1798759626012,"n":41,"segment":1,"id":"evt_…","type":"session.step.ended",
+ "created":1798759625790,"aggregate":"ses_…","seq":14,"session":"ses_…",
+ "fields":{"message":"msg_…","tokens_input":1000,"tokens_output":100,"cost":0.0012,"finish":"tool-calls"}}
+```
+
+**Fields are extracted, never redacted.** Each known type lists what may be
+kept, and each value must also *be* an identifier, a number, a timestamp or a
+flag, because a tool name is chosen by a model and an error body by a provider.
+A listed field with the wrong shape is dropped and named under `withheld`, as is
+any value containing a credential this invocation delivered. An unknown type
+keeps its envelope with `"recognised":false`. Token fragments (`*.delta`) are
+counted and not written; they show as skipped values of `n`.
+
+### What "complete" claims
+
+`collection_state` and `collection` sit beside the invocation's four outcomes
+and are read by none of them. A successful execution may have incomplete
+evidence; an interrupted one may have complete evidence.
+
+| State | Meaning |
+| --- | --- |
+| `collecting` | Not finished. If the Factory process is gone, the journal is read instead and reported as `never_closed`. |
+| `complete` | Confirmed before the prompt, one subscription until the Factory stopped the server, every frame readable, every gap accounted for. |
+| `incomplete` | Anything else, with every reason. |
+| `unavailable` | No subscription was ever confirmed. |
+
+**Reopening recovers nothing.** A lost subscription is opened again up to
+`FACTORY_OPENCODE_RESUBSCRIPTIONS` (3) times so that later events are still
+seen. The runtime replays nothing, so the collection stays incomplete even when
+no gap can be seen.
+
+**A sequence gap is not proof of loss.** The feasibility study called the
+numbering gap-free; on the stream it is not. The runtime persists a
+`session.usage.recorded` event for each generated title or compaction, which
+takes a number and is never published — so an ordinary invocation always skips
+one. It is followed by a `session.usage.updated` that no finished step explains,
+and a single missing number is marked `unpublished_usage` only while there are
+such unexplained totals to match. It is always still reported, and a gap across
+a disconnection is never explained this way.
+
+### What the containers actually did
+
+Against the pinned 2.7.0 runtime on `linux/arm64-musl` with the simulated
+provider and no paid model call:
+
+| Demonstrated | Result |
+| --- | --- |
+| Whole tree captured | 143 events recorded from 4 sessions: the root, two parallel descendants and a nested one |
+| Events after the root's first success | 71, over a further 12.4 s; the root reported success three times |
+| Recorded as it happened | at most 636 ms between an event and its line on disk |
+| Failures and a deadline | 401, retried 500s, a tool that does not exist, a non-zero exit and native interruption, all as structured fields; execution `timeout`, collection `complete` |
+| Subscription killed in the container | reopened within a second; execution successful, collection `incomplete` |
+| Killed at a busy moment | 37 consecutive root events and the start of a descendant lost, and reported as `disconnected`, `sequence_gap`, `beginning_not_observed` |
+| Factory killed with `kill -9` | 72 events readable afterwards, reported `incomplete (never_closed)` |
+| No disclosure | no journal contained the prompt, reasoning, command, output, error text, key or file name canaries |
+| No abandoned transport | none after any invocation that finished |
+
+Heartbeats arrived every 15 s, and chunks carried anything from part of a frame
+to several. Duplicates were never seen from the real runtime and are exercised
+in the test suite only, as are malformed and oversized events.
+
+One defect in the existing transport was found and corrected on the way. The
+ordinary process handle retains all output, moving it past a megabyte into a
+file in the system temporary directory that survives `kill -9`. For this stream
+that is prompts and tool output at rest, so a stream's output is no longer
+retained at all (`App\Workspaces\StreamedProcess`).
+
+### Remaining limitations
+
+- **`complete` is the strongest claim the stream supports, not a proof.** Job
+  updates, tool progress, fragments and usage totals carry no sequence number,
+  and neither does an event lost after the last one seen.
+- **The unpublished-usage rule is an inference** about one pinned version. A
+  single event genuinely lost beside a generated title would be marked the same
+  way, which is why the gap is reported either way.
+- **A killed Factory leaves its subscription client in the container**, with the
+  server it was reading. Stopping that server ends both, which was measured.
+- **A line reaches the operating system immediately and the disk at the end.** A
+  killed process loses at most one line; a host that loses power may lose more.
+- **Opening a lost subscription again costs supervision a few container
+  commands**, taken from the same deadline.
+- **Journals are never deleted.** Each is bounded (256 MB, after which events are
+  counted and not recorded) and their number is not.
 
 ## Developing the Factory itself
 

@@ -4,6 +4,7 @@ namespace App\OpenCode;
 
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\WorkspaceException;
+use Closure;
 
 /**
  * Whether an accepted engineering prompt has actually finished executing.
@@ -93,6 +94,7 @@ class ExecutionCompletion
      * retries and nothing waits behind another process.
      *
      * @param  int|null  $ceilingMs  An observation ceiling imposed by the caller, in place of the configured one.
+     * @param  (Closure(): void)|null  $between  Called between native reads. It must return promptly.
      *
      * @throws OpenCodeException A failure in the workspace or the handles themselves, which is not an outcome.
      */
@@ -101,6 +103,7 @@ class ExecutionCompletion
         RunningServer $running,
         PromptSubmission $submission,
         ?int $ceilingMs = null,
+        ?Closure $between = null,
     ): ExecutionOutcome {
         $this->confirmWorkspace($prepared, $running, $submission);
 
@@ -168,7 +171,7 @@ class ExecutionCompletion
 
         while (true) {
             try {
-                $look = $this->observer->observe($prepared, $running, $tree, $anchor, $startedAt);
+                $look = $this->observer->observe($prepared, $running, $tree, $anchor, $startedAt, $between);
             } catch (OpenCodeException|WorkspaceException $e) {
                 // A failure to observe is never a conclusion about the work.
                 return $this->outcome(

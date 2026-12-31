@@ -65,6 +65,13 @@ final readonly class InvocationOutcome
          * leaves a process in a container.
          */
         public bool $serverStarted = false,
+        /**
+         * How much of the native event stream was collected, when any was.
+         *
+         * About the evidence and not about the work, which is why nothing
+         * below reads it except to report it.
+         */
+        public ?CollectionOutcome $collection = null,
         /** The named failure that ended the invocation early, when one did. */
         public ?string $failure = null,
         /** One sentence about it, written by the Factory. */
@@ -196,6 +203,7 @@ final readonly class InvocationOutcome
             'interruption' => $this->supervised?->interruption?->state ?? 'none',
             'server_started' => $this->serverStarted,
             'server_stopped' => $this->cleanlyStopped(),
+            'event_collection' => $this->collection?->summary() ?? 'not begun',
             'workspace_held' => $this->requiresAdministrativeResolution(),
             'durably_recorded' => $this->recorded,
             'failure' => $this->failure,

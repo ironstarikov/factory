@@ -539,6 +539,22 @@ class ApiTransportTest extends TestCase
         $this->assertSame("one\ntwo", $events[3]->data);
     }
 
+    public function test_polling_a_stream_takes_what_has_arrived_and_never_waits(): void
+    {
+        $stream = $this->streamOf(['data: a'."\n", "\n".'data: b'."\n\n".'data: c'."\n\n", 'data: cut']);
+
+        $this->assertSame([], $stream->poll());
+        $this->assertSame(['b', 'c'], array_slice(array_column($stream->poll(), 'data'), 1));
+        $this->assertSame([], $stream->poll());
+        $this->assertFalse($stream->closed());
+
+        // Nothing more, and the client is gone: ended, with a frame cut off.
+        $this->assertSame([], $stream->poll());
+        $this->assertTrue($stream->disconnected());
+        $this->assertTrue($stream->hasIncompleteFrame());
+        $this->assertSame([], $stream->poll());
+    }
+
     public function test_an_incomplete_trailing_frame_is_never_yielded(): void
     {
         $stream = $this->streamOf([

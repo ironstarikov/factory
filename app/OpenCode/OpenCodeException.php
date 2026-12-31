@@ -1113,6 +1113,15 @@ class OpenCodeException extends RuntimeException
         ));
     }
 
+    public static function eventJournalUnusable(string $because): self
+    {
+        return self::because('event_journal_unusable', sprintf(
+            'The event journal of this invocation cannot be used: %s. The evidence is incomplete and the engineering '
+                .'work is unaffected.',
+            $because,
+        ));
+    }
+
     public static function streamTimedOut(string $path, int $seconds, bool $terminated): self
     {
         return self::because('stream_timed_out', sprintf(

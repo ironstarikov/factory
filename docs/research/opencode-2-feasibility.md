@@ -944,7 +944,11 @@ Subscription was established **before** prompting, over the container-exec trans
 
 ### Ordering, duplication, omission
 
-- **Per session**: ordering is guaranteed by `durable.seq`, monotonic and gap-free per `aggregateID`.
+- **Per session**: ordering is guaranteed by `durable.seq`, monotonic per `aggregateID`.
+  **Correction (5.1.5a): it is not gap-free on the stream.** `session.usage.recorded` — persisted for a title, a
+  compaction or a generation — takes a sequence number and is not published: the stream's `types` parameter refuses it
+  exactly as it refuses a type that does not exist. Every invocation that generates a title therefore skips one number
+  having lost nothing.
 - **Across concurrent subagents**: **no global ordering.** Each session has its own sequence; the merged stream interleaves. Timestamps are the only cross-session ordering, and three sessions emitted events within the same millisecond. **Do not rely on cross-session ordering.**
 - **Not every event carries `durable`**: **46 of 53** in one capture. Lifecycle events do; some do not. Deduplication must tolerate undurable events.
 - **Delivery after apparent completion**: **yes, demonstrated.** Events continued for ~900 ms after the root's first `execution.succeeded`, including two further `execution.started`/`succeeded` pairs.

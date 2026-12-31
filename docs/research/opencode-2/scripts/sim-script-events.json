@@ -1,0 +1,106 @@
+{
+  "_comment": "Milestone 5.1.5a. Everything an event journal must not keep, in one invocation: reasoning, a shell command and its output, a provider error quoting a key (401) and one that is retried (500), a tool that does not exist, and a last command long enough to be interrupted by a deadline. Every one carries a \"canary\" to search the journal for.",
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": {
+      "repeat_last": true,
+      "turns": [
+        {
+          "text": "Failure capture"
+        }
+      ]
+    },
+    "primary": {
+      "repeat_last": true,
+      "turns": [
+        {
+          "reasoning": "secret-canary-reasoning about it",
+          "tool_calls": [
+            {
+              "name": "shell",
+              "arguments": {
+                "command": "echo secret-canary-output; exit 3"
+              }
+            },
+            {
+              "name": "read",
+              "arguments": {
+                "path": "NOPE_MISSING.txt"
+              }
+            },
+            {
+              "name": "bogus_tool",
+              "arguments": {
+                "a": 1
+              }
+            }
+          ]
+        },
+        {
+          "tool_calls": [
+            {
+              "name": "subagent",
+              "arguments": {
+                "agent": "alpha",
+                "description": "a half",
+                "prompt": "x"
+              }
+            },
+            {
+              "name": "subagent",
+              "arguments": {
+                "agent": "beta",
+                "description": "b half",
+                "prompt": "y"
+              }
+            }
+          ]
+        },
+        {
+          "tool_calls": [
+            {
+              "name": "shell",
+              "arguments": {
+                "command": "sleep 300",
+                "timeout": 290000
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "worker-a": {
+      "repeat_last": true,
+      "turns": [
+        {
+          "error": {
+            "status": 500,
+            "body": {
+              "error": {
+                "message": "upstream exploded secret-canary-error",
+                "type": "server_error"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "worker-b": {
+      "repeat_last": true,
+      "turns": [
+        {
+          "error": {
+            "status": 401,
+            "body": {
+              "error": {
+                "message": "invalid api key sk-secret-canary",
+                "type": "invalid_request_error",
+                "code": "invalid_api_key"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

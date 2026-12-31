@@ -4,6 +4,7 @@ namespace App\OpenCode;
 
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\WorkspaceException;
+use Closure;
 
 /**
  * Stopping engineering work that is running, and establishing that it stopped.
@@ -101,6 +102,7 @@ class ExecutionInterruption
      *
      * @param  string  $rootSessionId  The session the prompt was submitted to.
      * @param  int|null  $since  The runtime's clock as of the operation's anchor, scoping the tree to this operation.
+     * @param  (Closure(): void)|null  $between  Called between native requests. It must return promptly.
      *
      * @throws OpenCodeException Handles that are not this workspace's, which is not an outcome.
      */
@@ -109,6 +111,7 @@ class ExecutionInterruption
         RunningServer $running,
         string $rootSessionId,
         ?int $since = null,
+        ?Closure $between = null,
     ): InterruptionOutcome {
         if (! hash_equals($prepared->workspaceId(), $running->workspaceId())) {
             throw OpenCodeException::staleConnection(sprintf(
@@ -138,7 +141,7 @@ class ExecutionInterruption
 
         while (true) {
             try {
-                $look = $this->observer->observe($prepared, $running, $state->tree, $since ?? 0, $startedAt);
+                $look = $this->observer->observe($prepared, $running, $state->tree, $since ?? 0, $startedAt, $between);
             } catch (OpenCodeException|WorkspaceException $e) {
                 // A failure to observe is never a conclusion about the work —
                 // in this direction least of all, because the thing that would
@@ -175,7 +178,7 @@ class ExecutionInterruption
                     );
                 }
 
-                $refusal = $this->interruptTree($prepared, $running, $state);
+                $refusal = $this->interruptTree($prepared, $running, $state, $between);
 
                 if ($refusal !== null) {
                     return $this->escalate(
@@ -228,6 +231,7 @@ class ExecutionInterruption
         PreparedWorkspace $prepared,
         RunningServer $running,
         InterruptionState $state,
+        ?Closure $between,
     ): ?array {
         $state->rounds++;
         $accepted = 0;
@@ -247,6 +251,10 @@ class ExecutionInterruption
 
                 $state->interrupts[] = SessionInterrupt::refused($sessionId, $e->getMessage(), $failure, $depth);
                 $refusals[] = $failure;
+            }
+
+            if ($between !== null) {
+                $between();
             }
         }
 

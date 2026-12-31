@@ -4,6 +4,7 @@ namespace App\OpenCode;
 
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\WorkspaceException;
+use Closure;
 
 /**
  * One composite look at what a runtime is doing for one engineering
@@ -47,6 +48,7 @@ class ExecutionObserver
      * @param  SessionTree  $tree  The sessions known to belong to the operation.
      * @param  int  $since  The runtime's own clock, as of the operation's anchor.
      * @param  int  $startedAt  The caller's `hrtime(true)` origin, for the observation's own stamp.
+     * @param  (Closure(): void)|null  $between  Called between native reads, by a caller with something else to attend to.
      * @return array{observation: ExecutionObservation, tree: SessionTree, sessions: array<string, NativeSession>, jobs: array<int, NativeJob>}
      *
      * @throws OpenCodeException
@@ -58,16 +60,22 @@ class ExecutionObserver
         SessionTree $tree,
         int $since,
         int $startedAt,
+        ?Closure $between = null,
     ): array {
+        $between ??= static fn () => null;
         $sessions = [];
 
         foreach ($this->activity->sessions($prepared, $running) as $session) {
             $sessions[$session->id] = $session;
         }
 
+        $between();
         $jobs = $this->activity->jobs($prepared, $running);
+        $between();
         $active = $this->sessions->active($prepared, $running);
+        $between();
         $permissions = $this->activity->permissions($prepared, $running);
+        $between();
 
         $before = $tree;
         $tree = $tree->expand($sessions, $jobs, $active, $since);
@@ -96,6 +104,7 @@ class ExecutionObserver
 
         foreach ($tree->ids as $sessionId) {
             $forms = $this->activity->forms($prepared, $running, $sessionId);
+            $between();
 
             if ($forms === null) {
                 $unobserved[] = $sessionId;

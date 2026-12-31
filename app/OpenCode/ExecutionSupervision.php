@@ -4,6 +4,7 @@ namespace App\OpenCode;
 
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\WorkspaceException;
+use Closure;
 
 /**
  * One engineering execution, given a deadline and stopped when it runs out.
@@ -67,6 +68,8 @@ class ExecutionSupervision
      * deadline is what it reaches.
      *
      * @param  int|null  $deadlineMs  This execution's deadline, in place of the configured one.
+     * @param  (Closure(): void)|null  $between  Called between native requests, throughout. It must return promptly
+     *                                           and must not raise: it has no say in what supervision concludes.
      *
      * @throws OpenCodeException A failure in the workspace or the handles themselves, which is not an outcome.
      * @throws WorkspaceException
@@ -76,11 +79,12 @@ class ExecutionSupervision
         RunningServer $running,
         PromptSubmission $submission,
         ?int $deadlineMs = null,
+        ?Closure $between = null,
     ): SupervisedExecution {
         $startedAt = hrtime(true);
         $deadline = $deadlineMs ?? $this->deadlineMs();
 
-        $execution = $this->completion->await($prepared, $running, $submission, $deadline);
+        $execution = $this->completion->await($prepared, $running, $submission, $deadline, $between);
 
         $because = $this->reasonToInterrupt($execution);
 
@@ -110,6 +114,7 @@ class ExecutionSupervision
                 $running,
                 (string) $submission->sessionId,
                 $execution->anchor,
+                $between,
             );
         } catch (OpenCodeException|WorkspaceException $e) {
             // Interruption refuses handles that are not this workspace's, and

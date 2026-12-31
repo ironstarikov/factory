@@ -28,6 +28,9 @@ trait PreparesOpenCodeFixtures
     /** The configured artifact cache for one test. */
     private string $openCodeCache;
 
+    /** Where event journals are written for one test. */
+    private string $eventJournals;
+
     /** The faked container: its platform, its files and what it reports. */
     private array $fakeContainer = [];
 
@@ -79,6 +82,10 @@ trait PreparesOpenCodeFixtures
         $this->openCodeCache ??= $this->openCodeTemporaryDirectory();
 
         config()->set('factory.opencode.cache', $this->openCodeCache);
+
+        // Outside the cache, whose contents tests assert about.
+        $this->eventJournals ??= $this->openCodeTemporaryDirectory();
+        config()->set('factory.opencode.collection.path', $this->eventJournals);
         config()->set('factory.opencode.version', $version);
 
         $releases = [];
@@ -119,6 +126,10 @@ trait PreparesOpenCodeFixtures
     {
         if (isset($this->openCodeCache) && is_dir($this->openCodeCache)) {
             exec('rm -rf '.escapeshellarg($this->openCodeCache));
+        }
+
+        if (isset($this->eventJournals) && is_dir($this->eventJournals)) {
+            exec('rm -rf '.escapeshellarg($this->eventJournals));
         }
 
         foreach ($this->providedCredentials as $name) {

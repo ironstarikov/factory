@@ -7,7 +7,9 @@ use App\Enums\FactoryRequestStatus;
 use App\Enums\QualificationStrategy;
 use App\Models\EngineeringInvocation;
 use App\Models\FactoryRequest;
+use App\OpenCode\CollectionOutcome;
 use App\OpenCode\EngineeringOperation;
+use App\OpenCode\EventJournal;
 use App\OpenCode\ExecutionHold;
 use App\OpenCode\ExecutionHolds;
 use App\OpenCode\ExecutionOutcome;
@@ -17,13 +19,17 @@ use App\OpenCode\NativeSessions;
 use App\OpenCode\OpenCodeConfiguration;
 use App\OpenCode\OpenCodeException;
 use App\OpenCode\OpenCodeInstallation;
+use App\OpenCode\OpenCodeTransport;
 use App\OpenCode\PromptSubmission;
 use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
+use Closure;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\Concerns\PreparesDevContainerFixtures;
 use Tests\Concerns\PreparesOpenCodeFixtures;
+use Tests\Doubles\ScriptedEventFeed;
+use Tests\Doubles\ScriptedEventTransport;
 use Tests\TestCase;
 
 /**
@@ -64,6 +70,9 @@ class DurableEngineeringInvocationTest extends TestCase
     private PreparedWorkspace $prepared;
 
     private FactoryRequest $request;
+
+    /** Something that happens while the Factory is making a request. */
+    private ?Closure $duringRequests = null;
 
     private const SESSION = 'ses_factory0000000000000001';
 
@@ -578,9 +587,179 @@ class DurableEngineeringInvocationTest extends TestCase
 
     /*
     |--------------------------------------------------------------------------
+    | Native event evidence
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_the_subscription_is_confirmed_before_the_session_is_created_or_the_prompt_is_sent(): void
+    {
+        $confirmed = [];
+
+        $transport = $this->collecting(function (string $method, string $path) use (&$confirmed): void {
+            if ($method === 'POST' && ($path === '/api/session' || str_ends_with($path, '/prompt'))) {
+                $record = EngineeringInvocation::query()->firstOrFail();
+                $confirmed[$path] = in_array('subscribed', $this->journalled((string) $record->getKey()), true);
+                $this->assertSame(CollectionOutcome::COLLECTING, $record->collection_state);
+            }
+        });
+
+        $outcome = $this->invoke();
+
+        $this->assertTrue($outcome->successful(), $outcome->summary());
+        $this->assertSame([true, true], array_values($confirmed));
+        $this->assertCount(1, $transport->opened);
+        $this->assertSame(1, $transport->terminated);
+    }
+
+    public function test_events_are_collected_while_execution_is_supervised_and_until_the_server_is_stopped(): void
+    {
+        $sequence = 0;
+        $midway = 0;
+
+        $this->collecting(function (string $method, string $path, ScriptedEventFeed $feed) use (&$sequence, &$midway): void {
+            if ($path === '/api/experimental/job') {
+                // Every observation finds that the last one's events are
+                // already on disk, and the root "succeeds" more than once.
+                $record = EngineeringInvocation::query()->firstOrFail();
+                $midway = max($midway, count(array_keys($this->journalled((string) $record->getKey()), 'event', true)));
+                $feed->durable('session.execution.succeeded', self::SESSION, $sequence++);
+            }
+        });
+
+        $outcome = $this->invoke();
+        $record = $this->recorded($outcome);
+
+        $this->assertTrue($outcome->successful(), $outcome->summary());
+        $this->assertGreaterThan(1, $midway);
+        $this->assertSame($sequence, $outcome->collection?->counts['recorded']);
+        $this->assertSame(CollectionOutcome::COMPLETE, $record->collection_state);
+        $this->assertSame([], $record->collection['reasons']);
+        $this->assertStringContainsString('complete', $record->eventCollection());
+    }
+
+    public function test_a_failed_subscription_is_recorded_and_the_execution_is_exactly_what_it_would_have_been(): void
+    {
+        $transport = $this->collecting();
+        $transport->feeds = fn () => throw OpenCodeException::eventJournalUnusable('anything at all');
+
+        $outcome = $this->invoke();
+        $record = $this->recorded($outcome);
+
+        $this->assertTrue($outcome->successful(), $outcome->summary());
+        $this->assertSame(ExecutionOutcome::COMPLETED, $record->execution_state);
+        $this->assertNull($record->failure);
+        $this->assertSame(CollectionOutcome::UNAVAILABLE, $record->collection_state);
+        $this->assertContains('not_subscribed_before_submission', $record->collection['reasons']);
+    }
+
+    public function test_a_lost_subscription_leaves_a_successful_execution_with_incomplete_evidence(): void
+    {
+        $this->collecting(function (string $method, string $path, ScriptedEventFeed $feed): void {
+            if (str_ends_with($path, '/prompt')) {
+                $feed->end();
+            }
+        });
+
+        $outcome = $this->invoke();
+
+        $this->assertTrue($outcome->successful(), $outcome->summary());
+        $this->assertSame(CollectionOutcome::INCOMPLETE, $this->recorded($outcome)->collection_state);
+        $this->assertContains('disconnected', $outcome->collection?->reasons);
+    }
+
+    public function test_complete_evidence_does_not_improve_an_execution_that_had_to_be_interrupted(): void
+    {
+        $this->collecting(function (string $method, string $path, ScriptedEventFeed $feed): void {
+            if (str_ends_with($path, '/interrupt')) {
+                $feed->durable('session.execution.interrupted', self::SESSION, 0, ['reason' => 'user']);
+            }
+        });
+
+        $outcome = $this->invoke(
+            ['/api/session/active' => [$this->answer([]), $this->answer([self::SESSION])]],
+            deadlineMs: 1,
+        );
+
+        $this->assertFalse($outcome->successful());
+        $this->assertSame(ExecutionOutcome::TIMEOUT, $this->recorded($outcome)->execution_state);
+
+        // What the runtime said about being interrupted is part of it.
+        $this->assertSame(CollectionOutcome::COMPLETE, $outcome->collection?->state);
+        $this->assertSame(1, $outcome->collection->counts['recorded']);
+    }
+
+    public function test_an_interrupted_factory_process_is_answered_for_by_its_journal(): void
+    {
+        $stranded = $this->stranded();
+        $stranded->beginCollection();
+        $journal = EventJournal::create((string) $stranded->getKey());
+        $journal->append('subscribed', ['segment' => 1]);
+        $journal->append('event', ['type' => 'session.created']);
+
+        $this->assertSame('incomplete — 1 event(s) recorded (never_closed)', $stranded->eventCollection());
+
+        // Abandoning it changes the lock and not the evidence.
+        $stranded->abandon('looked at');
+        $this->assertSame('incomplete — 1 event(s) recorded (never_closed)', $stranded->refresh()->eventCollection());
+    }
+
+    public function test_neither_the_prompt_nor_a_credential_reaches_the_journal(): void
+    {
+        $this->collecting(function (string $method, string $path, ScriptedEventFeed $feed): void {
+            if (str_ends_with($path, '/prompt')) {
+                $feed->durable('session.inbox.enqueued', self::SESSION, 0, [
+                    'inboxID' => 'msg_1', 'item' => ['type' => 'user', 'payload' => ['text' => self::PROMPT]],
+                ])->durable('session.tool.input.started', self::SESSION, 1, [
+                    'id' => 'call_1', 'name' => 'sim-canary-DEEPSEEK-0001',
+                ]);
+            }
+        });
+
+        $outcome = $this->invoke();
+        $journal = (string) file_get_contents((string) $outcome->collection?->journal);
+
+        $this->assertSame(2, $outcome->collection?->counts['recorded']);
+        $this->assertStringNotContainsString(self::PROMPT, $journal);
+        $this->assertStringNotContainsString('sim-canary-DEEPSEEK-0001', $journal);
+        $this->assertStringContainsString('"withheld":["tool"]', $journal);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Helpers
     |--------------------------------------------------------------------------
     */
+
+    /**
+     * Give the next invocation a live event stream, which ends when its
+     * server does.
+     *
+     * @param  (callable(string, string, ScriptedEventFeed): void)|null  $during  Called for every request the Factory makes.
+     */
+    private function collecting(?callable $during = null): ScriptedEventTransport
+    {
+        $this->app->singleton(OpenCodeTransport::class, ScriptedEventTransport::class);
+
+        /** @var ScriptedEventTransport $transport */
+        $transport = $this->app->make(OpenCodeTransport::class);
+        $transport->feeds = fn (): ScriptedEventFeed => (new ScriptedEventFeed(
+            fn (): bool => $this->launchedProcess() !== null,
+        ))->connected();
+
+        $this->duringRequests = function (string $method, string $path) use ($during, $transport): void {
+            if ($during !== null && $transport->opened !== []) {
+                $during($method, $path, end($transport->opened));
+            }
+        };
+
+        return $transport;
+    }
+
+    /** @return array<int, string> */
+    private function journalled(string $invocationId): array
+    {
+        return array_column(iterator_to_array(EventJournal::read(EventJournal::pathFor($invocationId)), false), 'record');
+    }
 
     /**
      * Perform one invocation against the faked runtime.
@@ -602,6 +781,10 @@ class DurableEngineeringInvocationTest extends TestCase
             'onRequest' => function (string $method, string $path): void {
                 if (str_ends_with($path, '/interrupt')) {
                     $this->fakeContainer['responses']['/api/session/active'] = $this->answer([]);
+                }
+
+                if ($this->duringRequests !== null) {
+                    ($this->duringRequests)($method, $path);
                 }
             },
         ]);
