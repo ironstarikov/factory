@@ -1,0 +1,35 @@
+{
+  "_comment": "Milestone 5.1.4b. Reproduces the premature-completion scenario of the feasibility study's section 18 against the real pinned runtime: the primary writes a file, delegates to two subagents in parallel, one of which delegates again, and the parent is woken by each background result after it has already reported execution.succeeded. The nested worker takes long enough that a naive observer stopping at the root's first success would miss EXPERIMENT_NESTED.txt entirely.",
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": { "repeat_last": true, "turns": [ { "text": "Completion detection experiment", "usage": {"prompt_tokens": 11, "completion_tokens": 3} } ] },
+    "primary": {
+      "repeat_last": true,
+      "turns": [
+        { "tool_calls": [ { "name": "write", "arguments": { "path": "EXPERIMENT_PRIMARY.txt", "content": "written by the primary agent\n" } } ],
+          "usage": { "prompt_tokens": 1000, "completion_tokens": 100 } },
+        { "tool_calls": [
+            { "name": "subagent", "arguments": { "agent": "alpha", "description": "alpha half", "prompt": "Write the alpha file." } },
+            { "name": "subagent", "arguments": { "agent": "beta", "description": "beta half", "prompt": "Write the beta file and delegate once more." } } ],
+          "usage": { "prompt_tokens": 2000, "completion_tokens": 200 } },
+        { "text": "All delegated work is complete.", "usage": { "prompt_tokens": 3000, "completion_tokens": 300 } }
+      ]
+    },
+    "worker-a": {
+      "repeat_last": true,
+      "turns": [
+        { "tool_calls": [ { "name": "write", "arguments": { "path": "EXPERIMENT_ALPHA.txt", "content": "written by alpha\n" } } ],
+          "usage": { "prompt_tokens": 500, "completion_tokens": 50 } },
+        { "text": "Alpha finished.", "usage": { "prompt_tokens": 600, "completion_tokens": 60 } }
+      ]
+    },
+    "worker-b": {
+      "repeat_last": true,
+      "turns": [
+        { "tool_calls": [ { "name": "subagent", "arguments": { "agent": "alpha", "description": "nested alpha", "prompt": "Nested work from beta." } } ],
+          "usage": { "prompt_tokens": 700, "completion_tokens": 70 } },
+        { "delay": 6.0, "text": "Beta finished, including its nested delegation.", "usage": { "prompt_tokens": 800, "completion_tokens": 80 } }
+      ]
+    }
+  }
+}

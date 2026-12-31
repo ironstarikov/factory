@@ -5,10 +5,13 @@ namespace App\Console\Commands;
 use App\Models\FactoryRequest;
 use App\OpenCode\EngineeringInvocation;
 use App\OpenCode\EngineeringSelection;
+use App\OpenCode\ExecutionCompletion;
+use App\OpenCode\ExecutionOutcome;
 use App\OpenCode\NativeSession;
 use App\OpenCode\NativeSessions;
 use App\OpenCode\OpenCodeException;
 use App\OpenCode\OpenCodeServer;
+use App\OpenCode\PromptSubmission;
 use App\OpenCode\RunningServer;
 use App\OpenCode\RuntimeReadiness;
 use App\OpenCode\ServerReadiness;
@@ -50,8 +53,13 @@ use Throwable;
  *
  * It never changes the request's lifecycle status, and **it never reports
  * acceptance as completion**: a prompt the runtime took is a prompt the runtime
- * took. Whether any engineering work finished is a question this command
- * cannot answer and does not pretend to.
+ * took. With `--await` it goes on to *observe* execution — the root session,
+ * every descendant discovered recursively, outstanding background jobs and
+ * anything waiting for a human — and reports that as a separate outcome,
+ * produced by a separate component against separate native routes. Without it,
+ * acceptance is where the command stops. Neither outcome says the engineering
+ * objective was achieved, which is a question nothing in this milestone
+ * answers.
  */
 class SubmitEngineeringPrompt extends Command
 {
@@ -62,6 +70,7 @@ class SubmitEngineeringPrompt extends Command
         {--variant= : An authorised model variant, when it is not written into the model reference}
         {--session= : An existing native session to continue; one is created when omitted}
         {--file= : A file containing the prompt text; nothing is submitted when omitted}
+        {--await : Observe the accepted prompt through to a terminal, quiescent execution state}
         {--messages : Print the session\'s messages afterwards}
         {--keep : Leave the server running instead of stopping it}';
 
@@ -71,6 +80,7 @@ class SubmitEngineeringPrompt extends Command
         OpenCodeServer $server,
         RuntimeReadiness $readiness,
         EngineeringInvocation $invocation,
+        ExecutionCompletion $completion,
     ): int {
         $id = (string) $this->argument('request');
 
@@ -153,7 +163,7 @@ class SubmitEngineeringPrompt extends Command
 
             return $prompt === null
                 ? $this->reportSession($invocation, $prepared, $running, $selection, $request->getKey())
-                : $this->reportSubmission($invocation, $prepared, $running, $verified, $selection, $prompt, $request->getKey());
+                : $this->reportSubmission($invocation, $completion, $prepared, $running, $verified, $selection, $prompt, $request->getKey());
         } catch (OpenCodeException|WorkspaceException $e) {
             $this->components->error(sprintf('Could not invoke engineering work for [%s]. %s', $id, $e->getMessage()));
             $this->components->twoColumnDetail('Request status', $request->status->value.' (unchanged)');
@@ -231,6 +241,7 @@ class SubmitEngineeringPrompt extends Command
      */
     private function reportSubmission(
         EngineeringInvocation $invocation,
+        ExecutionCompletion $completion,
         PreparedWorkspace $prepared,
         RunningServer $running,
         ServerReadiness $verified,
@@ -238,6 +249,8 @@ class SubmitEngineeringPrompt extends Command
         string $prompt,
         string $requestId,
     ): int {
+        $outcome = null;
+
         $submission = $invocation->submit(
             $prepared,
             $running,
@@ -266,12 +279,16 @@ class SubmitEngineeringPrompt extends Command
         if ($submission->accepted()) {
             $this->components->info(sprintf('Accepted: %s', $submission->summary()));
 
-            $this->components->warn(
-                'Acceptance is not completion. The native prompt route answers with the user message, and the study '
-                    .'measured a root session reporting success three times over 870 ms while its descendants were '
-                    .'still working. Nothing here waits for, observes or reports the end of any engineering work: '
-                    .'completion detection, descendant monitoring and accounting are later milestones\'.'
-            );
+            if ($this->option('await')) {
+                $outcome = $this->observeExecution($completion, $prepared, $running, $submission);
+            } else {
+                $this->components->warn(
+                    'Acceptance is not completion. The native prompt route answers with the user message, and the '
+                        .'study measured a root session reporting success three times over 870 ms while its '
+                        .'descendants were still working. Nothing was waited for here: pass --await to observe the '
+                        .'session tree through to a terminal, quiescent state.'
+                );
+            }
         } elseif ($submission->uncertain()) {
             $this->components->error(sprintf('Uncertain: %s', $submission->summary()));
 
@@ -289,7 +306,111 @@ class SubmitEngineeringPrompt extends Command
             $this->showMessages($invocation, $prepared, $running, $submission->sessionId);
         }
 
-        return $submission->accepted() ? self::SUCCESS : self::FAILURE;
+        // With --await the exit status is about the *execution*, not the
+        // submission: a prompt that was accepted and then failed, blocked or
+        // could not be observed to completion is not a successful run of this
+        // command, and an operator scripting it should not have to parse prose
+        // to find that out.
+        return $submission->accepted() && ($outcome === null || $outcome->successful())
+            ? self::SUCCESS
+            : self::FAILURE;
+    }
+
+    /**
+     * Observe an accepted prompt through to a terminal execution state.
+     *
+     * Reported separately from the submission and never folded into it: the
+     * submission outcome says the runtime took the instruction, and this says
+     * what the runtime then did with it. The two are different claims, made by
+     * different components, against different native routes.
+     *
+     * A failure here never upgrades or downgrades the submission — the prompt
+     * was still accepted — but it does change what an operator must do next,
+     * which is why the uncertain and timeout cases print what they print.
+     */
+    private function observeExecution(
+        ExecutionCompletion $completion,
+        PreparedWorkspace $prepared,
+        RunningServer $running,
+        PromptSubmission $submission,
+    ): ?ExecutionOutcome {
+        $this->newLine();
+        $this->components->info(sprintf(
+            'Observing execution: the root session, every descendant discovered recursively, outstanding background '
+                .'jobs and anything waiting for a human, until the whole tree is quiet across the settling window of '
+                .'%d ms or the ceiling of %d s passes.',
+            (int) config('factory.opencode.completion.settling'),
+            (int) config('factory.opencode.completion.timeout'),
+        ));
+
+        try {
+            $outcome = $completion->await($prepared, $running, $submission);
+        } catch (OpenCodeException|WorkspaceException $e) {
+            $this->components->error(sprintf('Execution could not be observed: %s', $e->getMessage()));
+
+            return null;
+        }
+
+        $this->newLine();
+
+        foreach ($outcome->describe() as $label => $value) {
+            // The lists are printed one per line below, where they are legible.
+            if (in_array($label, ['blocked_on', 'outstanding_jobs', 'failures', 'notes'], true)) {
+                continue;
+            }
+
+            $this->components->twoColumnDetail(
+                ucfirst(str_replace('_', ' ', (string) $label)),
+                match (true) {
+                    is_bool($value) => $value ? 'yes' : 'no',
+                    is_array($value) => $value === [] ? 'none' : implode(', ', array_map('strval', $value)),
+                    default => (string) ($value ?? 'none'),
+                },
+            );
+        }
+
+        foreach ($outcome->failures as $failure) {
+            $this->components->twoColumnDetail('Execution failure', $failure);
+        }
+
+        foreach ($outcome->blockedOn as $pending) {
+            $this->components->twoColumnDetail('Waiting for a human', $pending->summary());
+        }
+
+        foreach ($outcome->notes as $note) {
+            $this->components->twoColumnDetail('Not established', $note);
+        }
+
+        $this->newLine();
+
+        match (true) {
+            $outcome->successful() => $this->components->info(sprintf('Completed: %s', $outcome->summary())),
+            $outcome->state === ExecutionOutcome::FAILED => $this->components->error(
+                sprintf('Completed with failures: %s', $outcome->summary()),
+            ),
+            $outcome->blocked() => $this->components->error(sprintf('Blocked: %s', $outcome->summary())),
+            $outcome->timedOut() => $this->components->error(sprintf('Timed out: %s', $outcome->summary())),
+            default => $this->components->error(sprintf('Uncertain: %s', $outcome->summary())),
+        };
+
+        if ($outcome->mayStillBeRunning()) {
+            $this->components->warn(
+                'Engineering execution was NOT observed stopping. Nothing here interrupts, terminates or approves '
+                    .'anything, and stopping this command does not stop in-container work: the study demonstrated a '
+                    .'server and its tool processes outliving every host-side client. Stopping the server below '
+                    .'terminates the process performing the work; the session, its messages and everything already '
+                    .'written to the checkout remain.'
+            );
+        } else {
+            $this->components->warn(
+                'Execution completion is not achievement. That the runtime finished executing the prompt says '
+                    .'nothing about whether the engineering objective was met, whether the change is correct or '
+                    .'whether anything passes: evaluating an objective is a strategy\'s responsibility and a later '
+                    .'milestone\'s.'
+            );
+        }
+
+        return $outcome;
     }
 
     /** The session's own facts, as the runtime reports them. */

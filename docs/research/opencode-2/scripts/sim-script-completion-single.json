@@ -1,0 +1,15 @@
+{
+  "_comment": "Milestone 5.1.4b. The ordinary case: one primary agent, one file written through OpenCode's own write tool, one closing message, no delegation at all.",
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": { "repeat_last": true, "turns": [ { "text": "Single agent completion" } ] },
+    "primary": {
+      "repeat_last": true,
+      "turns": [
+        { "tool_calls": [ { "name": "write", "arguments": { "path": "MILESTONE_5141B.txt", "content": "written by the Factory primary engineering agent\n" } } ],
+          "usage": { "prompt_tokens": 1000, "completion_tokens": 100 } },
+        { "text": "MILESTONE_5141B.txt is written.", "usage": { "prompt_tokens": 1100, "completion_tokens": 110 } }
+      ]
+    }
+  }
+}

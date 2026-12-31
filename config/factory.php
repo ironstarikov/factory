@@ -545,6 +545,91 @@ return [
 
         /*
         |----------------------------------------------------------------------
+        | Engineering execution completion
+        |----------------------------------------------------------------------
+        |
+        | Establishing that an accepted prompt has actually finished executing:
+        | the root session, every descendant discovered recursively, every
+        | outstanding background job, and anything waiting for a human.
+        |
+        | None of this is configurable per repository or per request. A
+        | repository cannot shorten the settling window that keeps its own
+        | subagents from being declared finished while they work, or raise the
+        | ceiling that bounds how long the Factory watches it.
+        |
+        */
+        'completion' => [
+            /*
+            | The settling window, in milliseconds.
+            |
+            | How long the whole session tree must be continuously quiet —
+            | nothing running, no outstanding jobs — before completion is
+            | declared. The feasibility study is the authority for the default:
+            | a root session reported success three times over 870 ms while its
+            | descendants were still working, because the runtime wakes a
+            | parent again with each background result. 2 000 ms comfortably
+            | exceeds that, and acting sooner was measured truncating an
+            | invocation and under-reporting its cost by about fifty times.
+            |
+            | Lowering it below the observed activity window re-opens exactly
+            | that failure. At least two separate observations are required
+            | within it whatever the clock says, so a window one request could
+            | satisfy would be measuring the transport rather than the runtime.
+            */
+            'settling' => env('FACTORY_OPENCODE_COMPLETION_SETTLING', 2000),
+
+            /*
+            | How long to wait between observations, in milliseconds.
+            |
+            | The study polled at ~250 ms. One observation is not one request:
+            | it reads the session list, the job list, the active map and one
+            | form route per session in the tree, each a separate container
+            | execution of the native client — measured at roughly 60–150 ms
+            | apiece — so a tree of four sessions costs the better part of a
+            | second before this interval is waited at all. The interval is
+            | therefore the pause *between* observations and not an observation
+            | period, and the effective cadence is always slower than it.
+            */
+            'poll_interval' => env('FACTORY_OPENCODE_COMPLETION_POLL_INTERVAL', 250),
+
+            /*
+            | The overall observation ceiling, in seconds.
+            |
+            | The Factory's own, because the runtime has none: the study stalled
+            | a provider response for 120 s and the session stayed `running`
+            | with no native timeout firing. Reaching this stops the
+            | *observation* and stops nothing else — the engineering work may
+            | still be running inside the container, which is why a timeout is
+            | reported as a timeout and never as a completion.
+            */
+            'timeout' => env('FACTORY_OPENCODE_COMPLETION_TIMEOUT', 1800),
+
+            /*
+            | How many sessions are read when discovering descendants.
+            |
+            | The native session list is one page. A workspace's runtime holds
+            | every session the workspace ever created, so this is a ceiling on
+            | the history read to find one invocation's children; descendants
+            | the page does not carry are still reached through the background
+            | job route, which names a parent and a child directly.
+            */
+            'session_limit' => env('FACTORY_OPENCODE_COMPLETION_SESSION_LIMIT', 200),
+
+            /*
+            | How many of the newest messages are read to anchor a prompt.
+            |
+            | Completion detection finds the submitted user message by its
+            | native id among the newest messages of the root session, and
+            | takes the runtime's own creation time for it as the boundary
+            | between this prompt's activity and a continued session's history.
+            | Small deliberately: it is read while polling, and the message it
+            | is looking for is at the top.
+            */
+            'recent_messages' => env('FACTORY_OPENCODE_COMPLETION_RECENT_MESSAGES', 50),
+        ],
+
+        /*
+        |----------------------------------------------------------------------
         | Dedicated engineering credentials
         |----------------------------------------------------------------------
         |

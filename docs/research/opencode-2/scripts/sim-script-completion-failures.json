@@ -1,0 +1,29 @@
+{
+  "_comment": "Milestone 5.1.4b. Execution failures, for completion detection rather than for retry behaviour. worker-a rejects authentication, which the feasibility study measured as the one provider failure OpenCode does NOT retry: session.step.failed, session.execution.failed, session outcome \"failed\", provider message preserved. Run it twice: with the root on sim/primary, which delegates to a subagent that fails; and with the root itself on sim/worker-a, which fails outright.",
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": { "repeat_last": true, "turns": [ { "text": "Completion failure experiment" } ] },
+    "primary": {
+      "repeat_last": true,
+      "turns": [
+        { "tool_calls": [
+            { "name": "subagent", "arguments": { "agent": "alpha", "description": "the half that fails", "prompt": "Write the alpha file." } },
+            { "name": "subagent", "arguments": { "agent": "beta", "description": "the half that works", "prompt": "Write the beta file." } } ],
+          "usage": { "prompt_tokens": 2000, "completion_tokens": 200 } },
+        { "text": "Delegation finished; one half failed.", "usage": { "prompt_tokens": 3000, "completion_tokens": 300 } }
+      ]
+    },
+    "worker-a": {
+      "repeat_last": true,
+      "turns": [ { "error": { "status": 401, "body": { "error": { "message": "invalid api key", "type": "invalid_request_error", "code": "invalid_api_key" } } } } ]
+    },
+    "worker-b": {
+      "repeat_last": true,
+      "turns": [
+        { "tool_calls": [ { "name": "write", "arguments": { "path": "EXPERIMENT_BETA.txt", "content": "written by beta\n" } } ],
+          "usage": { "prompt_tokens": 700, "completion_tokens": 70 } },
+        { "text": "Beta finished.", "usage": { "prompt_tokens": 800, "completion_tokens": 80 } }
+      ]
+    }
+  }
+}

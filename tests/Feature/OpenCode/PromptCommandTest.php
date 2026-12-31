@@ -192,6 +192,100 @@ class PromptCommandTest extends TestCase
         );
     }
 
+    public function test_it_observes_execution_through_to_completion_when_asked(): void
+    {
+        $this->permitTheConfiguredProvider();
+        $this->observeQuickly();
+
+        $request = $this->configuredRequest($this->runtime());
+
+        $this->artisan('factory:opencode:prompt', [
+            'request' => $request->id,
+            '--agent' => 'factory-primary',
+            '--file' => $this->promptFile('Write EXPERIMENT.txt in the repository root.'),
+            '--await' => true,
+        ])
+            ->expectsOutputToContain('Accepted')
+            ->expectsOutputToContain('Observing execution')
+            ->expectsOutputToContain('Completed')
+            ->expectsOutputToContain('Execution completion is not achievement')
+            ->expectsOutputToContain('confirmed stopped')
+            ->assertSuccessful();
+    }
+
+    public function test_it_reports_a_runtime_that_is_waiting_for_a_human_and_approves_nothing(): void
+    {
+        $this->permitTheConfiguredProvider();
+        $this->observeQuickly();
+
+        $request = $this->configuredRequest($this->runtime([
+            // Measured: a session awaiting a permission reports itself running
+            // indefinitely, which is why "blocked" is an outcome of its own.
+            '/api/session/active' => [
+                $this->answer([]),
+                $this->answer([self::SESSION => ['running' => true]]),
+            ],
+            '/api/permission/request' => $this->answer([[
+                'id' => 'per_0000000000000000000001',
+                'sessionID' => self::SESSION,
+                'type' => 'shell',
+                'pattern' => 'rm -rf build',
+                'title' => 'Run a shell command',
+                'time' => ['created' => 1760000004],
+            ]]),
+        ]));
+
+        $this->artisan('factory:opencode:prompt', [
+            'request' => $request->id,
+            '--agent' => 'factory-primary',
+            '--file' => $this->promptFile('Delete the build directory.'),
+            '--await' => true,
+        ])
+            ->expectsOutputToContain('Accepted')
+            ->expectsOutputToContain('Blocked')
+            ->expectsOutputToContain('waiting for a human')
+            ->expectsOutputToContain('NOT observed stopping')
+            ->assertFailed();
+
+        // Nothing was approved and nothing was answered: the only writes in
+        // the whole run are the submission's own, and no reply route was
+        // touched at all.
+        foreach ($this->transportRequests() as $request) {
+            if ($request['method'] === 'GET') {
+                continue;
+            }
+
+            $this->assertContains($request['path'], [
+                '/api/session',
+                '/api/session/'.self::SESSION.'/prompt',
+                '/api/session/'.self::SESSION.'/agent',
+                '/api/session/'.self::SESSION.'/model',
+            ], sprintf('the command made an unexpected %s to %s', $request['method'], $request['path']));
+
+            $this->assertStringNotContainsString('/reply', (string) $request['path']);
+        }
+    }
+
+    public function test_without_await_it_says_acceptance_is_not_completion_and_waits_for_nothing(): void
+    {
+        $this->permitTheConfiguredProvider();
+
+        $request = $this->configuredRequest($this->runtime());
+
+        $this->artisan('factory:opencode:prompt', [
+            'request' => $request->id,
+            '--agent' => 'factory-primary',
+            '--file' => $this->promptFile('Write EXPERIMENT.txt.'),
+        ])
+            ->expectsOutputToContain('Acceptance is not completion')
+            ->expectsOutputToContain('pass --await')
+            ->assertSuccessful();
+
+        foreach ($this->transportRequests() as $req) {
+            $this->assertNotSame('/api/experimental/job', $req['path'], 'something observed execution unasked');
+        }
+    }
+
     public function test_the_prompt_text_never_reaches_a_host_argument_list(): void
     {
         $this->permitTheConfiguredProvider();
@@ -324,7 +418,7 @@ class PromptCommandTest extends TestCase
 
         foreach (array_keys($definition->getOptions()) as $option) {
             $this->assertContains($option, [
-                'agent', 'model', 'variant', 'session', 'file', 'messages', 'keep',
+                'agent', 'model', 'variant', 'session', 'file', 'await', 'messages', 'keep',
                 // Laravel's own global options.
                 'help', 'quiet', 'verbose', 'version', 'ansi', 'no-ansi', 'no-interaction',
                 'env',
@@ -435,13 +529,40 @@ class PromptCommandTest extends TestCase
             'POST /api/session/'.self::SESSION.'/model' => ['status' => 204, 'body' => ''],
             '/api/session/'.self::SESSION.'/message' => $this->answer([
                 [
-                    'id' => 'msg_0001',
+                    'id' => 'msg_user0000000000000000001',
                     'type' => 'user',
                     'text' => 'Write the experiment file.',
                     'time' => ['created' => 1760000002],
                 ],
+                [
+                    'id' => 'msg_0002',
+                    'type' => 'assistant',
+                    'agent' => 'factory-primary',
+                    'content' => [['type' => 'text', 'text' => 'Done.']],
+                    'time' => ['created' => 1760000003],
+                ],
             ]),
+            // The activity routes completion detection composes, all quiet.
+            // Read only with --await; harmless to every other run.
+            '/api/session' => $this->answer([$session]),
+            '/api/experimental/job' => $this->answer([]),
+            '/api/permission/request' => $this->answer([]),
+            '/api/session/'.self::SESSION.'/form' => $this->answer([]),
         ], $overrides));
+    }
+
+    /**
+     * Observe with a settling window short enough for a test suite.
+     *
+     * The window's duration is configuration; that completion requires one at
+     * all, and several separate observations within it, is the property — and
+     * that is pinned down in ExecutionCompletionTest rather than here.
+     */
+    private function observeQuickly(): void
+    {
+        config()->set('factory.opencode.completion.settling', 50);
+        config()->set('factory.opencode.completion.poll_interval', 10);
+        config()->set('factory.opencode.completion.timeout', 2);
     }
 
     /**

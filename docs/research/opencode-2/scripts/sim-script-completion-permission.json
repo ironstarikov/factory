@@ -1,0 +1,15 @@
+{
+  "_comment": "Milestone 5.1.4b. One shell tool call against an agent whose shell permission is \"ask\", which leaves a real pending permission request the Factory never answers. The study measured such a session reporting itself as running indefinitely; completion detection must report it as blocked on a human rather than as working or as a timeout.",
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": { "repeat_last": true, "turns": [ { "text": "Pending permission experiment" } ] },
+    "primary": {
+      "repeat_last": true,
+      "turns": [
+        { "tool_calls": [ { "name": "shell", "arguments": { "command": "echo permission-experiment > EXPERIMENT_SHELL.txt", "description": "write a file through the shell" } } ],
+          "usage": { "prompt_tokens": 1000, "completion_tokens": 100 } },
+        { "text": "The shell command finished.", "usage": { "prompt_tokens": 1100, "completion_tokens": 110 } }
+      ]
+    }
+  }
+}

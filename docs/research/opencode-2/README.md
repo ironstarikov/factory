@@ -12,6 +12,12 @@ application, nothing here is autoloaded, and no application dependency was added
 | `scripts/sim_provider.py` | Deterministic OpenAI-compatible model provider (Python stdlib only). Scripted turns, tool calls, usage values, delays, 401/429/500. |
 | `scripts/opencode-config.json` | Factory baseline OpenCode configuration: custom provider, four models with pricing, one primary agent and two subagents on distinct models. |
 | `scripts/sim-script-subagents.json` | write → two parallel subagents → nested delegation. |
+| `scripts/completion-experiment-config.json` | Milestone 5.1.4b: the simulated administrator document plus two delegating subagents, `alpha` on `sim/worker-a` and `beta` on `sim/worker-b`. |
+| `scripts/completion-permission-config.json` | The same with the primary agent's `shell` permission set to `ask`, so a scripted shell call raises a real pending permission request. |
+| `scripts/sim-script-completion-single.json` | One agent, one `write`, no delegation. |
+| `scripts/sim-script-completion.json` | Parallel and nested delegation with a delayed closing turn, for the premature-completion scenario. |
+| `scripts/sim-script-completion-failures.json` | A subagent model that rejects authentication, for failed root and failed descendant executions. |
+| `scripts/sim-script-completion-permission.json` | One `shell` tool call against the `ask` configuration. |
 | `scripts/sim-script-interrupt.json` | Long shell command plus a slow subagent, for interruption. |
 | `scripts/sim-script-failures.json` | Provider auth failure, rate limit, server error. |
 | `scripts/sim-script-publish.json` | `git status`, `git push`, `gh pr create`. |

@@ -217,6 +217,62 @@ class NativeSessions
         return $messages;
     }
 
+    /**
+     * The newest messages of one session, newest first.
+     *
+     * The same route, asked the other way round, and it exists for exactly one
+     * question: **did the prompt that was just submitted actually execute?**
+     * Completion detection has to answer that against a session that may carry
+     * an entire earlier conversation, and the ascending page above cannot — a
+     * limit applied to an ascending order returns the *oldest* messages, which
+     * are the ones that are certainly not this prompt's.
+     *
+     * A small page, deliberately: this is read while polling, every request is
+     * a container execution, and the submitted user message and whatever
+     * followed it are at the top.
+     *
+     * @return array<int, SessionMessage>
+     *
+     * @throws OpenCodeException
+     * @throws WorkspaceException
+     */
+    public function recent(
+        PreparedWorkspace $prepared,
+        RunningServer $running,
+        string $sessionId,
+        ?int $limit = null,
+    ): array {
+        $sessionId = $this->requireIdentifier($sessionId);
+
+        $response = $this->transport->request(
+            $prepared,
+            $running->connection,
+            'GET',
+            '/api/session/'.$sessionId.'/message',
+            query: [
+                'order' => 'desc',
+                'limit' => (string) max(1, $limit ?? $this->recentLimit()),
+            ],
+            timeout: $this->requestTimeout(),
+        );
+
+        if (! $response->successful) {
+            throw OpenCodeException::sessionNotFound($sessionId, $response->statusDescription());
+        }
+
+        $messages = [];
+
+        foreach ($this->payload($response) as $entry) {
+            $message = is_array($entry) ? SessionMessage::fromPayload($entry) : null;
+
+            if ($message !== null) {
+                $messages[] = $message;
+            }
+        }
+
+        return $messages;
+    }
+
     /*
     |--------------------------------------------------------------------------
     | Prompting
@@ -452,6 +508,11 @@ class NativeSessions
     private function messageLimit(): int
     {
         return max(1, (int) config('factory.opencode.invocation.message_limit'));
+    }
+
+    private function recentLimit(): int
+    {
+        return max(1, (int) config('factory.opencode.completion.recent_messages'));
     }
 
     private function requestTimeout(): int

@@ -1229,6 +1229,47 @@ class OpenCodeException extends RuntimeException
         ));
     }
 
+    public static function sessionListUnknown(string $status): self
+    {
+        return self::because('session_list_unknown', sprintf(
+            'The sessions this runtime holds could not be listed: it answered %s. Descendant discovery reads that '
+                .'list, so an unanswered one means the session tree of an invocation is not known to be whole — which '
+                .'is reported as an unestablished observation and never as "nothing is running".',
+            $status,
+        ));
+    }
+
+    public static function backgroundJobsUnknown(string $status): self
+    {
+        return self::because('background_jobs_unknown', sprintf(
+            'The runtime\'s outstanding background jobs could not be listed: it answered %s. Native subagents run in '
+                .'background jobs and a delegating session stops executing while they continue, so without this route '
+                .'completion cannot be established at all. Nothing was concluded and nothing was stopped.',
+            $status,
+        ));
+    }
+
+    public static function pendingPermissionsUnknown(string $status): self
+    {
+        return self::because('pending_permissions_unknown', sprintf(
+            'The runtime\'s pending permission requests could not be listed: it answered %s. A session awaiting a '
+                .'permission reports itself as running indefinitely, so an unread permission list is the difference '
+                .'between "working" and "waiting for a human" — and neither is asserted here.',
+            $status,
+        ));
+    }
+
+    public static function pendingFormsUnknown(string $sessionId, string $status): self
+    {
+        return self::because('pending_forms_unknown', sprintf(
+            'The pending forms of session [%s] could not be listed: the runtime answered %s. A runtime that does not '
+                .'implement the route at all answers 404 and is reported as a limitation of the observation; this is '
+                .'a route that exists and would not answer, which establishes nothing either way.',
+            $sessionId,
+            $status,
+        ));
+    }
+
     public static function selectionNotApplied(string $agent, string $model, string $status): self
     {
         return self::because('selection_not_applied', sprintf(

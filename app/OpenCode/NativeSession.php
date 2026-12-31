@@ -43,6 +43,17 @@ final readonly class NativeSession
         public ?string $model,
         /** The title the runtime generated for it, when it has generated one. */
         public ?string $title,
+        /**
+         * How its last execution ended, as the runtime records it.
+         *
+         * `success` or `failed` against the pinned runtime — the study
+         * measured a session carrying `outcome: "failed"` with the provider's
+         * own message preserved after a 401. It is the **session's latest**
+         * outcome and not the invocation's: a continued session carries the
+         * outcome of whatever ran last, which is why completion detection
+         * reads it alongside the session's update time rather than alone.
+         */
+        public ?string $outcome = null,
         /** Whatever the Factory recorded on it at creation. @var array<string, mixed> */
         public array $metadata = [],
         /** When the runtime created it, as it reports it. */
@@ -85,6 +96,7 @@ final readonly class NativeSession
             agent: self::string($payload['agent'] ?? null),
             model: self::modelReference($payload['model'] ?? null),
             title: self::string($payload['title'] ?? null),
+            outcome: self::string($payload['outcome'] ?? null),
             metadata: is_array($metadata) ? $metadata : [],
             createdAt: self::timestamp($payload['time']['created'] ?? null),
             updatedAt: self::timestamp($payload['time']['updated'] ?? null),
@@ -132,6 +144,7 @@ final readonly class NativeSession
             'agent' => $this->agent ?? 'not reported',
             'model' => $this->model ?? 'not reported',
             'title' => $this->title ?? 'none generated yet',
+            'outcome' => $this->outcome ?? 'none recorded',
             'workspace_id' => $this->recordedWorkspaceId() ?? 'not recorded',
         ];
     }

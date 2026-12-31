@@ -24,6 +24,9 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 configuration and credentials | **Implemented** |
 | OpenCode 2 server process lifecycle | **Implemented** |
 | OpenCode 2 API transport | **Implemented** |
+| OpenCode 2 engineering runtime readiness | **Implemented** |
+| OpenCode 2 native sessions and prompt submission | **Implemented** |
+| OpenCode 2 engineering execution completion | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -5662,9 +5665,11 @@ invoked and nothing was spent.
 
 ### Remaining limitations
 
-- **Acceptance is the strongest claim available.** Nothing here observes the
-  end of any engineering work. A submission that was accepted and then failed
-  inside the runtime looks identical, from this boundary, to one that succeeded.
+- **Acceptance is the strongest claim available *here*.** Nothing in this
+  chapter observes the end of any engineering work: a submission that was
+  accepted and then failed inside the runtime looks identical, from this
+  boundary, to one that succeeded. Observing what the runtime then did is the
+  [execution completion chapter](#engineering-execution-completion--opencode-2)'s.
 - **An uncertain outcome is resolved by a human.** The Factory does not
   resubmit, and until 5.1.4d records invocations durably there is no automatic
   way to find the session an uncertain submission belongs to other than the id
@@ -5705,8 +5710,329 @@ invoked and nothing was spent.
   id it created unless an operator copied it.
 - **`linux/amd64` remains unexercised**, here as in every preceding chapter.
 - **Nothing is executed by the Factory's own pipeline.** Strategies, queue
-  execution, completion detection, descendant monitoring, interruption,
-  instrumentation, token accounting and publishing remain later milestones'.
+  execution, interruption, instrumentation, token accounting and publishing
+  remain later milestones'; completion detection and descendant monitoring are
+  the [next chapter](#engineering-execution-completion--opencode-2)'s.
+
+## Engineering execution completion — OpenCode 2
+
+**Implemented.** This chapter describes how the Factory establishes that an
+accepted engineering prompt has actually **finished executing** — the root
+session, every descendant the runtime created for a native subagent, every
+outstanding background job, and anything the runtime is waiting for a human to
+answer. It assumes the [engineering invocation
+chapter](#engineering-invocation--native-sessions-and-prompts--opencode-2) and
+reuses its sessions, its prompt submission and the API transport unchanged.
+
+It stops at execution completion. **Execution completion is not achievement**:
+that the runtime finished executing a prompt says nothing about whether the
+engineering objective was met, whether the change is correct or whether
+anything passes. Evaluating an objective is a strategy's responsibility and a
+later milestone's, and `ExecutionOutcome::objectiveAchieved()` is hard-coded
+`false` to make that a boundary rather than an oversight.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\NativeActivity` | The four native reads: every session, every background job, every pending permission, one session's pending forms. |
+| `App\OpenCode\NativeJob` | One background job as the runtime reports it. A `subagent` job names its parent *and* its child. |
+| `App\OpenCode\PendingInteraction` | One thing the runtime is waiting for a human to answer: a permission request or a form. |
+| `App\OpenCode\ExecutionObservation` | One composite look at the tree, at one instant. |
+| `App\OpenCode\ExecutionCompletion` | The algorithm: anchor, observe, settle, and only then conclude. |
+| `App\OpenCode\ExecutionOutcome` | The outcome: executing, completed, failed, blocked, timeout or uncertain. |
+
+### Why this needed a milestone of its own
+
+One measured trace, from the feasibility study's own event capture. A root
+session reported `session.execution.succeeded` at 10 561 ms
+with three descendants still running, was woken by a background result,
+reported success again at 10 999 ms, was woken again, and only at 11 431 ms was
+actually done. **The root reported success three times over 870 ms.** Acting on
+the first would have truncated the invocation, missed a file a subagent had not
+written yet, and under-reported its cost by about fifty times.
+
+The cause is native and not incidental: **subagents run in the background**.
+The `subagent` tool's own description says the call "returns immediately with a
+sessionID", so a delegating session stops executing while the work it delegated
+continues in a job it is no longer waiting on.
+
+The same failure was reproduced against the real runtime for this milestone,
+from the outside — through the polled routes rather than through events — and
+that trace is [below](#what-the-containers-actually-did-3): the root had
+finished before the first observation and the work ran for another 13.7
+seconds.
+
+### No single signal is completion
+
+Each of these was measured, and each of them is wrong on its own:
+
+| Signal | What it actually establishes |
+| --- | --- |
+| `POST …/prompt` returned | The prompt was **accepted**. It answers with the *user message*. |
+| A final assistant text | One turn produced text. |
+| `session.execution.succeeded` | **This session's current run** ended. It fires repeatedly. |
+| Root session inactivity | The root is idle *at one instant*. Its descendants are not addressed. |
+| `POST /api/experimental/session/{id}/wait` | Per-session, experimental, and **returns while descendants run**. |
+| `session.idle` | **Never fired** in any experiment. The type exists; nothing emits it. |
+| An empty `/api/session/active` | Nothing is running *right now* — which is also true between two pieces of work. |
+
+So completion is **composed**, never read. Four native routes, all of them
+scoped to one operation's session tree:
+
+- `GET /api/session` — descendant discovery, recursively by `parentID`;
+- `GET /api/session/active` — which of the tree's sessions are running;
+- `GET /api/experimental/job` — outstanding background jobs, including
+  `kind: "subagent"` with the parent in `sessionID` and the child in
+  `childSessionID`;
+- `GET /api/permission/request` and `GET /api/session/{id}/form` — what the
+  runtime is waiting for a *human* to answer.
+
+Three of those are experimental, which is stated rather than hidden: the stable
+public API cannot answer this question, and `NativeActivity` is deliberately
+small so that the Factory's whole exposure to that surface is one class.
+
+### The algorithm, in the order it decides things
+
+1. **Anchor the operation in the runtime's own clock.** The submitted user
+   message is found by the native id the prompt route returned, among the
+   newest messages of the root session, and *its* creation time becomes the
+   boundary between this prompt and everything that came before it. The
+   runtime's clock is used because every timestamp it is compared against —
+   session creation, session update, message creation — is the runtime's too.
+2. **Observe.** One composite look: discover descendants, intersect the active
+   map with the tree, collect outstanding jobs, collect pending permissions and
+   forms.
+3. **Waiting for a human is not working.** A pending permission or form ends
+   the observation immediately as *blocked*. The study measured the trap: a
+   session awaiting a permission reports itself `running` **indefinitely**, so
+   an observer that did not separate this would spend its entire ceiling and
+   then report a timeout — a true statement about the clock and a false one
+   about the work.
+4. **Quiet restarts on any activity, and on any new descendant.** The settling
+   window restarts when something is running again, when a job appears, and
+   when descendant discovery finds a session it had not seen before — because a
+   descendant discovered late is the one case where an observer could have been
+   quiet about a tree that was never whole.
+5. **Completion needs evidence that *this* prompt executed.** Quiet alone is
+   not enough: a session nothing ever woke is also quiet. Evidence is activity
+   observed anywhere in the tree, a non-user message created after the anchor,
+   or an outcome recorded on the root after it. Without evidence, quiet runs to
+   the ceiling and reports *uncertain* rather than success.
+6. **Then, and only then, read outcomes.** A session carries the outcome of its
+   *previous* run until the new one ends, so outcomes are read after
+   quiescence, never during it.
+
+The settling window defaults to **2 000 ms** and requires **at least two
+separate observations** within it whatever the clock says — a window one
+request could satisfy would be measuring the transport rather than the runtime.
+2 000 ms comfortably exceeds the ~900 ms of post-"success" activity the study
+measured; lowering it below that re-opens exactly the failure this chapter
+exists to prevent.
+
+### The six outcomes
+
+| Outcome | What it means | May work still be running? |
+| --- | --- | --- |
+| `executing` | A single look that deliberately did not wait. | Yes |
+| `completed` | The prompt executed and the whole tree reached a quiescent end, with nothing waiting for a human and no failure recorded. | No |
+| `failed` | The same end, with at least one execution failure in the tree, preserved by native identifier. | No |
+| `blocked` | The runtime is waiting for a human. Nothing was approved and nothing was answered. | Yes |
+| `timeout` | The Factory's own observation ceiling passed with work still running. | **Yes** |
+| `uncertain` | Execution state could not be established: a route would not answer, the transport died, or the tree went quiet with no evidence the prompt ever ran. | **Yes** |
+
+`mayStillBeRunning()` is the predicate anything that is about to stop a server,
+release a workspace or report a request finished must read. **A timeout or a
+transport failure does not establish that engineering execution has stopped** —
+the study demonstrated in-container work outliving every host-side client — and
+the ceiling is the Factory's own because the runtime has none: a session stayed
+`running` through a 120-second stalled provider call with no native timeout
+firing.
+
+### Session continuation, without a Factory-side record
+
+A continued session already has history: earlier prompts, earlier descendants,
+earlier failures. None of it is this prompt's execution, and none of it is
+allowed to establish this prompt's completion.
+
+The anchor does all of that work. A descendant is admitted to the tree when it
+was created at or after the anchor — or when it is demonstrably part of the
+work happening *now*, which covers a child the runtime is continuing. A
+failure is attributed only when the session carrying it was updated at or after
+the anchor. And the evidence rule above is what refuses to read an older
+assistant message as proof that the latest instruction ran. There is no
+Factory-side invocation record involved in any of it, because the runtime's own
+timestamps are better evidence than one.
+
+### What it never does
+
+- **It never approves a permission or answers a form.** No reply route is
+  called, by this or by the command that drives it. A blocked invocation is
+  reported with its `per_…` identifier and the action and resource it concerns,
+  and a human decides.
+- **It never interrupts or terminates anything.** Interruption, forced
+  termination and recovery are a later milestone's; this observes.
+- **It never retries.** A failed observation is reported as a failed
+  observation.
+- **It writes nothing durably** and adds no migration.
+- **It introduces no custom subagent orchestration.** Descendants are
+  discovered and left alone, which is what preserving native subagent behaviour
+  means.
+
+### Administrative command
+
+Completion observation is part of the existing prompt command, behind an
+explicit option, because the server password lives in the connection handle of
+the process that started the server:
+
+```sh
+php artisan factory:opencode:prompt <request> \
+  --agent=factory-primary --model=sim/primary \
+  --file=/path/to/prompt.txt --await
+```
+
+Without `--await` the command still stops at acceptance and says so. With it,
+the submission outcome and the execution outcome are reported **separately** —
+different claims, different components, different native routes — and the exit
+status becomes the execution's: a prompt that was accepted and then failed,
+blocked or could not be observed to completion is not a successful run.
+
+### Configuration
+
+`config/factory.php`, under `opencode.completion`. None of it is configurable
+per repository or per request.
+
+| Key | Default | What it is |
+| --- | --- | --- |
+| `settling` | `2000` ms | How long the whole tree must be continuously quiet before completion is declared. |
+| `poll_interval` | `250` ms | The pause *between* observations — not a cadence; see below. |
+| `timeout` | `1800` s | The overall observation ceiling. Reaching it stops the observation and nothing else. |
+| `session_limit` | `200` | How many sessions are read when discovering descendants. |
+| `recent_messages` | `50` | How many of the newest messages are read to anchor the prompt. |
+
+**One observation is not one request.** It reads the session list, the job
+list, the active map, the permission list and one form route *per session in
+the tree* — each a separate container execution of the native client. Measured
+in a real container: **1.3–1.6 s per observation for a single session and
+2.0–2.4 s for a four-session tree**, which dwarfs the 250 ms interval
+entirely. The interval is therefore the pause between observations and the
+effective cadence is always slower than it.
+
+### Reproducing the experiments
+
+The runtime, the container and the provider are set up exactly as in the
+[invocation chapter](#engineering-invocation--native-sessions-and-prompts--opencode-2),
+with these additions in
+`docs/research/opencode-2/scripts/`:
+
+| Path | Purpose |
+| --- | --- |
+| `completion-experiment-config.json` | The simulated administrator document plus two delegating subagents, `alpha` on `sim/worker-a` and `beta` on `sim/worker-b`, with `subagent_depth: 3`. |
+| `completion-permission-config.json` | The same, with the primary agent's `shell` permission set to `ask`, so a scripted shell call raises a real pending permission. |
+| `sim-script-completion-single.json` | One agent, one `write`, no delegation. |
+| `sim-script-completion.json` | Primary writes, delegates to `alpha` and `beta` in parallel, `beta` delegates again, and its closing turn is delayed six seconds. |
+| `sim-script-completion-failures.json` | `worker-a` rejects authentication — the one provider failure OpenCode does **not** retry. |
+| `sim-script-completion-permission.json` | One `shell` tool call against the `ask` configuration. |
+
+```sh
+python3 docs/research/opencode-2/scripts/sim_provider.py --port 8099 \
+  --script docs/research/opencode-2/scripts/sim-script-completion.json --log /tmp/sim.jsonl &
+export FACTORY_OPENCODE_CONFIG="$PWD/docs/research/opencode-2/scripts/completion-experiment-config.json"
+export FACTORY_ENGINEERING_SIM_API_KEY=sim-canary-PRIMARY-7f3a
+php artisan factory:opencode:install   <request>
+php artisan factory:opencode:configure <request>
+php artisan factory:opencode:prompt    <request> --agent=factory-primary \
+  --model=sim/primary --file=/tmp/prompt.txt --await
+```
+
+### What the containers actually did
+
+Verified against the real pinned 2.7.0 executable, in a real prepared container,
+against the **simulated provider only**. No paid provider was contacted, no
+real model was invoked and nothing was spent.
+
+**The trap, reproduced.** One run of `sim-script-completion.json`, with every
+observation printed:
+
+```
+submission: accepted  session=ses_d352b58ccffeSHjqPkPiLElGHm  in 747 ms
+
+   3156 ms  tree=4 running=[beta]  jobs=1  discovered=[alpha,beta,nested]  quiet=NO
+   5588 ms  tree=4 running=[beta]  jobs=1  quiet=NO
+   7984 ms  tree=4 running=[beta]  jobs=1  quiet=NO
+  10262 ms  tree=4 running=[beta]  jobs=1  quiet=NO
+  12566 ms  tree=4 running=[beta]  jobs=1  quiet=NO
+  14604 ms  tree=4 running=[beta]  jobs=1  quiet=NO
+  16871 ms  tree=4 running=[]      jobs=0  quiet=yes
+  19717 ms  tree=4 running=[]      jobs=0  quiet=yes   -> completed, settled 2846 ms
+```
+
+**The root was never in `running` at all.** It had produced its closing text
+before the first observation, so an observer reading the root — its final text,
+its `execution.succeeded`, or an active map filtered to it — would have
+declared completion at 3 156 ms and missed **13.7 further seconds** of
+descendant work, including a nested session that did not exist when the root
+"finished". What kept the observation honest was the job route, which still
+named outstanding work for the tree.
+
+| Demonstrated | Evidence |
+| --- | --- |
+| Ordinary single-agent completion | `completed`, 1 session, 3 observations, settled 3 078 ms in 4 717 ms; `MILESTONE_5141B.txt` written into the checkout through OpenCode's own `write` tool. |
+| Parallel subagent completion | `alpha` and `beta` discovered as descendants of the root; `EXPERIMENT_ALPHA.txt` and `EXPERIMENT_PRIMARY.txt` both present in the checkout. |
+| Nested subagent completion | Four sessions: root, `alpha`, `beta`, and `alpha` **nested under `beta`** — discovered through `parentID` and through the job route's `sessionID`/`childSessionID` pair. |
+| Root success followed by further descendant and root activity | The trace above: `completed` only at 19 717 ms, after the tree had been quiet for 2 846 ms. |
+| Failed descendant execution | `failed`, with `session ses_…om0tKT (a descendant on agent alpha) ended with outcome "failed"` — while the root itself succeeded. |
+| Failed root execution | `failed`, with the root named, established **without any activity ever being observed**: the runtime recorded the outcome between two polls and the session row was the evidence that the prompt had run. |
+| Pending permission request preventing completion | `blocked` at the first observation, `per_2cad92591001sEBR0Sef7oBbGI`, `shell: echo permission-experiment > EXPERIMENT_SHELL.txt`, with the session simultaneously reporting itself **running** — exactly as the study measured. Nothing was approved; `may_still_be_running: true`. |
+| Session continuation without confusing history | A session whose earlier prompt had produced two descendants, one of them `failed`, was continued: `completed`, **0 descendants, 0 failures**. The earlier prompt's tree and failure were excluded by the anchor. |
+| Bounded observation timeout | With the ceiling set to 6 s: `timeout` at 6 850 ms, preserving the running descendant and the real outstanding job (`kind: subagent`, `title: beta half`), `may_still_be_running: true`. |
+| Transport failure without false completion | The server was `kill -9`'d inside the container mid-observation: `uncertain`, `transport_unreachable`, naming the exact route that went unanswered, `may_still_be_running: true` — and never a completion. |
+| Nothing is approved or answered | Across every run, the only non-GET requests in the whole transcript were the submission's own `POST /api/session`, `…/agent`, `…/model` and `…/prompt`. No reply route was ever called. |
+| The real permission payload | Measured as `{"id":"per_…","sessionID":"ses_…","action":"shell","resources":["…"],"save":["echo *"],"source":{"type":"tool","messageID":"msg_…"}}` — **no title at all**, which is why the Factory reports the action and the resource instead. |
+| Observation cost | 1.3–1.6 s per observation for one session; 2.0–2.4 s for a four-session tree. Each observation is 4 + *n* container executions. |
+
+### Remaining limitations
+
+- **Completion is composed from three experimental routes.** `session.active`,
+  `experimental.job` and `permission.request` are all experimental in 2.7.0.
+  The Factory pins one runtime version, reads named fields, and refuses rather
+  than guesses when an answer is unreadable — but a runtime upgrade is a
+  completion-detection change until proven otherwise.
+- **An unknown job status is treated as outstanding.** The job vocabulary is
+  unpinned; a new terminal status would cost a settling window rather than a
+  truncated invocation, which is the direction chosen deliberately.
+- **The settling window is a heuristic, not a proof.** It is calibrated against
+  measured post-success activity (~900 ms, with 2 000 ms as the default). A
+  runtime that woke a parent *after* the window would be declared complete
+  early, and nothing in the native API can rule that out.
+- **The form route is per session**, so a tree of *n* sessions costs *n*
+  requests per observation. A runtime that does not implement it answers `404`,
+  which is recorded as a note on the outcome — "waiting for a human" was then
+  established from permission requests alone — rather than treated as proof
+  that nothing is waiting. The pinned 2.7.0 does implement it.
+- **A permission with no session named still blocks.** The server serves
+  exactly one engineering invocation, so an unattributed pending request is
+  counted; on a server that served several, that would be too broad.
+- **The anchor can degrade.** If the submitted message is not among the newest
+  messages — a very long turn, or a prompt route that reported no identifier —
+  the newest *user* message is used instead and the outcome says so in its
+  notes.
+- **Events are not read at all.** This composes polled routes. The event stream
+  has no resume, no replay buffer and no cross-session ordering, so it is a
+  live progress feed and not a completion signal; event collection is its own
+  milestone.
+- **Observation is a host-side process with no durable record.** Nothing
+  resumes an observation after the Factory process exits, and the session id is
+  still the only handle an operator keeps.
+- **A blocked invocation stays blocked.** Nothing times out of `blocked`
+  deliberately: the ceiling is for work that is running, and a human deciding
+  about a permission is not a failure to observe.
+- **`linux/amd64` remains unexercised**, here as in every preceding chapter.
+- **No cost or token accounting.** The study measured a session row
+  under-reporting an invocation's real cost by about fifty times, which this
+  chapter avoids by not reporting cost at all. Reconciliation is 5.1.6's.
+- **Nothing is executed by the Factory's own pipeline.** Strategies, queue
+  execution, interruption, durable invocation records, event collection,
+  instrumentation, accounting, publishing and objective evaluation remain later
+  milestones'.
 
 ## Developing the Factory itself
 
