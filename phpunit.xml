@@ -23,6 +23,12 @@
         </include>
     </source>
     <php>
+        <!-- The suite boots a fresh application per test and several hundred
+             of them exercise container, runtime and engineering fixtures; at
+             PHP's common 128M default the run exhausts memory part-way
+             through rather than failing a test, which reads as a broken test
+             and is not one. -->
+        <ini name="memory_limit" value="512M"/>
         <env name="APP_ENV" value="testing"/>
         <env name="APP_MAINTENANCE_DRIVER" value="file"/>
         <env name="BCRYPT_ROUNDS" value="4"/>

@@ -297,6 +297,19 @@ class NativeSessions
      * invocation boundary's, which is where the distinction has to be made
      * once and made carefully.
      *
+     * A caller may name the message itself. The pinned runtime accepts the
+     * user message's own identifier on the prompt body's `id`, and three
+     * properties of it were measured against a real server rather than read
+     * out of a schema: the identifier comes back verbatim, submitting the same
+     * identifier to the same session again returns the *original* message
+     * rather than adding a second one, and submitting it to a different
+     * session answers 409. A Factory that mints the identifier before it
+     * submits therefore has a durable handle on the instruction that survives
+     * a submission answering nothing at all — which is the whole point, and
+     * the reason this parameter exists.
+     *
+     * @param  string|null  $messageId  The native identifier to record this prompt under, or null to let the runtime mint one.
+     *
      * @throws OpenCodeException
      * @throws WorkspaceException
      */
@@ -306,19 +319,30 @@ class NativeSessions
         NativeSession $session,
         EngineeringSelection $selection,
         string $text,
+        ?string $messageId = null,
     ): OpenCodeResponse {
+        $body = [
+            'text' => $text,
+            // Stored on the message and never shown to the model, which
+            // is exactly what it is for: an accepted prompt is findable
+            // again afterwards by the workspace that submitted it.
+            'metadata' => [self::WORKSPACE_KEY => $prepared->workspaceId()],
+        ];
+
+        if ($messageId !== null) {
+            if (! SessionMessage::validIdentifier($messageId)) {
+                throw OpenCodeException::invalidMessageIdentifier($messageId);
+            }
+
+            $body['id'] = $messageId;
+        }
+
         return $this->transport->request(
             $prepared,
             $running->connection,
             'POST',
             '/api/session/'.$this->requireIdentifier($session->id).'/prompt',
-            body: [
-                'text' => $text,
-                // Stored on the message and never shown to the model, which
-                // is exactly what it is for: an accepted prompt is findable
-                // again afterwards by the workspace that submitted it.
-                'metadata' => [self::WORKSPACE_KEY => $prepared->workspaceId()],
-            ],
+            body: $body,
             timeout: $this->promptTimeout(),
         );
     }

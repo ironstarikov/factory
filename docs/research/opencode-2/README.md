@@ -19,6 +19,8 @@ application, nothing here is autoloaded, and no application dependency was added
 | `scripts/sim-script-completion-failures.json` | A subagent model that rejects authentication, for failed root and failed descendant executions. |
 | `scripts/sim-script-completion-permission.json` | One `shell` tool call against the `ask` configuration. |
 | `scripts/sim-script-interrupt.json` | Long shell command plus a slow subagent, for interruption. |
+| `scripts/sim-script-interrupt-background.json` | Milestone 5.1.4c: a shell tool call that detaches a child with `setsid` before sleeping, for testing whether a tool process survives interruption and server termination. |
+| `scripts/sim-script-invocation.json` | Milestone 5.1.4d: one primary agent, one `write`, one closing message — the ordinary durable invocation. |
 | `scripts/sim-script-failures.json` | Provider auth failure, rate limit, server error. |
 | `scripts/sim-script-publish.json` | `git status`, `git push`, `gh pr create`. |
 | `scripts/probe-effective-config.sh` | Starts a server in a container, waits for **real** readiness (provider resolved, not just HTTP 200), prints the effective configuration. |

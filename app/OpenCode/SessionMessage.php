@@ -2,6 +2,8 @@
 
 namespace App\OpenCode;
 
+use Illuminate\Support\Str;
+
 /**
  * One message in a native session, as the runtime reports it.
  *
@@ -54,6 +56,40 @@ final readonly class SessionMessage
         /** When the runtime created it. */
         public ?int $createdAt = null,
     ) {}
+
+    /**
+     * A fresh native message identifier, minted by the Factory.
+     *
+     * The pinned runtime accepts the identifier of the user message a prompt
+     * will become, on the prompt body's own `id`, and that is the whole reason
+     * this exists: a Factory that names the message *before* it submits it has
+     * a durable handle on the instruction whatever the submission then does,
+     * including answering nothing at all.
+     *
+     * The shape was measured against the pinned runtime rather than guessed.
+     * `msg_` followed by alphanumerics is accepted; a bare ULID, a UUID, an
+     * empty string and anything carrying a dash or a space are all refused
+     * with 400. A lowercase ULID after the prefix is therefore used, which is
+     * also what the runtime mints for itself.
+     */
+    public static function newIdentifier(): string
+    {
+        return 'msg_'.strtolower((string) Str::ulid());
+    }
+
+    /**
+     * Whether a string is shaped like a native message identifier.
+     *
+     * The same refusal {@see NativeSession::validIdentifier()} makes, for the
+     * same reason: an identifier the Factory submits is written into a request
+     * body the runtime stores and compares, and one it reads back is compared
+     * against this. Measured ceiling on the runtime's side is generous; this
+     * is deliberately not.
+     */
+    public static function validIdentifier(string $id): bool
+    {
+        return preg_match('/^msg_[A-Za-z0-9]{1,128}$/', $id) === 1;
+    }
 
     /**
      * Read one message out of a native answer.

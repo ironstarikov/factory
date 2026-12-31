@@ -27,6 +27,8 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 engineering runtime readiness | **Implemented** |
 | OpenCode 2 native sessions and prompt submission | **Implemented** |
 | OpenCode 2 engineering execution completion | **Implemented** |
+| OpenCode 2 engineering interruption and timeouts | **Implemented** |
+| OpenCode 2 durable engineering invocation | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -6022,17 +6024,557 @@ named outstanding work for the tree.
 - **Observation is a host-side process with no durable record.** Nothing
   resumes an observation after the Factory process exits, and the session id is
   still the only handle an operator keeps.
-- **A blocked invocation stays blocked.** Nothing times out of `blocked`
-  deliberately: the ceiling is for work that is running, and a human deciding
-  about a permission is not a failure to observe.
+- **A blocked invocation stays blocked** as far as *this* chapter is
+  concerned. Nothing times out of `blocked` here deliberately: the ceiling is
+  for work that is running, and a human deciding about a permission is not a
+  failure to observe. Stopping one is the [next
+  chapter](#engineering-interruption-and-timeouts--opencode-2)'s.
 - **`linux/amd64` remains unexercised**, here as in every preceding chapter.
 - **No cost or token accounting.** The study measured a session row
   under-reporting an invocation's real cost by about fifty times, which this
   chapter avoids by not reporting cost at all. Reconciliation is 5.1.6's.
+- **Nothing here stops anything.** A timeout stops the observation and an
+  uncertainty stops nothing at all; interrupting a tree, bounding the work
+  itself and containing a container nobody can describe are the [next
+  chapter](#engineering-interruption-and-timeouts--opencode-2)'s.
 - **Nothing is executed by the Factory's own pipeline.** Strategies, queue
-  execution, interruption, durable invocation records, event collection,
-  instrumentation, accounting, publishing and objective evaluation remain later
-  milestones'.
+  execution, durable invocation records, event collection, instrumentation,
+  accounting, publishing and objective evaluation remain later milestones'.
+
+## Engineering interruption and timeouts — OpenCode 2
+
+**Implemented.** This chapter describes how the Factory **stops** engineering
+work that is running, bounds how long it may run at all, and — where it cannot
+establish that it stopped — contains the uncertainty instead of papering over
+it. It assumes the [execution completion
+chapter](#engineering-execution-completion--opencode-2) and reuses its
+observation, its session tree, the server lifecycle's verified process
+termination and the API transport unchanged.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\SessionTree` | The operation's sessions and how they are related. Membership for completion; membership **and order** for interruption. |
+| `App\OpenCode\ExecutionObserver` | One composite look at the tree, shared by completion detection and interruption so there is one definition of "running". |
+| `App\OpenCode\NativeInterrupt` | `POST /api/session/{id}/interrupt`. One request, one session, no conclusion. |
+| `App\OpenCode\SessionInterrupt` | What the runtime said about one session: asked, accepted, acknowledged — none of which is *stopped*. |
+| `App\OpenCode\ExecutionInterruption` | The algorithm: discover, interrupt children-first, recheck, confirm, escalate, probe for survivors. |
+| `App\OpenCode\InterruptionOutcome` | `quiet`, `interrupted`, `terminated` or `uncertain` — plus containment, which is a separate question. |
+| `App\OpenCode\ExecutionSupervision` | The execution deadline, and the decision to interrupt when it expires. |
+| `App\OpenCode\SupervisedExecution` | The execution outcome and the interruption outcome, side by side, neither rewriting the other. |
+| `App\OpenCode\ExecutionHolds` / `ExecutionHold` | The workspace refusal that contains an uncertain container until a human resolves it. |
+
+### Interruption does not cascade
+
+This is the measurement the whole chapter is built on. `POST
+/api/session/{id}/interrupt` sent to a root session:
+
+| Interrupting the root stopped… | |
+| --- | --- |
+| its own model execution | **yes** |
+| its in-flight provider call | **yes** — abandoned, and recorded no usage |
+| its shell command and the process tree under it | **yes** |
+| its **descendant's** model execution | **no** — the child stayed `running` |
+| the descendant's background job | **no** — still outstanding |
+
+So stopping an invocation is a walk of the tree, not a request. And the tree is
+not a fixed thing while the walk happens: a parent that has not been
+interrupted yet may delegate again, and a child created after the round that
+interrupted its parent has never been told to stop.
+
+1. **Discover** the tree — root plus every descendant, recursively, through
+   `parentID` and through the job route's parent/child pair.
+2. **Interrupt descendants before their parents**, deepest first.
+3. **Recheck.** Observe again, grow the tree again, interrupt anything new.
+4. **Confirm from the activity routes**, never from the interrupt route's own
+   answer, across a settling window of consecutive quiet observations.
+
+**An accepted interruption is not termination.** `{"interrupted":true}` means
+the runtime took the request — the same claim the prompt route makes about a
+prompt. Measured while interrupting a four-session tree: the one session that
+was actually executing answered `interrupted: true`, and the three that were
+not — the root, which had already handed off, and two descendants between
+pieces of work — answered the route **successfully without saying they had
+interrupted anything**. Both are recorded, separately, and neither is read as
+"the work has stopped".
+
+### Two ceilings that are not the same ceiling
+
+| | Bounds | Reaching it produces | Stops the work? |
+| --- | --- | --- | --- |
+| `completion.timeout` | **looking** | `ExecutionOutcome::TIMEOUT` | No |
+| `execution.deadline` | **the work** | the same timeout outcome, *then* a bounded interruption | Yes, or says why not |
+
+The runtime has no deadline of its own — the study stalled a provider response
+for 120 s and the session stayed `running` — so this ceiling is the Factory's
+or there is none. The observation outcome is never rewritten by what happened
+afterwards: an operator reading a `timeout` is reading what was observed, and
+the interruption beside it is a separate claim by a separate component.
+
+A tree **waiting for a human** is interrupted too, by default. A session
+blocked on a permission request reports itself `running` for ever and nothing
+in the Factory answers permissions or fills in forms — there is no approval
+channel in this milestone, and adding one implicitly would be the Factory
+granting tool use on a human's behalf. So the pending request is preserved
+verbatim, left pending, and the work is stopped. Set
+`execution.interrupt_when_blocked` to `false` where a human is expected to
+answer it by hand instead.
+
+### The four outcomes, and why *contained* is a fifth question
+
+**quiet** — nothing was running when interruption began, and that was observed
+rather than assumed. Nothing was asked to stop.
+
+**interrupted** — *confirmed native interruption*. Every session asked,
+children first; the tree then quiet across the settling window; **the server
+still running and every session, message, cost and outcome intact.**
+
+**terminated** — *confirmed server termination*. Native interruption did not
+establish that execution stopped, so the server process was terminated inside
+the container and its death verified there — the server lifecycle's existing
+capability, used unchanged, not a new one.
+
+**uncertain** — nothing established that execution stopped.
+
+And then, separately: **`contained()`**. Confirmed stopping is not confirmed
+containment, and an outcome can be `interrupted` and uncontained at the same
+time. The study never tested a backgrounded shell call or a persistent PTY
+against termination, so the Factory reads the container's process table before
+interrupting and again afterwards, and reports **what init adopted in between**
+— processes whose parent went away while the Factory was stopping things.
+Stopping OpenCode is not the same as terminating every process OpenCode
+started, and nothing here claims otherwise.
+
+### Holding a workspace nobody can describe
+
+Where execution cannot be established stopped, or survived processes are
+unaccounted for, the workspace is **held**: a small record beside the server
+ownership record that refuses every entry point into engineering execution —
+starting a private server, and submitting a prompt. An unreadable hold refuses
+too, because an unreadable hold is not an absent one.
+
+**Nothing is removed.** Not the container, not the checkout, not the native
+session database, not the server's own log. A human resolving this needs the
+container exactly as the Factory left it, *including whatever is still running
+in it*, and a hold that tidied up after itself would destroy the only evidence
+that can answer the question it exists to raise. Holds do not expire, do not
+decay and are not retried past. `docker stop` on the container is the one
+guaranteed boundary and is deliberately an administrative act, through the
+existing workspace release, after a human has looked.
+
+```sh
+php artisan factory:opencode:hold <request>              # show it
+php artisan factory:opencode:hold <request> --release    # release it, deliberately
+```
+
+### Failure semantics
+
+- **The two outcomes are preserved independently.** The execution outcome says
+  what the runtime did with the instruction; the interruption outcome says what
+  the Factory then did to the runtime.
+- **Interrupted work is never a successful completion.**
+  `SupervisedExecution::successful()` requires completion with no failure *and*
+  nothing having been interrupted, and the command's exit status follows it.
+- **Nothing is retried, resumed or redispatched.** A resubmitted instruction is
+  an engineering agent doing the work twice, with real file changes no retry
+  can take back.
+- **Nothing is approved or answered**, ever, on any path.
+
+### Administrative command
+
+Interruption is part of the existing prompt command, because the server
+password lives in the connection handle of the process that started the server:
+
+```sh
+php artisan factory:opencode:prompt <request> \
+  --agent=factory-primary --model=sim/primary \
+  --file=/path/to/prompt.txt --await --deadline=20
+```
+
+### Configuration
+
+`config/factory.php`, under `opencode.execution`. None of it is configurable
+per repository or per request: a repository cannot extend its own deadline,
+decline to be interrupted, or choose how long cleanup is given.
+
+| Key | Default | What it is |
+| --- | --- | --- |
+| `deadline` | `3600` s | The overall engineering execution deadline. Reaching it begins a bounded interruption. |
+| `interrupt_when_blocked` | `true` | Whether a tree waiting for a human is interrupted rather than left parked for ever. |
+| `interruption.deadline` | `60` s | The whole bounded interruption. Reaching it escalates to verified server termination. |
+| `interruption.settling` | `1000` ms | How long the tree must be continuously quiet before interruption is called confirmed. |
+| `interruption.poll_interval` | `250` ms | The pause between observations while interrupting. |
+| `interruption.rounds` | `5` | How many times the whole tree may be interrupted before escalating. |
+| `interruption.cleanup_deadline` | `120` s | Cleanup's **own** deadline — termination and the survivor probe — because an interruption that burned its budget is exactly when termination matters most. |
+
+### Reproducing the experiments
+
+The runtime, the container and the provider are set up exactly as in the
+[completion chapter](#engineering-execution-completion--opencode-2), with one
+addition in `docs/research/opencode-2/scripts/`:
+
+| Path | Purpose |
+| --- | --- |
+| `sim-script-interrupt-background.json` | A shell tool call that detaches a child with `setsid` before sleeping, for testing whether a tool process survives interruption. |
+
+```sh
+python3 docs/research/opencode-2/scripts/sim_provider.py --port 8099 \
+  --script docs/research/opencode-2/scripts/sim-script-interrupt.json --log /tmp/sim.jsonl &
+export FACTORY_OPENCODE_CONFIG="$PWD/docs/research/opencode-2/scripts/completion-experiment-config.json"
+export FACTORY_ENGINEERING_SIM_API_KEY=sim-canary-PRIMARY-7f3a
+php artisan factory:opencode:prompt <request> --agent=factory-primary \
+  --model=sim/primary --file=/tmp/prompt.txt --await --deadline=20
+```
+
+### What the containers actually did
+
+Verified against the real pinned 2.7.0 executable, in a real prepared
+container, against the **simulated provider only**. No paid provider was
+contacted, no real model was invoked and nothing was spent.
+
+| Demonstrated | Evidence |
+| --- | --- |
+| Interruption of a running primary session | Deadline 20 s: `timeout` at 20 109 ms with the root **and** its descendant running, then `interrupted` — 2 sessions asked, 1 round, quiet for 2 198 ms, in 7 928 ms total. |
+| Descendants before parents | The descendant was interrupted at **depth 1** and the root at **depth 0**, in that order, in the same round. |
+| Parallel and nested subagents | A four-session tree interrupted in one round, **depth 2 first**, then both depth-1 descendants, then the root. |
+| Discovery of descendants during interruption | Both runs: the interruption's own first observation discovered sessions the preceding timeout had not reported — `discovered while interrupting` named all three in the four-session run. |
+| Execution deadline enforcement | 20 s and 5 s deadlines both expired with work still running and both began interruption; the observation outcome stayed `timeout` and was not rewritten. |
+| Shell processes stopped by interruption | `/tmp/long.marker` held `FACTORY_LONG_START` and **never** `FACTORY_LONG_END`: the `sleep 600` and its parent shell were gone. Even a `nohup`-detached child died with the process group. |
+| **A tool process that survives** | A `setsid`-detached child **outlived the interruption**, was adopted by PID 1, and was caught by the survivor probe: `residual processes 10754`, `contained: no`, `may still be running: yes` — on an outcome that was otherwise a *confirmed* `interrupted`. The workspace was held. |
+| Interruption of blocked sessions | A real pending permission (`per_2cc583230001xTw6yFmfJuuqIB`, `shell: echo permission-experiment > EXPERIMENT_SHELL.txt`) reported `blocked` at the first observation and was then interrupted: preserved verbatim, never answered, and `EXPERIMENT_SHELL.txt` does **not** exist in the checkout. |
+| Transport failure during interruption | The server was `kill -9`'d inside the container mid-run: `transport_unreachable`, no conclusion drawn, escalated to verified termination — `terminated`, container swept clear. |
+| Verified server termination when native interruption is insufficient | The same run: the lifecycle's own termination established the process's absence inside the container and removed the ownership record only then. |
+| Stopping the server stops its tool processes | After the server was killed, the `sleep 600` started by its shell tool was gone too — its marker file never received its end line. |
+| Preservation of native session state | A **new** server in the same workspace read the interrupted session back: title, the user message, the assistant's tool calls, and the runtime's own `outcome: "interrupted"` all intact. |
+| The hold actually refuses | With the hold in place, the next `factory:opencode:prompt` was refused before a server was started, `factory:opencode:hold` printed the record, and `--release` was the only thing that cleared it. |
+| No false claims of confirmed termination | The `setsid` run is the case: execution *was* confirmed stopped and the outcome still reported `contained: no` and held the workspace rather than calling it finished. |
+
+### Remaining limitations
+
+- **Confirmed stopping is not confirmed containment, and containment cannot be
+  proven.** The survivor probe detects processes the container's init adopted
+  while the Factory was stopping things. It cannot attribute them: a container
+  legitimately runs the development user's own daemons, and nothing in a
+  process table says which invocation started what. It compares by process id,
+  so a recycled id across the interruption would be misread.
+- **A process that escapes its group escapes interruption.** Measured: a
+  `setsid`-detached child survived both the session interruption and the
+  server's exit. The Factory reports it; it does not kill it, because it cannot
+  establish whose it is. `docker stop` on the container is the only guaranteed
+  boundary and remains an administrative act.
+- **`persistentPty` was still not exercised.** It is advertised in
+  `/api/info` capabilities and has an explicit `handoff` operation, which
+  implies survival across server restarts.
+- **The interrupt route is experimental**, like every route completion
+  detection composes. A runtime upgrade is an interruption change until proven
+  otherwise.
+- **A blocked tree is interrupted by default**, which ends an invocation a
+  human might have wanted to approve. There is no approval channel to offer
+  instead; when one exists, the default is a one-line configuration change.
+- **A held workspace stops being useful until a human looks at it.** That is
+  the intent, and it is also a real operational cost: nothing drains, expires
+  or escalates a hold, and nothing notifies anybody about one.
+- **Interruption is a host-side process with no durable record.** If the
+  Factory process dies between the deadline expiring and the interruption
+  finishing, nothing resumes it — and nothing will have recorded that the
+  attempt was made.
+- **The execution deadline is wall-clock and whole-invocation.** There is no
+  per-step, per-tool or per-provider-call budget, and no accounting of what an
+  interrupted invocation consumed; the study measured interrupted in-flight
+  calls recording no usage at all while the provider may still bill.
+- **`FactoryDoctor`'s timeout chain does not yet cover it.** The doctor asserts
+  that the execution job timeout exceeds the subprocesses it contains and sits
+  below the queue's retry-after; the engineering execution deadline is not in
+  that chain, because nothing in the Factory's own pipeline runs engineering
+  execution inside that job yet. When queue execution arrives, a default
+  deadline of 3 600 s against a default job timeout of 5 400 s is an ordering
+  that has to be asserted rather than assumed.
+- **`linux/amd64` remains unexercised**, here as in every preceding chapter.
+- **Nothing is executed by the Factory's own pipeline.** Durable invocation
+  records, event collection, telemetry, economic accounting, publishing,
+  strategy evaluation and automatic recovery remain later milestones'.
+
+## Durable engineering invocation — OpenCode 2
+
+**Implemented.** This chapter describes the first thing the Factory does that
+it could not afterwards reconstruct, and the record that makes it
+reconstructable: one Factory-managed engineering invocation, with a durable
+identity created before it has any effect and an independent account of what
+it did afterwards. It composes every preceding chapter unchanged —
+distribution, installation, configuration, the server lifecycle, the API
+transport, readiness, native sessions, submission, completion detection,
+deadlines, interruption and holds — and reimplements none of them.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\Models\EngineeringInvocation` | The durable record. Identity, selection, instruction, runtime identity, four outcomes, lifecycle timestamps, ownership. |
+| `App\Enums\EngineeringInvocationState` | How far one invocation got: `created`, `preparing`, `starting`, `submitting`, `executing`, `resolved`, `failed`, `abandoned`. |
+| `App\OpenCode\EngineeringOperation` | The one entry point. Eligibility, record, runtime, server, readiness, session, submission, supervision, interruption, shutdown, recording — in that order. |
+| `App\OpenCode\InvocationOutcome` | The four outcomes side by side, and the conjunctive definition of a clean invocation. |
+| `App\OpenCode\InvocationSnapshot` | A credential-free description of the configuration an invocation ran under, assembled from an allowlist. |
+| `App\OpenCode\SessionMessage::newIdentifier()` | The native message identifier the Factory mints **before** it submits. |
+
+### The measurement this chapter turns on
+
+The pinned runtime's prompt route accepts the identifier of the user message a
+prompt will become. It is not documented in the operation list; it was found in
+the executable's own route descriptions — *"Sending the same ID again returns
+the original item instead of adding a second one, so retries are safe. Reusing
+it in another session or for another kind of item fails with 409"* — and then
+established against a real server, because a description is not a contract:
+
+| Prompt body | v2.7.0 answered |
+| --- | --- |
+| `{"text":…,"id":"msg_<lowercase ulid>"}` | 200, and the message id **is** the one submitted |
+| the same `id` again, same session | 200 with the **original** message, text unchanged, no second message |
+| the same `id`, a different session | `409 ConflictError`, *"Prompt message ID conflicts with an existing durable record"* |
+| `{"id":"<bare ulid>"}`, a UUID, `""`, `"has space"` | `400` — the `msg_` prefix and alphanumerics are required |
+| `{"messageID":…}`, `{"messageId":…}`, `{"message_id":…}`, `{"requestID":…}`, `{"idempotencyKey":…}` | 200, and **silently ignored** — the runtime minted its own |
+| an unknown property such as `{"factoryBogus":"x"}` | 200, ignored |
+
+The last two rows are why this had to be measured rather than inferred. The
+body is not strictly validated against unknown properties, so a plausible name
+is accepted, dropped, and leaves a Factory that believes it named its message
+and did not.
+
+What the accepted `id` buys is the whole design: **the instruction can be named
+before it is sent.** A durable row that carries that identifier describes the
+message the runtime may be holding even when the submission itself answered
+nothing at all.
+
+### The persistence model
+
+One table, `engineering_invocations`, and a one-to-many association with
+`factory_requests` — the first in the Factory. A request that is continued
+across prompts or invoked again after an interruption is one request and
+several invocations, each keeping its own account; collapsing them onto the
+request row would mean the second overwriting the first's. **No Factory
+Request lifecycle status is read or written by any of this.**
+
+What a row holds, and why each of them:
+
+- **Identity** — a ULID, the request, the workspace, the container.
+- **Selection** — agent, provider, model, variant, and whether the model was
+  named explicitly or inherited from the agent.
+- **The instruction** — verbatim, with its SHA-256 and its length. An
+  invocation nobody can read the instruction of is an invocation nobody can
+  account for.
+- **The native message identifier the Factory minted**, and separately the one
+  the runtime reported. Keeping both means "the runtime recorded something
+  else" is a fact the record can express.
+- **The native root session**, whether it was continued, the **anchor** on the
+  runtime's own clock, and the descendants discovered *after* that anchor.
+- **The runtime identity** — version, executable digest, configuration digest,
+  configuration fingerprint — and a credential-free configuration snapshot.
+- **Four outcomes, in four columns**: submission, execution, interruption,
+  shutdown. None is derived from another.
+- **Ownership** — the Factory host, process id and start time, exactly as the
+  server ownership record keeps them.
+- **Lifecycle timestamps**, one per boundary actually crossed. A null is "this
+  never happened", which is a different fact from "this happened and produced
+  nothing".
+
+Three guarantees are in the schema rather than in PHP:
+
+- **One active invocation per workspace.** `active_workspace_id` holds the
+  workspace identifier while the invocation is unresolved and `NULL` once it is
+  finished with, and it is **unique**. A second unresolved invocation for one
+  workspace cannot be inserted by anything, in any process. NULLs do not
+  collide, so a workspace may have any number of resolved invocations.
+- **The association outlives the registration.** The foreign key restricts
+  deletion rather than cascading it.
+- **Writes are guarded.** Every durable write is a conditional `UPDATE` on the
+  key *and* on the row still holding `active_workspace_id`, so an invocation
+  somebody else resolved or abandoned cannot be written to afterwards —
+  including by the process that opened it.
+
+#### The configuration snapshot is an allowlist, not a redaction
+
+The obvious implementation is to copy the installed document and strip the
+secrets. That fails silently: the native document carries
+`providers.<id>.settings.apiKey` as a `{env:NAME}` reference and
+`providers.<id>.env` as variable names, neither of which is a secret today, and
+a future key that *is* one would be copied through by a redaction nobody
+updated. So nothing is copied. Every field is named individually, which means a
+new native configuration key cannot reach the snapshot by default. What it
+keeps is the runtime's identity, the resolved selection, the **selected model's
+declared prices, limits and variants as the administrator wrote them**, the
+providers and agents that were reachable, and the endpoint the selected
+provider pointed at. No token count, no cost, no total.
+
+### The execution flow
+
+```
+ 1. workspace eligibility        holds->refuse(), then the workspace's unresolved invocation
+ 2. durable invocation created   BEFORE anything external happens; the message id is minted here
+ 3. runtime + configuration      idempotent; version, digests, fingerprint and snapshot recorded
+ 4. private server               started, PID recorded
+ 5. readiness                    verified engineering-ready; a started server is not one
+ 6. native session               created, or an authorised one continued
+ 7. submission intent persisted  then, and only then, the prompt is sent under the minted id
+ 8. execution supervised         to the execution deadline
+ 9. interruption                 of work that reached it, scoped to this invocation's anchor
+10. verified shutdown            whenever a server was started
+11. outcomes recorded            independently; the workspace is released last
+```
+
+Positions 2 and 7 are the load-bearing ones. A Factory killed at any point
+after 2 leaves a row naming its workspace, selection, instruction and intended
+message identifier. A Factory killed anywhere after 7 leaves a row saying that
+a prompt may or may not have reached the runtime — which is the honest answer
+and the one that cannot be inferred from anything else.
+
+### Failure semantics
+
+**An execution success must not conceal an unsuccessful cleanup.**
+`InvocationOutcome::successful()` is conjunctive: the prompt was accepted,
+execution completed without failures, nothing was interrupted, the server is
+confirmed stopped, and the workspace was not left held. An invocation that
+finished the engineering work and could not confirm its own server dead has
+left a process running in a container that holds the engineering credentials,
+and reporting that as success because the interesting half went well is how the
+uninteresting half stops being looked at.
+
+An invocation that never started a server answers `cleanlyStopped()` **true**
+and records no shutdown outcome at all. "Not confirmed stopped" about a process
+that was never started is a false alarm, and it would be indistinguishable from
+the real thing.
+
+Once a record exists, no runtime or workspace failure escapes as an exception:
+the invocation either records what it did or records why it could not. A
+programming error deliberately still escapes and still leaves the record
+holding its workspace — the same state an interrupted Factory leaves, barring
+the workspace until a human looks at the container.
+
+#### Uncertainty is never resolved by guessing, and never by resubmitting
+
+- **An unresolved submission boundary stays uncertain.** Completion detection
+  anchors on *this invocation's* message — the one the runtime reported, or the
+  one the Factory minted — and on nothing else. The previous implementation
+  fell back to the newest *user* message in the session, which in a continued
+  session is a different instruction: anchoring on it attributes a previous
+  prompt's descendants, activity and quiet to this one. The fallback is gone.
+  A boundary that cannot be established is reported as an uncertain execution
+  with no anchor, and nothing is attributed to the invocation at all.
+- **An uncertain submission is resolved by reading, not by sending.** Because
+  the message was named before it was sent, the session can be read for that
+  exact identifier. Found, the runtime has the prompt and the submission was
+  accepted after all. Not found, or unreadable, it stays uncertain — absence
+  from one page of the newest messages is not proof the runtime never recorded
+  it. Nothing is ever resubmitted to find out, idempotent route or not.
+- **Interruption is scoped to the invocation's anchor.** It now receives the
+  same boundary completion used, so a continued session's historical
+  descendants are not adopted into this invocation and stopped on its behalf.
+- **An interrupted Factory is told apart from a finished invocation.** A row in
+  a non-terminal state whose owning host process is gone is an interrupted
+  Factory, and the refusal says which of three situations it is: a live process
+  still working, a dead one that may have left engineering work running, or a
+  record written on another host that cannot be judged from here. It is
+  reported and never acted on. **Nothing is resumed, retried, redispatched or
+  recovered**; the only way out is `--abandon`, which records that a person has
+  looked, releases the workspace, and changes no outcome column.
+
+### Administrative commands
+
+```sh
+# Perform and durably record one complete engineering invocation.
+php artisan factory:opencode:invoke <request> --agent=factory-primary \
+  --file=/path/to/instruction.txt [--model=…] [--variant=…] [--session=…] [--deadline=…]
+
+# What was recorded, newest first; and the one human way out of an interrupted one.
+php artisan factory:opencode:invocations <request>
+php artisan factory:opencode:invocations <request> --abandon=<invocation> --because="…"
+```
+
+`factory:opencode:prompt` remains, and the difference between the two is the
+record: that one holds nothing, which makes it the right tool for exercising
+the native boundary by hand and the wrong one for work the Factory has to
+account for. Both still refuse any provider the administrator has not declared
+simulated — a durable record now says *what* a run did, but token accounting
+and cost reconciliation do not exist, and an administrative command is not
+where unrestricted paid engineering execution belongs.
+
+### What the containers actually did
+
+Against the real pinned runtime in a provisioned Dev Container on
+`linux/arm64-musl`, with the simulated provider and no paid model call:
+
+| Demonstrated | Result |
+| --- | --- |
+| A complete invocation producing a repository change | `resolved`; `MILESTONE_5141D.txt` written by the agent's own `write` tool; 36 086 ms end to end |
+| Durable identity established before submission | `native_message_id` minted at `created`; `submission_intended_at` ≤ `submitted_at`; the runtime echoed the minted id verbatim into `native_message_recorded` |
+| Several invocations for one Factory Request | 2 then 3 rows against `01mb3csg9x…`, each with its own identity and outcomes |
+| Native session continuation with distinct identities | one session `ses_d31c6269…`, two invocations, two message ids, two anchors (`…228114`, `…314243`) |
+| Correct attribution of descendants | 4 sessions, 3 descendants including a nested one, all discovered after the anchor and recorded on the row |
+| A failed submission | a continuation naming a session the workspace does not have: `404`, `submission_outcome=rejected`, nothing observed, server started and confirmed stopped |
+| Deadline enforcement and interruption | `--deadline=5`: execution `timeout` at 5 275 ms with two sessions running, interruption confirmed after 2 158 ms quiet over 1 round, both outcomes recorded, exit status non-clean |
+| Workspace holds respected | a hold in place refused the invocation before any row was created |
+| Interrupted Factory ownership detected | `kill -9` at `executing`; the row stayed unresolved, the refusal named process 26174 and warned that work may still be running; a later invocation was refused; `--abandon` released the workspace |
+| Layered refusal after an interrupted Factory | the orphaned server from the killed process was caught by the *installation's* stray-runtime check, and recorded as `failure=stray_service` with no submission |
+| Verified shutdown and durable recording | `shutdown_confirmed=1` on every invocation that started a server; `resolved_at` and `active_workspace_id=NULL` on every resolved one |
+| No credential persistence | the configuration snapshot carries prices, endpoints, providers and agents and contains no `FACTORY_ENGINEERING_*` name, no `{env:…}` reference and no key value; a full-row scan for the canary found nothing |
+
+The uncertain-submission path — a transport that dies after the request is on
+the wire — was exercised in the test suite rather than in a container; forcing
+it for real means severing the transport mid-request, which the fixtures model
+exactly and a container does not reproduce on demand.
+
+### Tests
+
+`tests/Feature/OpenCode/DurableEngineeringInvocationTest.php` (22) covers the
+whole operation against the faked runtime: identity before effect, the
+credential-free snapshot, several invocations per request, continuation with
+distinct identities, descendant attribution for a continued session, the
+unresolvable boundary staying uncertain, rejected and uncertain submissions,
+deadline interruption with both outcomes recorded, an execution success that
+does not conceal a failed shutdown, held workspaces, unresolved invocations,
+interrupted-Factory detection, abandonment and the guarded writes.
+`InvocationCommandTest.php` (10) covers both commands.
+`EngineeringInvocationTest.php` gains the explicit message identifier — sent,
+omitted, and refused before anything is sent;
+`ExecutionCompletionTest.php` gains the anchor correction; and
+`ExecutionSupervisionTest.php` gains interruption scoped to the anchor.
+
+The fixture now echoes a submitted prompt identifier back the way the real
+runtime does, and exposes `PreparesOpenCodeFixtures::SUBMITTED_MESSAGE` so a
+scripted session can refer to a ULID minted at run time. A fixture answering a
+fixed identifier whatever was submitted would let a submission that silently
+failed to name its message look exactly like one that did.
+
+### Remaining limitations
+
+- **The record is not a recovery mechanism and must not become one.** An
+  interrupted invocation bars its workspace until a human abandons it. Nothing
+  drains, expires, escalates or notifies, and nothing resumes the work.
+- **`abandoned` releases the workspace and stops nothing.** Whatever the
+  interrupted invocation left running in the container is still running; the
+  separate execution hold is the mechanism for that, and releasing one is a
+  separate human act.
+- **Ownership is a host and a PID.** Only answerable on the host that wrote it,
+  and a recycled PID would be misread as a live owner. A record written on
+  another host cannot be judged at all, and says so rather than guessing.
+- **The instruction is stored verbatim.** It is administratively bounded and
+  not a payload channel, but a Factory Request whose text should not be at rest
+  in this database is a question this chapter does not answer.
+- **No economics.** The snapshot carries the prices that were in force and
+  nothing else: no token counts, no reconciliation against the runtime's own
+  stats routes, no cost. The study measured a root session's row reporting
+  about a fiftieth of what an invocation actually spent, so the accounting that
+  closes that gap is its own milestone.
+- **No event collection.** The native event stream is not subscribed to; the
+  record is assembled from the same polled routes completion detection uses.
+- **Nothing is executed by the Factory's own pipeline.** No queue integration,
+  no strategy, no publishing, no objective evaluation. `factory:opencode:invoke`
+  is an administrative command, restricted to simulated providers.
+- **The execution deadline is still outside `FactoryDoctor`'s timeout chain**,
+  for the same reason as the previous chapter: nothing in the pipeline runs
+  engineering execution inside the execution job yet.
+- **`linux/amd64` remains unexercised**, here as in every preceding chapter.
+- **The prompt route's `id` is an undocumented property of one pinned
+  version.** Its acceptance, its echo, its idempotence and its 409 were all
+  measured rather than promised, and a runtime upgrade is an invocation-identity
+  change until re-measured. The Factory degrades honestly if it stops being
+  accepted — the runtime mints an identifier, the record keeps both, and the
+  divergence is visible — but the uncertain-submission resolution depends on it.
 
 ## Developing the Factory itself
 

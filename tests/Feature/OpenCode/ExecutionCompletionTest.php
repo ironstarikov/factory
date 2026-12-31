@@ -551,6 +551,45 @@ class ExecutionCompletionTest extends TestCase
 
     /*
     |--------------------------------------------------------------------------
+    | The anchor, which is this operation's identity or nothing
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_an_operation_whose_own_message_is_not_in_the_session_stays_uncertain(): void
+    {
+        // The session holds a *newer* user message that is somebody else's
+        // prompt. An earlier version of this anchored on it, which silently
+        // substituted "the latest instruction this session received" for "the
+        // instruction this operation submitted" — and in a continued session
+        // those are different messages with different descendants.
+        $outcome = $this->await([
+            '/api/session/'.self::SESSION.'/message' => $this->answer([
+                [
+                    'id' => 'msg_somebodyelses000000000001',
+                    'type' => 'user',
+                    'text' => 'an earlier instruction entirely',
+                    'time' => ['created' => self::PROMPTED_AT + 50],
+                ],
+            ]),
+        ]);
+
+        $this->assertSame(ExecutionOutcome::UNCERTAIN, $outcome->state, $outcome->summary());
+        $this->assertSame('prompt_not_in_session', $outcome->failure);
+        $this->assertNull($outcome->anchor);
+        $this->assertStringContainsString('is not this invocation\'s identity', implode(' ', $outcome->notes));
+        $this->assertStringContainsString('no boundary was established', implode(' ', $outcome->notes));
+    }
+
+    public function test_a_located_message_anchors_the_operation_on_the_runtimes_own_clock(): void
+    {
+        $outcome = $this->await();
+
+        $this->assertSame(ExecutionOutcome::COMPLETED, $outcome->state, $outcome->summary());
+        $this->assertSame(self::PROMPTED_AT, $outcome->anchor);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Bounds and failures to observe
     |--------------------------------------------------------------------------
     */

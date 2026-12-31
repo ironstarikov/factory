@@ -64,6 +64,15 @@ final readonly class PromptSubmission
         public bool $continued = false,
         /** The native identifier of the message the runtime recorded, when it reported one. */
         public ?string $messageId = null,
+        /**
+         * The native identifier the Factory asked the runtime to record it under.
+         *
+         * Minted before anything was sent, which is what makes it useful: a
+         * submission that answered nothing still names the message the runtime
+         * may be holding, and the session can be read for exactly that id
+         * rather than for "something recent that looks like it".
+         */
+        public ?string $requestedMessageId = null,
         /** Why this was rejected or is uncertain, as one plain sentence. */
         public ?string $reason = null,
         /** The failure type behind it, for a caller that distinguishes machine-readably. */
@@ -108,6 +117,32 @@ final readonly class PromptSubmission
         return $this->outcome === self::REJECTED && ! $this->sent;
     }
 
+    /**
+     * The same submission, with its fate established after the fact.
+     *
+     * The one legitimate way an uncertain outcome changes: the session was
+     * read for the identifier this submission asked the runtime to record, and
+     * the message either was or was not there. Nothing is resubmitted to find
+     * that out, and a reading that establishes nothing leaves the uncertainty
+     * exactly where it was.
+     */
+    public function resolvedAs(string $outcome, ?string $messageId, string $reason, ?string $failure = null): self
+    {
+        return new self(
+            workspaceId: $this->workspaceId,
+            outcome: $outcome,
+            selection: $this->selection,
+            sessionId: $this->sessionId,
+            continued: $this->continued,
+            messageId: $messageId ?? $this->messageId,
+            requestedMessageId: $this->requestedMessageId,
+            reason: $reason,
+            failure: $failure,
+            sent: $this->sent,
+            elapsedMs: $this->elapsedMs,
+        );
+    }
+
     /** What this outcome means, in one sentence an operator can act on. */
     public function summary(): string
     {
@@ -142,6 +177,7 @@ final readonly class PromptSubmission
             'session_id' => $this->sessionId ?? 'none',
             'continued' => $this->continued,
             'message_id' => $this->messageId ?? 'none reported',
+            'requested_message_id' => $this->requestedMessageId ?? 'none submitted',
             'request_sent' => $this->sent,
             'failure' => $this->failure,
             'reason' => $this->reason,

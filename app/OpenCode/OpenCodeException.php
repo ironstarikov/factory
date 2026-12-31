@@ -1292,16 +1292,131 @@ class OpenCodeException extends RuntimeException
         ));
     }
 
+    /*
+    |--------------------------------------------------------------------------
+    | Interruption, deadlines and containment
+    |--------------------------------------------------------------------------
+    */
+
+    public static function interruptionRefused(string $sessionId, string $status): self
+    {
+        return self::because('interruption_refused', sprintf(
+            'Session [%s] could not be interrupted: the runtime answered %s. Nothing about the rest of the tree was '
+                .'concluded from that, and an un-interrupted session is a session that may still be working.',
+            $sessionId,
+            $status,
+        ));
+    }
+
+    public static function interruptionNotUnderstood(string $sessionId, string $because): self
+    {
+        return self::because('interruption_not_understood', sprintf(
+            'The runtime answered the interrupt route for session [%s] successfully and %s. An accepted request is '
+                .'not termination in any case, so this changes what is reported rather than what is believed.',
+            $sessionId,
+            $because,
+        ));
+    }
+
+    public static function executionHeld(string $workspaceId, string $because): self
+    {
+        return self::because('execution_held', sprintf(
+            'Workspace [%s] is held against further engineering execution because its container\'s execution state '
+                .'could not be established: %s. Nothing was started and nothing was submitted. The container and the '
+                .'workspace were deliberately left exactly as they are, and only an administrator may resolve this '
+                .'with "factory:opencode:hold <request> --release" after establishing what is running inside it.',
+            $workspaceId,
+            rtrim($because, '. '),
+        ));
+    }
+
+    public static function holdRecordNotWritable(string $because): self
+    {
+        return self::becauseOfAHostPath('hold_record_not_writable', sprintf(
+            'The execution hold for this workspace could not be written: %s. A hold that cannot be recorded cannot '
+                .'refuse the next invocation, so the uncertainty it exists to contain would be silently lost.',
+            $because,
+        ));
+    }
+
+    public static function holdRecordNotReadable(string $because): self
+    {
+        return self::becauseOfAHostPath('hold_record_not_readable', sprintf(
+            'The execution hold for this workspace could not be read: %s. It is treated as present and refusing, '
+                .'because an unreadable hold is not an absent one.',
+            $because,
+        ));
+    }
+
+    public static function noExecutionHold(string $workspaceId): self
+    {
+        return self::because('no_execution_hold', sprintf(
+            'Workspace [%s] is not held against engineering execution, so there is nothing to release.',
+            $workspaceId,
+        ));
+    }
+
     /** @param  array<int, string>  $simulated */
     public static function engineeringNotSimulated(string $provider, array $simulated): self
     {
         return self::because('engineering_not_simulated', sprintf(
             'The provider [%s] is not one of this installation\'s simulated providers (%s), and this administrative '
-                .'command submits engineering work only against a simulated one. Durable invocation recording does '
-                .'not exist yet, so a paid invocation started here would spend money the Factory could not afterwards '
-                .'account for, attribute or reconcile. Nothing was submitted.',
+                .'command submits engineering work only against a simulated one. A durable invocation record now '
+                .'exists, so what a run did is recorded — but token accounting and cost reconciliation do not, and an '
+                .'administrative command is not where unrestricted paid engineering execution belongs. Nothing was '
+                .'submitted.',
             $provider,
             $simulated === [] ? 'none are configured' : '['.implode('], [', $simulated).']',
+        ));
+    }
+
+    public static function invalidMessageIdentifier(string $messageId): self
+    {
+        return self::because('invalid_message_identifier', sprintf(
+            'That is not a native OpenCode message identifier: [%s]. One is "msg_" followed by alphanumerics — the '
+                .'pinned runtime refuses a bare ULID, a UUID, an empty string and anything carrying a dash or a '
+                .'space with 400 — and it is written into a request body rather than discovered, so anything else is '
+                .'refused here rather than submitted.',
+            substr($messageId, 0, 64),
+        ));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Durable engineering invocation
+    |--------------------------------------------------------------------------
+    */
+
+    public static function invocationUnresolved(string $workspaceId, string $invocationId, string $because): self
+    {
+        return self::because('invocation_unresolved', sprintf(
+            'Workspace [%s] already has engineering invocation [%s], and it has not been resolved: %s. Only one '
+                .'engineering invocation per workspace is permitted, and an unresolved one is not finished — it is '
+                .'unaccounted for. Nothing was installed, started, submitted or recovered: resuming, retrying or '
+                .'redispatching somebody else\'s invocation is exactly what must not happen automatically.',
+            $workspaceId,
+            $invocationId,
+            $because,
+        ))->inWorkspace($workspaceId);
+    }
+
+    public static function invocationNotRecorded(string $workspaceId, string $because): self
+    {
+        return self::because('invocation_not_recorded', sprintf(
+            'The durable engineering invocation record for workspace [%s] could not be written: %s. Nothing was '
+                .'started and no prompt was submitted — an invocation the Factory cannot record is an invocation it '
+                .'could not afterwards account for, which is the one thing this record exists to prevent.',
+            $workspaceId,
+            $because,
+        ))->inWorkspace($workspaceId);
+    }
+
+    public static function invocationNotResolvable(string $invocationId, string $because): self
+    {
+        return self::because('invocation_not_resolvable', sprintf(
+            'Engineering invocation [%s] cannot be resolved by hand: %s. Nothing was changed.',
+            $invocationId,
+            $because,
         ));
     }
 }

@@ -39,6 +39,13 @@ use App\Workspaces\WorkspaceException;
  * already running, so a workspace whose previous prompt is still being worked
  * on refuses rather than stacking a second instruction on top of it.
  *
+ * **A workspace nobody can describe.** A held workspace refuses before the
+ * lock is taken and before anything reaches the wire. A hold is placed by an
+ * interruption that could not establish that engineering execution had
+ * stopped, which means an agent may still be editing the checkout; submitting
+ * another instruction into that is stacking work onto work nobody can see.
+ * Only an administrator releases one.
+ *
  * ## What it refuses to do
  *
  * **It never retries.** Not on a timeout, not on a transport failure, not on a
@@ -63,6 +70,7 @@ class EngineeringInvocation
     public function __construct(
         private readonly OpenCodeConfiguration $configuration,
         private readonly NativeSessions $sessions,
+        private readonly ExecutionHolds $holds,
     ) {}
 
     /**
@@ -122,6 +130,92 @@ class EngineeringInvocation
     }
 
     /**
+     * Establish, after the fact, what became of an uncertain submission.
+     *
+     * The one honest way out of "the request was made and no answer was
+     * established", and it exists because the prompt was named before it was
+     * sent: the session is read for *that exact identifier*, and finding it is
+     * the runtime saying it has the instruction. Nothing is resubmitted to
+     * find out — a retried POST against a session API is a duplicated
+     * instruction, and a duplicated instruction is an engineering agent doing
+     * the work twice.
+     *
+     * Three answers, and the third is the important one:
+     *
+     * - the message is there — the submission was accepted after all, and the
+     *   identifier is the one the Factory minted;
+     * - the message is not there **and** the session holds no message newer
+     *   than the submission attempt — still uncertain. Absence from one page
+     *   of the newest messages is not proof the runtime never recorded it;
+     * - the session could not be read — still uncertain, for the same reason
+     *   every unanswered question here is: not knowing is not an answer.
+     *
+     * A submission that is not uncertain is returned exactly as it is. There
+     * is no path by which this turns an acceptance into a rejection.
+     *
+     * @throws OpenCodeException
+     */
+    public function resolve(
+        PreparedWorkspace $prepared,
+        RunningServer $running,
+        PromptSubmission $submission,
+    ): PromptSubmission {
+        $this->confirmWorkspace($prepared, $running);
+
+        $requested = $submission->requestedMessageId;
+
+        if (! $submission->uncertain() || $requested === null || $submission->sessionId === null) {
+            return $submission;
+        }
+
+        try {
+            $messages = $this->sessions->recent($prepared, $running, $submission->sessionId);
+        } catch (OpenCodeException|WorkspaceException $e) {
+            return $submission->resolvedAs(
+                PromptSubmission::UNCERTAIN,
+                null,
+                sprintf(
+                    '%s The session was then read for message [%s] and could not be read either: %s. The boundary '
+                        .'remains unresolved.',
+                    (string) $submission->reason,
+                    $requested,
+                    $e->getMessage(),
+                ),
+                $submission->failure,
+            );
+        }
+
+        foreach ($messages as $message) {
+            if ($message->id === $requested) {
+                return $submission->resolvedAs(
+                    PromptSubmission::ACCEPTED,
+                    $requested,
+                    sprintf(
+                        'the submission answered nothing, and the session was afterwards found to hold message [%s] '
+                            .'— the identifier this invocation named before it submitted — so the runtime has the '
+                            .'prompt. Nothing was resubmitted to establish that.',
+                        $requested,
+                    ),
+                );
+            }
+        }
+
+        return $submission->resolvedAs(
+            PromptSubmission::UNCERTAIN,
+            null,
+            sprintf(
+                '%s The session was then read and message [%s] was not among its newest %d; absence from one page is '
+                    .'not evidence the runtime never recorded it, so the boundary remains unresolved and nothing was '
+                    .'resubmitted.',
+                (string) $submission->reason,
+                $requested,
+                count($messages),
+            ),
+            $submission->failure,
+        );
+    }
+
+    /**
      * Submit one engineering prompt, and report what became of it.
      *
      * Every refusal that can be established without sending anything is
@@ -129,11 +223,22 @@ class EngineeringInvocation
      * with nothing on the wire. Once the prompt request is made, the only
      * outcomes are acceptance, the server's own refusal, and not knowing.
      *
+     * A caller may name the message before it is sent. The pinned runtime
+     * accepts the user message's own identifier on the prompt body, returns it
+     * verbatim, treats a repeat of it within the same session as the original
+     * message rather than a second one, and answers 409 for a repeat in
+     * another session — all measured against a real server. Naming it is what
+     * makes a durable identity possible *before* the submission, and what lets
+     * an uncertain submission be resolved afterwards by reading the session
+     * for that exact identifier. Omitted, the runtime mints one and the
+     * behaviour is exactly what it always was.
+     *
      * @param  string  $prompt  The engineering instruction, delivered over standard input into the container.
      * @param  string|null  $sessionId  An existing native session to continue, or null to create one.
      * @param  array<string, string>  $metadata  Non-secret metadata recorded on a session being created.
+     * @param  string|null  $messageId  The native identifier to record this prompt under, minted before it is sent.
      *
-     * @throws OpenCodeException A failure in authorisation or in the workspace itself, which is not an outcome.
+     * @throws OpenCodeException A failure in authorisation, a held workspace, or the workspace itself; none of which is an outcome.
      * @throws WorkspaceException
      */
     public function submit(
@@ -144,8 +249,14 @@ class EngineeringInvocation
         string $prompt,
         ?string $sessionId = null,
         array $metadata = [],
+        ?string $messageId = null,
     ): PromptSubmission {
         $this->confirmWorkspace($prepared, $running);
+
+        // Before the lock and before anything is sent: a workspace held
+        // because nobody could say what was running in its container does not
+        // get another instruction stacked on top of whatever that was.
+        $this->holds->refuse($prepared);
 
         $startedAt = hrtime(true);
 
@@ -153,7 +264,7 @@ class EngineeringInvocation
             dirname($this->configuration->recordPath($prepared)),
             fn () => OpenCodeException::invocationBusy($prepared->workspaceId()),
             fn (): PromptSubmission => $this->attempt(
-                $prepared, $running, $readiness, $selection, $prompt, $sessionId, $metadata, $startedAt,
+                $prepared, $running, $readiness, $selection, $prompt, $sessionId, $metadata, $messageId, $startedAt,
             ),
         );
     }
@@ -174,20 +285,37 @@ class EngineeringInvocation
         string $prompt,
         ?string $sessionId,
         array $metadata,
+        ?string $messageId,
         int $startedAt,
     ): PromptSubmission {
         // 1. The runtime must have been verified ready, for this workspace.
         $refusal = $this->readinessRefusal($prepared, $readiness);
 
         if ($refusal !== null) {
-            return $this->rejected($prepared, $selection, $sessionId, $refusal, 'runtime_not_engineering_ready', $startedAt);
+            return $this->rejected(
+                $prepared, $selection, $sessionId, $refusal, 'runtime_not_engineering_ready', $startedAt,
+                requestedMessageId: $messageId,
+            );
         }
 
-        // 2. The prompt must be a prompt.
+        // 2. The prompt must be a prompt, and the identifier it will be
+        //    recorded under must be one the runtime will accept. Both are
+        //    established before anything is sent.
         $refusal = $this->promptRefusal($prompt);
 
         if ($refusal !== null) {
-            return $this->rejected($prepared, $selection, $sessionId, $refusal, 'invalid_prompt', $startedAt);
+            return $this->rejected(
+                $prepared, $selection, $sessionId, $refusal, 'invalid_prompt', $startedAt,
+                requestedMessageId: $messageId,
+            );
+        }
+
+        if ($messageId !== null && ! SessionMessage::validIdentifier($messageId)) {
+            return $this->rejected(
+                $prepared, $selection, $sessionId,
+                OpenCodeException::invalidMessageIdentifier($messageId)->getMessage(),
+                'invalid_message_identifier', $startedAt, requestedMessageId: $messageId,
+            );
         }
 
         // 3. The workspace must not already have engineering work running. A
@@ -204,7 +332,7 @@ class EngineeringInvocation
                         .'second instruction is not submitted on an unestablished answer: %s',
                     $e->getMessage(),
                 ),
-                'session_activity_unknown', $startedAt,
+                'session_activity_unknown', $startedAt, requestedMessageId: $messageId,
             );
         }
 
@@ -217,7 +345,7 @@ class EngineeringInvocation
                     count($active),
                     implode(', ', $active),
                 ),
-                'invocation_already_active', $startedAt,
+                'invocation_already_active', $startedAt, requestedMessageId: $messageId,
             );
         }
 
@@ -230,6 +358,7 @@ class EngineeringInvocation
                 sprintf('no session was available to submit it to: %s', $e->getMessage()),
                 $e->type,
                 $startedAt,
+                requestedMessageId: $messageId,
             );
         }
 
@@ -246,7 +375,7 @@ class EngineeringInvocation
                 return $this->rejected(
                     $prepared, $selection, $session->id,
                     sprintf('the selection could not be put on the session: %s', $e->getMessage()),
-                    $e->type, $startedAt, $continued,
+                    $e->type, $startedAt, $continued, requestedMessageId: $messageId,
                 );
             }
         }
@@ -254,7 +383,7 @@ class EngineeringInvocation
         // 6. The prompt itself. Past this point "nothing happened" is no
         //    longer an available answer unless the server says so.
         try {
-            $response = $this->sessions->prompt($prepared, $running, $session, $selection, $prompt);
+            $response = $this->sessions->prompt($prepared, $running, $session, $selection, $prompt, $messageId);
         } catch (OpenCodeException|WorkspaceException $e) {
             $type = $e->type;
 
@@ -262,12 +391,12 @@ class EngineeringInvocation
                 ? $this->rejected(
                     $prepared, $selection, $session->id,
                     sprintf('the request was refused before it reached the server: %s', $e->getMessage()),
-                    $type, $startedAt, $continued,
+                    $type, $startedAt, $continued, requestedMessageId: $messageId,
                 )
                 : $this->uncertain(
                     $prepared, $selection, $session->id,
                     sprintf('the request was made and no answer was established: %s', $e->getMessage()),
-                    $type, $startedAt, $continued,
+                    $type, $startedAt, $continued, requestedMessageId: $messageId,
                 );
         }
 
@@ -275,7 +404,7 @@ class EngineeringInvocation
             return $this->rejected(
                 $prepared, $selection, $session->id,
                 sprintf('the runtime refused it with %s', $response->statusDescription()),
-                'prompt_refused', $startedAt, $continued, sent: true,
+                'prompt_refused', $startedAt, $continued, sent: true, requestedMessageId: $messageId,
             );
         }
 
@@ -292,7 +421,7 @@ class EngineeringInvocation
                         .'acceptance was not established',
                     strlen($response->body),
                 ),
-                'prompt_answer_not_understood', $startedAt, $continued,
+                'prompt_answer_not_understood', $startedAt, $continued, requestedMessageId: $messageId,
             );
         }
 
@@ -302,7 +431,8 @@ class EngineeringInvocation
             selection: $selection,
             sessionId: $session->id,
             continued: $continued,
-            messageId: self::messageIdIn($body),
+            messageId: self::messageIdIn($body) ?? $messageId,
+            requestedMessageId: $messageId,
             sent: true,
             elapsedMs: self::elapsedMs($startedAt),
         );
@@ -419,6 +549,7 @@ class EngineeringInvocation
         int $startedAt,
         bool $continued = false,
         bool $sent = false,
+        ?string $requestedMessageId = null,
     ): PromptSubmission {
         return new PromptSubmission(
             workspaceId: $prepared->workspaceId(),
@@ -426,6 +557,7 @@ class EngineeringInvocation
             selection: $selection,
             sessionId: $sessionId,
             continued: $continued,
+            requestedMessageId: $requestedMessageId,
             reason: $reason,
             failure: $failure,
             sent: $sent,
@@ -441,6 +573,7 @@ class EngineeringInvocation
         ?string $failure,
         int $startedAt,
         bool $continued = false,
+        ?string $requestedMessageId = null,
     ): PromptSubmission {
         return new PromptSubmission(
             workspaceId: $prepared->workspaceId(),
@@ -448,6 +581,7 @@ class EngineeringInvocation
             selection: $selection,
             sessionId: $sessionId,
             continued: $continued,
+            requestedMessageId: $requestedMessageId,
             reason: $reason,
             failure: $failure,
             sent: true,

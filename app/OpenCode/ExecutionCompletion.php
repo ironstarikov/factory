@@ -82,7 +82,7 @@ class ExecutionCompletion
 {
     public function __construct(
         private readonly NativeSessions $sessions,
-        private readonly NativeActivity $activity,
+        private readonly ExecutionObserver $observer,
     ) {}
 
     /**
@@ -92,12 +92,15 @@ class ExecutionCompletion
      * deadline, the whole observation carries a configured ceiling, nothing
      * retries and nothing waits behind another process.
      *
+     * @param  int|null  $ceilingMs  An observation ceiling imposed by the caller, in place of the configured one.
+     *
      * @throws OpenCodeException A failure in the workspace or the handles themselves, which is not an outcome.
      */
     public function await(
         PreparedWorkspace $prepared,
         RunningServer $running,
         PromptSubmission $submission,
+        ?int $ceilingMs = null,
     ): ExecutionOutcome {
         $this->confirmWorkspace($prepared, $running, $submission);
 
@@ -146,12 +149,11 @@ class ExecutionCompletion
             );
         }
 
-        $ceiling = $this->timeoutMs();
+        $ceiling = $ceilingMs ?? $this->timeoutMs();
         $settling = $this->settlingMs();
         $interval = $this->pollIntervalMs();
 
-        /** @var array<int, string> $tree */
-        $tree = [$root];
+        $tree = SessionTree::rootedAt($root);
         /** @var array<int, ExecutionObservation> $observations */
         $observations = [];
         /** @var array<string, NativeJob> $seenJobs */
@@ -166,20 +168,21 @@ class ExecutionCompletion
 
         while (true) {
             try {
-                $look = $this->observe($prepared, $running, $tree, $anchor, $startedAt);
+                $look = $this->observer->observe($prepared, $running, $tree, $anchor, $startedAt);
             } catch (OpenCodeException|WorkspaceException $e) {
                 // A failure to observe is never a conclusion about the work.
                 return $this->outcome(
                     $prepared, ExecutionOutcome::UNCERTAIN, $root, $submission, $startedAt,
-                    tree: $tree, observations: $observations, executed: $executed, notes: $notes,
+                    tree: $tree->ids, observations: $observations, executed: $executed, notes: $notes,
                     reason: sprintf('the runtime could not be observed: %s', $e->getMessage()),
                     failure: $e instanceof OpenCodeException ? $e->type : 'workspace_unavailable',
+                    anchor: $anchor,
                 );
             }
 
             $observation = $look['observation'];
             $observations[] = $observation;
-            $tree = $observation->sessionIds;
+            $tree = $look['tree'];
             $rows = $look['sessions'];
 
             foreach ($look['jobs'] as $job) {
@@ -195,11 +198,12 @@ class ExecutionCompletion
             if ($observation->blocked()) {
                 return $this->outcome(
                     $prepared, ExecutionOutcome::BLOCKED, $root, $submission, $startedAt,
-                    tree: $tree, observations: $observations, executed: true,
+                    tree: $tree->ids, observations: $observations, executed: true,
                     blockedOn: $observation->blockedOn,
                     running: $observation->running,
                     jobs: $observation->jobs,
                     notes: $this->notes($notes, $unobservedForms),
+                    anchor: $anchor,
                 );
             }
 
@@ -233,7 +237,7 @@ class ExecutionCompletion
                 if ($executed && $settled >= $settling && $quietObservations >= 2) {
                     return $this->terminal(
                         $prepared, $running, $root, $submission, $startedAt,
-                        $tree, $observations, $rows, $seenJobs, $anchor, $settled,
+                        $tree->ids, $observations, $rows, $seenJobs, $anchor, $settled,
                         $this->notes($notes, $unobservedForms),
                     );
                 }
@@ -243,7 +247,7 @@ class ExecutionCompletion
                 return $executed
                     ? $this->outcome(
                         $prepared, ExecutionOutcome::TIMEOUT, $root, $submission, $startedAt,
-                        tree: $tree, observations: $observations, executed: true,
+                        tree: $tree->ids, observations: $observations, executed: true,
                         running: $observation->running, jobs: $observation->jobs,
                         reason: sprintf(
                             'the observation ceiling of %d ms passed with the session tree not yet quiet for the '
@@ -251,10 +255,11 @@ class ExecutionCompletion
                             $ceiling, $settling,
                         ),
                         notes: $this->notes($notes, $unobservedForms),
+                        anchor: $anchor,
                     )
                     : $this->outcome(
                         $prepared, ExecutionOutcome::UNCERTAIN, $root, $submission, $startedAt,
-                        tree: $tree, observations: $observations, executed: false,
+                        tree: $tree->ids, observations: $observations, executed: false,
                         reason: sprintf(
                             'nothing was ever observed executing the submitted prompt, and the tree being quiet is '
                                 .'not evidence that it ran: the ceiling of %d ms passed without the runtime ever '
@@ -263,6 +268,7 @@ class ExecutionCompletion
                         ),
                         failure: 'execution_never_observed',
                         notes: $this->notes($notes, $unobservedForms),
+                        anchor: $anchor,
                     );
             }
 
@@ -309,8 +315,7 @@ class ExecutionCompletion
             throw OpenCodeException::invalidSessionIdentifier($rootSessionId);
         }
 
-        $tree = [$rootSessionId];
-        $look = $this->observe($prepared, $running, $tree, 0, $startedAt);
+        $look = $this->observer->observe($prepared, $running, SessionTree::rootedAt($rootSessionId), 0, $startedAt);
         $observation = $look['observation'];
 
         if ($observation->blocked()) {
@@ -331,173 +336,6 @@ class ExecutionCompletion
 
     /*
     |--------------------------------------------------------------------------
-    | Observing
-    |--------------------------------------------------------------------------
-    */
-
-    /**
-     * One composite look at the runtime, scoped to one session tree.
-     *
-     * Four native reads and one derivation. Every one of them must answer: an
-     * empty list and an unanswered question are different facts, and this is
-     * the boundary that keeps them different by throwing rather than
-     * defaulting.
-     *
-     * @param  array<int, string>  $tree  The sessions known to belong to the operation.
-     * @param  int  $since  The runtime's own clock, as of the submitted prompt.
-     * @return array{observation: ExecutionObservation, sessions: array<string, NativeSession>, jobs: array<int, NativeJob>}
-     *
-     * @throws OpenCodeException
-     * @throws WorkspaceException
-     */
-    private function observe(
-        PreparedWorkspace $prepared,
-        RunningServer $running,
-        array $tree,
-        int $since,
-        int $startedAt,
-    ): array {
-        $sessions = [];
-
-        foreach ($this->activity->sessions($prepared, $running) as $session) {
-            $sessions[$session->id] = $session;
-        }
-
-        $jobs = $this->activity->jobs($prepared, $running);
-        $active = $this->sessions->active($prepared, $running);
-        $permissions = $this->activity->permissions($prepared, $running);
-
-        $before = $tree;
-        $tree = $this->expand($tree, $sessions, $jobs, $active, $since);
-        $discovered = array_values(array_diff($tree, $before));
-
-        $outstanding = [];
-
-        foreach ($jobs as $job) {
-            if ($job->outstanding() && array_intersect($job->sessions(), $tree) !== []) {
-                $outstanding[] = $job;
-            }
-        }
-
-        $blockedOn = [];
-
-        foreach ($permissions as $permission) {
-            // A permission the runtime raised without naming a session is
-            // still something waiting on a server that serves exactly one
-            // engineering invocation, so it counts.
-            if ($permission->sessionId === null || in_array($permission->sessionId, $tree, true)) {
-                $blockedOn[] = $permission;
-            }
-        }
-
-        $unobserved = [];
-
-        foreach ($tree as $sessionId) {
-            $forms = $this->activity->forms($prepared, $running, $sessionId);
-
-            if ($forms === null) {
-                $unobserved[] = $sessionId;
-
-                continue;
-            }
-
-            foreach ($forms as $form) {
-                $blockedOn[] = $form;
-            }
-        }
-
-        return [
-            'observation' => new ExecutionObservation(
-                atMs: $this->elapsedMs($startedAt),
-                sessionIds: $tree,
-                running: array_values(array_intersect($tree, $active)),
-                jobs: $outstanding,
-                blockedOn: $blockedOn,
-                discovered: $discovered,
-                formsUnobserved: $unobserved,
-            ),
-            'sessions' => $sessions,
-            'jobs' => $jobs,
-        ];
-    }
-
-    /**
-     * The operation's session tree, grown from what the runtime now reports.
-     *
-     * Recursive by `parentID`, which is how the runtime represents a native
-     * subagent's child session, and repeated until it stops growing so that a
-     * nested descendant — the study produced one, `alpha` under `beta` under
-     * the root — is reached in the same pass as its parent. Jobs contribute
-     * too: a subagent job names its parent in `sessionID` and its child in
-     * `childSessionID`, and it is frequently the first place a brand-new
-     * descendant appears.
-     *
-     * **Scoped by the runtime's own clock.** In a continued session the root
-     * already has descendants from earlier prompts, and they are not this
-     * operation's: a child is admitted when it was created at or after the
-     * anchor, or when it is demonstrably part of the work happening now —
-     * running, or carrying an outstanding job. That is the whole of the
-     * continuation rule, and it needs no Factory-side record to enforce.
-     *
-     * @param  array<int, string>  $tree
-     * @param  array<string, NativeSession>  $sessions
-     * @param  array<int, NativeJob>  $jobs
-     * @param  array<int, string>  $active
-     * @return array<int, string>
-     */
-    private function expand(array $tree, array $sessions, array $jobs, array $active, int $since): array
-    {
-        $current = array_fill_keys($tree, true);
-
-        do {
-            $added = false;
-
-            foreach ($sessions as $id => $session) {
-                if (isset($current[$id]) || $session->parentID === null || ! isset($current[$session->parentID])) {
-                    continue;
-                }
-
-                $working = in_array($id, $active, true) || $this->hasOutstandingJob($id, $jobs);
-
-                if ($working || $session->createdAt === null || $session->createdAt >= $since) {
-                    $current[$id] = true;
-                    $added = true;
-                }
-            }
-
-            foreach ($jobs as $job) {
-                $child = $job->worksOn();
-
-                if ($child === null || isset($current[$child]) || $job->sessionId === null) {
-                    continue;
-                }
-
-                // A job whose parent is in the tree names a descendant, which
-                // the session list may not have caught up with yet.
-                if (isset($current[$job->sessionId]) && $job->outstanding()) {
-                    $current[$child] = true;
-                    $added = true;
-                }
-            }
-        } while ($added);
-
-        return array_keys($current);
-    }
-
-    /** @param  array<int, NativeJob>  $jobs */
-    private function hasOutstandingJob(string $sessionId, array $jobs): bool
-    {
-        foreach ($jobs as $job) {
-            if ($job->outstanding() && in_array($sessionId, $job->sessions(), true)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /*
-    |--------------------------------------------------------------------------
     | Anchoring, evidence and outcomes
     |--------------------------------------------------------------------------
     */
@@ -512,11 +350,21 @@ class ExecutionCompletion
      * runtime's too, and mixing two clocks to decide what is historical is how
      * a continued session's earlier work gets counted as this one's.
      *
-     * Two degradations, both recorded as notes rather than hidden: a prompt
-     * whose message id was not reported, and a prompt whose message has
-     * already fallen off the newest page, both fall back to the newest *user*
-     * message — still the runtime's clock, still this conversation, and the
-     * closest statement available about when the latest instruction arrived.
+     * **There is no fallback, and there must not be one.** An earlier version
+     * of this anchored on the newest *user* message when the submitted one
+     * could not be found, which quietly substituted "the latest instruction
+     * this session received" for "the instruction this invocation submitted".
+     * In a continued session those are different messages, and anchoring on
+     * the wrong one attributes a previous prompt's descendants, activity and
+     * quiet to this one — the precise confusion the anchor exists to prevent.
+     * An unresolved boundary therefore stays unresolved: this returns null,
+     * the operation is reported uncertain, and nothing is attributed to it.
+     *
+     * Two identifiers are looked for, in order, and both are the invocation's
+     * own: the one the runtime reported, and the one the Factory asked the
+     * runtime to record it under. The second matters where the first is
+     * absent — a submission whose answer was never read still named its
+     * message before it was sent.
      *
      * @param  array<int, string>  $notes
      *
@@ -530,30 +378,30 @@ class ExecutionCompletion
         PromptSubmission $submission,
         array &$notes,
     ): ?int {
-        $messages = $this->sessions->recent($prepared, $running, $root);
+        $identifiers = array_values(array_unique(array_filter([
+            $submission->messageId,
+            $submission->requestedMessageId,
+        ], fn (?string $id) => $id !== null && $id !== '')));
 
-        if ($submission->messageId !== null) {
-            foreach ($messages as $message) {
-                if ($message->id === $submission->messageId && $message->createdAt !== null) {
-                    return $message->createdAt;
-                }
-            }
+        if ($identifiers === []) {
+            $notes[] = 'neither the runtime nor the Factory named the submitted message, so there is no identifier '
+                .'this operation could be anchored on and no boundary was established';
+
+            return null;
         }
 
-        foreach ($messages as $message) {
-            if ($message->type === 'user' && $message->createdAt !== null) {
-                $notes[] = $submission->messageId === null
-                    ? 'the prompt route reported no message identifier, so the operation was anchored on the newest '
-                        .'user message in the session rather than on the submitted one'
-                    : sprintf(
-                        'the submitted message [%s] was not among the newest messages, so the operation was anchored '
-                            .'on the newest user message in the session instead',
-                        $submission->messageId,
-                    );
-
+        foreach ($this->sessions->recent($prepared, $running, $root) as $message) {
+            if (in_array($message->id, $identifiers, true) && $message->createdAt !== null) {
                 return $message->createdAt;
             }
         }
+
+        $notes[] = sprintf(
+            'the submitted message (%s) was not among the newest messages of session [%s], and an arbitrary newer '
+                .'user message is not this invocation\'s identity: no boundary was established',
+            implode(', ', $identifiers),
+            $root,
+        );
 
         return null;
     }
@@ -700,6 +548,7 @@ class ExecutionCompletion
             failures: $failures,
             settledMs: $settled,
             notes: $notes,
+            anchor: $anchor,
         );
     }
 
@@ -771,6 +620,7 @@ class ExecutionCompletion
         ?string $reason = null,
         ?string $failure = null,
         array $notes = [],
+        ?int $anchor = null,
     ): ExecutionOutcome {
         $tree = $tree === [] ? [$root] : $tree;
 
@@ -778,7 +628,8 @@ class ExecutionCompletion
             workspaceId: $prepared->workspaceId(),
             state: $state,
             rootSessionId: $root,
-            messageId: $submission->messageId,
+            messageId: $submission->messageId ?? $submission->requestedMessageId,
+            anchor: $anchor,
             sessionIds: $tree,
             descendants: array_values(array_filter($tree, fn (string $id) => $id !== $root)),
             failures: $failures,

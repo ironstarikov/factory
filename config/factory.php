@@ -525,17 +525,18 @@ return [
             /*
             | Providers whose models cost nothing to invoke.
             |
-            | Named by an administrator, and meaningful to exactly one caller:
-            | the administrative prompt command, which refuses to submit
-            | engineering work against anything else. Durable invocation
-            | recording does not exist yet, so a paid invocation started by
-            | hand would spend money the Factory could not afterwards account
-            | for, attribute or reconcile — and an administrative command is
-            | not where unrestricted paid execution belongs in any case.
+            | Named by an administrator, and meaningful to exactly two callers:
+            | the administrative prompt command and the administrative
+            | invocation command, both of which refuse to submit engineering
+            | work against anything else. A durable invocation record now
+            | exists, so *what* a run did is recoverable — but token accounting
+            | and cost reconciliation do not, and an administrative command is
+            | not where unrestricted paid engineering execution belongs in any
+            | case.
             |
-            | It restricts the command and not the invocation component: the
-            | Factory's own execution will call that component with a paid
-            | provider once there is a record of what it did.
+            | It restricts the commands and not the components: the Factory's
+            | own execution will call engineering invocation with a paid
+            | provider once it can account for what that cost.
             */
             'simulated_providers' => array_values(array_filter(array_map(
                 'trim',
@@ -624,8 +625,134 @@ return [
             | between this prompt's activity and a continued session's history.
             | Small deliberately: it is read while polling, and the message it
             | is looking for is at the top.
+            |
+            | There is no fallback behind it. A prompt whose own message is not
+            | found here is reported as an uncertain execution rather than
+            | anchored on whatever user message happens to be newest — in a
+            | continued session that is a different instruction, and anchoring
+            | on it attributes a previous prompt's descendants and quiet to
+            | this one. Raising this makes the boundary findable in a longer
+            | conversation; it never makes one up.
             */
             'recent_messages' => env('FACTORY_OPENCODE_COMPLETION_RECENT_MESSAGES', 50),
+        ],
+
+        /*
+        |----------------------------------------------------------------------
+        | Engineering execution deadlines and interruption
+        |----------------------------------------------------------------------
+        |
+        | Stopping engineering work that is running, and bounding how long it
+        | may run at all. The runtime has no timeout of its own — the study
+        | stalled a provider response for 120 s and the session stayed
+        | "running" — and its interruption does not cascade: interrupting a
+        | root killed its own shell process tree and left the descendant
+        | subagent running, with its background job still outstanding.
+        |
+        | None of this is configurable per repository or per request. A
+        | repository cannot extend its own deadline, decline to be interrupted,
+        | or choose how long cleanup is given.
+        |
+        */
+        'execution' => [
+            /*
+            | The overall engineering execution deadline, in seconds.
+            |
+            | A different thing from "completion.timeout", deliberately and by
+            | name. That one bounds *observation*: reaching it stops watching
+            | and stops nothing else. This one bounds the **work**: reaching it
+            | begins a bounded interruption of the whole session tree and then
+            | reports, separately, whether execution was established stopped.
+            |
+            | Generous, because it is a ceiling on an engineering task and not
+            | a budget for one. An invocation that reaches it is one that is
+            | not going to finish.
+            */
+            'deadline' => env('FACTORY_OPENCODE_EXECUTION_DEADLINE', 3600),
+
+            /*
+            | Whether a tree waiting for a human is interrupted at all.
+            |
+            | A session blocked on a permission request reports itself running
+            | for ever, so nothing in the runtime will ever end it. Nothing in
+            | the Factory answers permissions or fills in forms either — there
+            | is no approval channel in this milestone and automatically
+            | granting one would be the Factory approving tool use on a human's
+            | behalf — so a blocked invocation left alone is an engineering
+            | agent parked indefinitely holding a container.
+            |
+            | Interrupting it stops the work and preserves the pending request
+            | verbatim in the outcome, which is the honest end. Set this false
+            | where an operator is expected to answer it by hand instead; the
+            | request stays pending and the server stays up.
+            */
+            'interrupt_when_blocked' => env('FACTORY_OPENCODE_INTERRUPT_WHEN_BLOCKED', true),
+
+            /*
+            |------------------------------------------------------------------
+            | Bounded interruption
+            |------------------------------------------------------------------
+            |
+            | Interrupting every session of the tree, descendants before their
+            | parents, rechecking for sessions and jobs that appear while it is
+            | happening, and then establishing whether execution actually
+            | stopped. An accepted interruption request is not termination: the
+            | route answers {"interrupted":true} for a session whose child goes
+            | on working.
+            |
+            */
+            'interruption' => [
+                /*
+                | The whole bounded interruption, in seconds.
+                |
+                | Short, because this is not work: it is a handful of local
+                | POSTs and polls against container-local loopback. Reaching it
+                | means native interruption did not establish that execution
+                | stopped, which escalates to verified server termination.
+                */
+                'deadline' => env('FACTORY_OPENCODE_INTERRUPTION_DEADLINE', 60),
+
+                /*
+                | How long the tree must be continuously quiet before native
+                | interruption is called confirmed, in milliseconds.
+                |
+                | Shorter than the completion settling window on purpose, and
+                | for a different reason: completion is waiting for work that
+                | may legitimately resume, and this is checking that work which
+                | has been told to stop has stopped. At least two separate
+                | observations are required within it whatever the clock says.
+                */
+                'settling' => env('FACTORY_OPENCODE_INTERRUPTION_SETTLING', 1000),
+
+                /* The pause between observations while interrupting, in milliseconds. */
+                'poll_interval' => env('FACTORY_OPENCODE_INTERRUPTION_POLL_INTERVAL', 250),
+
+                /*
+                | How many times the tree may be interrupted before escalating.
+                |
+                | A round interrupts every session it knows of, children first,
+                | and then looks again. More than one round is needed because
+                | the runtime creates descendants while all this is happening,
+                | and a session discovered after the round that interrupted its
+                | parent has never been told to stop. A ceiling exists because
+                | a tree that keeps growing under interruption is a tree that
+                | is not being interrupted, and saying so beats looping.
+                */
+                'rounds' => env('FACTORY_OPENCODE_INTERRUPTION_ROUNDS', 5),
+
+                /*
+                | The separate cleanup deadline, in seconds.
+                |
+                | Bounds everything after native interruption gives up:
+                | verified termination of the server process inside the
+                | container, and the probe that looks for processes it started
+                | which outlived it. Separate from the interruption deadline
+                | because cleanup must not inherit a budget that has already
+                | been spent — an interruption that burned its whole deadline
+                | is precisely the case where termination matters most.
+                */
+                'cleanup_deadline' => env('FACTORY_OPENCODE_CLEANUP_DEADLINE', 120),
+            ],
         ],
 
         /*

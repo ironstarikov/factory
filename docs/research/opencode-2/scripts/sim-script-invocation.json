@@ -1,0 +1,41 @@
+{
+  "_comment": "Milestone 5.1.4d. The ordinary durable invocation: one primary agent writes one file through OpenCode's own write tool and reports it, with no delegation.",
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": {
+      "repeat_last": true,
+      "turns": [
+        {
+          "text": "Durable invocation"
+        }
+      ]
+    },
+    "primary": {
+      "repeat_last": true,
+      "turns": [
+        {
+          "tool_calls": [
+            {
+              "name": "write",
+              "arguments": {
+                "path": "MILESTONE_5141D.txt",
+                "content": "written by the Factory primary engineering agent under a durable invocation\n"
+              }
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 1000,
+            "completion_tokens": 100
+          }
+        },
+        {
+          "text": "MILESTONE_5141D.txt is written.",
+          "usage": {
+            "prompt_tokens": 1100,
+            "completion_tokens": 110
+          }
+        }
+      ]
+    }
+  }
+}

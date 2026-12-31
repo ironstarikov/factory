@@ -269,6 +269,116 @@ class ContainerProcesses
 
     /*
     |--------------------------------------------------------------------------
+    | Residue
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * The development user's processes that the container's init has adopted.
+     *
+     * The honest half of an answer nobody can give in full. When a server is
+     * terminated, the processes it started as children die with it — the study
+     * measured a `sleep 600` and its `bash` parent both gone the instant their
+     * session was interrupted. What it explicitly did **not** measure is a
+     * shell tool call made with `background: true` or `persistent: true`, or a
+     * persistent PTY, both of which the runtime advertises and either of which
+     * may be re-parented to PID 1 and outlive everything.
+     *
+     * A process re-parented to PID 1 is the observable signature of exactly
+     * that: it had a parent, the parent is gone, and init adopted it. So this
+     * enumerates them — owned by the development user, alive, not the probe's
+     * own, not init itself — and a caller that took one of these lists
+     * **before** interrupting and another **after** terminating can name the
+     * processes that were adopted in between.
+     *
+     * What it deliberately does not do is claim any of them is the runtime's.
+     * The list is processes, not provenance: a container may legitimately run
+     * the development user's own daemons, and nothing in a process table says
+     * which engineering invocation started what. Whether a survivor carries
+     * the pinned executable's path is reported, because that one *is*
+     * attributable; everything else is reported as what it is, which is an
+     * unattributed process that appeared while the Factory was stopping
+     * something.
+     *
+     * No argument list, no environment and no process name is ever printed —
+     * only a process id and whether its `argv[0]` is the pinned executable.
+     *
+     * @return array{state: string, because: string, orphans: array<int, array{pid: int, runtime: bool}>}
+     *
+     * @throws WorkspaceException
+     */
+    public function residue(PreparedWorkspace $prepared, string $executable, ?int $timeout = null): array
+    {
+        $result = $this->run($prepared, ['sh', '-c', self::RESIDUE_PROBE, 'sh', $executable], $timeout);
+
+        $unknown = static fn (string $because): array => ['state' => 'unknown', 'because' => $because, 'orphans' => []];
+
+        if ($result->failed()) {
+            return $unknown('the residue probe did not complete inside the container');
+        }
+
+        $facts = self::parse($result->output);
+
+        if (($facts['probe'] ?? '') !== 'ok') {
+            return $unknown('the container has no readable process table');
+        }
+
+        if (($facts['self'] ?? '') !== 'yes') {
+            return $unknown(
+                'the residue probe did not find its own process in the table it enumerated, so what it enumerated is '
+                    .'not this container\'s processes'
+            );
+        }
+
+        if (($facts['hidden'] ?? '') !== 'no') {
+            return $unknown(
+                '"/proc" in this container does not list other users\' processes, so a process the runtime left '
+                    .'behind need not appear in it at all'
+            );
+        }
+
+        if (preg_match('/^\d+$/', (string) ($facts['unreadable'] ?? '')) !== 1
+            || preg_match('/^\d+$/', (string) ($facts['seen'] ?? '')) !== 1) {
+            return $unknown('the residue probe did not report how much of the process table it read');
+        }
+
+        if ((int) $facts['unreadable'] > 0) {
+            return $unknown(sprintf(
+                '%d of the %d process entries in the container could not be read, and an unreadable entry is not an '
+                    .'absent survivor',
+                (int) $facts['unreadable'],
+                (int) $facts['seen'],
+            ));
+        }
+
+        $orphans = [];
+
+        foreach (array_filter(explode(',', (string) ($facts['orphans'] ?? ''))) as $entry) {
+            [$pid, $kind] = array_pad(explode(':', $entry, 2), 2, '');
+
+            if ((int) $pid > 0) {
+                $orphans[] = ['pid' => (int) $pid, 'runtime' => $kind === 'runtime'];
+            }
+        }
+
+        return [
+            'state' => 'read',
+            'because' => $orphans === []
+                ? sprintf(
+                    'all %d process entries in the container were read and none of the development user\'s processes '
+                        .'has been adopted by init',
+                    (int) $facts['seen'],
+                )
+                : sprintf(
+                    'process(es) %s in the container are the development user\'s and have been adopted by init',
+                    implode(', ', array_map(fn (array $o) => (string) $o['pid'], $orphans)),
+                ),
+            'orphans' => $orphans,
+        ];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Terminating
     |--------------------------------------------------------------------------
     */
@@ -503,6 +613,54 @@ class ContainerProcesses
         done
         printf 'probe=ok\nhidden=%s\nseen=%s\nunreadable=%s\nself=%s\npids=%s\n' \
             "$hidden" "$seen" "$unreadable" "$self" "${pids#,}"
+        SH;
+
+    private const RESIDUE_PROBE = <<<'SH'
+        bin=$1
+        [ -d /proc/1 ] || { printf 'probe=unavailable\n'; exit 0; }
+        me=$(id -u)
+        hidden=unknown
+        if [ -r /proc/self/mounts ]; then
+            hidden=no
+            while read -r source target fstype options rest; do
+                [ "$target" = /proc ] && [ "$fstype" = proc ] || continue
+                case ",$options," in
+                    *,hidepid=0,*|*,hidepid=off,*) ;;
+                    *,hidepid=*) hidden=yes ;;
+                esac
+            done < /proc/self/mounts
+        fi
+        seen=0
+        unreadable=0
+        self=no
+        orphans=
+        for d in /proc/[0-9]*; do
+            [ -d "$d" ] || continue
+            pid=${d#/proc/}
+            seen=$((seen + 1))
+            # The probe, the probe's own parent and init are not survivors of
+            # anything: this command is itself a process in the table it reads.
+            [ "$pid" = "$$" ] && { self=yes; continue; }
+            [ "$pid" = "$PPID" ] && continue
+            [ "$pid" = 1 ] && continue
+            if [ ! -r "$d/stat" ]; then unreadable=$((unreadable + 1)); continue; fi
+            line=$(cat "$d/stat" 2>/dev/null) || { unreadable=$((unreadable + 1)); continue; }
+            rest=${line##*') '}
+            # A process that has exited and not been reaped is not running.
+            [ "$(printf '%s' "$rest" | cut -d' ' -f1)" = Z ] && continue
+            # Field 4 of "stat" is the parent, and 1 is init having adopted it.
+            [ "$(printf '%s' "$rest" | cut -d' ' -f2)" = 1 ] || continue
+            uid=$(grep '^Uid:' "$d/status" 2>/dev/null | head -n 1 | tr -s '\011 ' ' ' | cut -d' ' -f2)
+            [ -n "$uid" ] && [ "$uid" = "$me" ] || continue
+            argv0=$(head -c 4096 "$d/cmdline" 2>/dev/null | tr '\0' '\n' | head -n 1)
+            if [ "$argv0" = "$bin" ]; then
+                orphans="$orphans,$pid:runtime"
+            else
+                orphans="$orphans,$pid:other"
+            fi
+        done
+        printf 'probe=ok\nhidden=%s\nseen=%s\nunreadable=%s\nself=%s\norphans=%s\n' \
+            "$hidden" "$seen" "$unreadable" "$self" "${orphans#,}"
         SH;
 
     private const TERMINATION = <<<'SH'

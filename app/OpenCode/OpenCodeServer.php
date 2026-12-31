@@ -95,6 +95,7 @@ class OpenCodeServer
         private readonly DevContainers $containers,
         private readonly ContainerProcesses $processes,
         private readonly OpenCodeTransport $transport,
+        private readonly ExecutionHolds $holds,
     ) {}
 
     /*
@@ -147,6 +148,13 @@ class OpenCodeServer
         try {
             $this->containers->confirmPreparedContainer($prepared);
 
+            // Before anything else at all. A workspace whose container's
+            // execution state could not be established is a workspace that may
+            // have an engineering agent still running in it, and starting a
+            // second server onto the same native data directory is the exact
+            // thing that must not happen while that is unresolved.
+            $this->holds->refuse($prepared);
+
             // Before anything that asserts no OpenCode is running. Runtime
             // verification refuses *any* running OpenCode process, by design
             // and for good reason — so asking it first would describe this
@@ -160,9 +168,10 @@ class OpenCodeServer
                 dirname($this->recordPath($prepared)),
                 fn () => OpenCodeException::serverBusy($prepared->workspaceId()),
                 function () use ($prepared, $agent, $providers, &$version): RunningServer {
-                    // Read again under the lock: the first read was before it,
-                    // and a claim that appeared in between is the race this
-                    // exists to lose safely.
+                    // Read again under the lock: the first reads were before
+                    // it, and a hold or a claim that appeared in between is the
+                    // race this exists to lose safely.
+                    $this->holds->refuse($prepared);
                     $this->refuseExistingClaim($prepared);
 
                     $runtime = $this->installation->inspect($prepared);

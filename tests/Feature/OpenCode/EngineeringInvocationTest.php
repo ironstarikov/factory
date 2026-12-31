@@ -280,6 +280,47 @@ class EngineeringInvocationTest extends TestCase
         $this->assertArrayNotHasKey('model', $body);
     }
 
+    public function test_a_caller_may_name_the_message_the_prompt_will_be_recorded_under(): void
+    {
+        $submission = $this->submit(
+            'Do the work.',
+            messageId: 'msg_factorynamedthisone00001',
+        );
+
+        $this->assertTrue($submission->accepted(), $submission->summary());
+
+        // The pinned runtime accepts the user message's own identifier on the
+        // prompt body's "id", returns it verbatim, treats a repeat of it in
+        // the same session as the original message rather than a second one,
+        // and answers 409 for a repeat in another session. All four were
+        // measured against a real server.
+        $this->assertSame('msg_factorynamedthisone00001', $this->bodyOf('POST', '/api/session/'.self::SESSION.'/prompt')['id']);
+        $this->assertSame('msg_factorynamedthisone00001', $submission->requestedMessageId);
+        $this->assertSame('msg_factorynamedthisone00001', $submission->messageId);
+    }
+
+    public function test_a_prompt_that_names_no_message_leaves_the_runtime_to_mint_one(): void
+    {
+        $submission = $this->submit('Do the work.');
+
+        $this->assertArrayNotHasKey('id', $this->bodyOf('POST', '/api/session/'.self::SESSION.'/prompt'));
+        $this->assertNull($submission->requestedMessageId);
+        $this->assertSame('msg_user0000000000000000001', $submission->messageId);
+    }
+
+    public function test_an_identifier_the_runtime_would_refuse_is_refused_before_anything_is_sent(): void
+    {
+        // Measured: a bare ULID, a UUID, an empty string and anything with a
+        // dash or a space are all answered 400 by the pinned runtime. Sending
+        // one would turn a durable identity into a failed submission.
+        $submission = $this->submit('Do the work.', messageId: '01mb71jmgew0j95cy3vstvh12t');
+
+        $this->assertTrue($submission->rejected());
+        $this->assertSame('invalid_message_identifier', $submission->failure);
+        $this->assertFalse($submission->sent);
+        $this->assertSame([], $this->requestsTo('POST', '/api/session/'.self::SESSION.'/prompt'));
+    }
+
     public function test_acceptance_is_never_reported_as_completion(): void
     {
         $submission = $this->submit('Do the work.');
@@ -608,6 +649,7 @@ class EngineeringInvocationTest extends TestCase
         ?string $sessionId = null,
         ?EngineeringSelection $selection = null,
         array $responses = [],
+        ?string $messageId = null,
     ): PromptSubmission {
         $running = $this->started($this->runtime($responses));
 
@@ -618,6 +660,7 @@ class EngineeringInvocationTest extends TestCase
             $selection ?? $this->selection(),
             $prompt,
             $sessionId,
+            messageId: $messageId,
         );
     }
 

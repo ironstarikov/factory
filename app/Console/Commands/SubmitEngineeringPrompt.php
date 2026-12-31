@@ -5,8 +5,9 @@ namespace App\Console\Commands;
 use App\Models\FactoryRequest;
 use App\OpenCode\EngineeringInvocation;
 use App\OpenCode\EngineeringSelection;
-use App\OpenCode\ExecutionCompletion;
 use App\OpenCode\ExecutionOutcome;
+use App\OpenCode\ExecutionSupervision;
+use App\OpenCode\InterruptionOutcome;
 use App\OpenCode\NativeSession;
 use App\OpenCode\NativeSessions;
 use App\OpenCode\OpenCodeException;
@@ -15,6 +16,7 @@ use App\OpenCode\PromptSubmission;
 use App\OpenCode\RunningServer;
 use App\OpenCode\RuntimeReadiness;
 use App\OpenCode\ServerReadiness;
+use App\OpenCode\SupervisedExecution;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\WorkspaceException;
 use Illuminate\Console\Command;
@@ -38,12 +40,18 @@ use Throwable;
  * back to a later run with `--session=` and the conversation continues, across
  * as many private servers as an operator cares to start.
  *
+ * **It records nothing durably, and that is the difference between it and
+ * `factory:opencode:invoke`.** That command creates a durable invocation
+ * before anything external happens and records every outcome; this one holds
+ * nothing, which is exactly what makes it the right tool for exercising the
+ * native boundary by hand and the wrong one for performing work the Factory
+ * has to account for.
+ *
  * **It refuses to spend money.** A selection whose provider is not one of the
  * administrator's declared simulated providers is refused before a server is
- * even started. Durable invocation recording does not exist yet, so a paid
- * invocation begun by hand would spend money the Factory could not afterwards
- * account for, attribute or reconcile — and an administrative command is not
- * where unrestricted paid engineering execution belongs in any case.
+ * even started: token accounting and cost reconciliation do not exist yet, and
+ * an administrative command is not where unrestricted paid engineering
+ * execution belongs in any case.
  *
  * The prompt is read from a file the operator names, because a prompt on a
  * command line is a prompt in the host process table. The agent, the model and
@@ -60,6 +68,16 @@ use Throwable;
  * acceptance is where the command stops. Neither outcome says the engineering
  * objective was achieved, which is a question nothing in this milestone
  * answers.
+ *
+ * **With `--await` the work also has a deadline**, and reaching it stops the
+ * work rather than merely stopping the watching. The execution outcome and the
+ * interruption outcome are then printed one after the other and neither
+ * overwrites the other: a run that was interrupted is never reported as a
+ * successful completion, and the command's exit status says so. Nothing is
+ * approved, answered, resumed, retried or redispatched, and where the
+ * container's execution state could not be established the workspace is left
+ * **held** — with the container, the checkout and the native session state
+ * exactly as they were, because they are the evidence.
  */
 class SubmitEngineeringPrompt extends Command
 {
@@ -71,16 +89,27 @@ class SubmitEngineeringPrompt extends Command
         {--session= : An existing native session to continue; one is created when omitted}
         {--file= : A file containing the prompt text; nothing is submitted when omitted}
         {--await : Observe the accepted prompt through to a terminal, quiescent execution state}
+        {--deadline= : The execution deadline in seconds, in place of the configured one}
         {--messages : Print the session\'s messages afterwards}
         {--keep : Leave the server running instead of stopping it}';
 
     protected $description = 'Create or continue a native OpenCode session in a prepared workspace and submit one engineering prompt';
 
+    /**
+     * Whether this run's own interruption already terminated the server.
+     *
+     * Stopping it again would report "the server could not be confirmed
+     * stopped" about a server whose termination was confirmed inside the
+     * container a moment earlier, which is a false alarm on the one path where
+     * an operator most needs to believe the report.
+     */
+    private bool $serverAlreadyTerminated = false;
+
     public function handle(
         OpenCodeServer $server,
         RuntimeReadiness $readiness,
         EngineeringInvocation $invocation,
-        ExecutionCompletion $completion,
+        ExecutionSupervision $supervision,
     ): int {
         $id = (string) $this->argument('request');
 
@@ -163,7 +192,7 @@ class SubmitEngineeringPrompt extends Command
 
             return $prompt === null
                 ? $this->reportSession($invocation, $prepared, $running, $selection, $request->getKey())
-                : $this->reportSubmission($invocation, $completion, $prepared, $running, $verified, $selection, $prompt, $request->getKey());
+                : $this->reportSubmission($invocation, $supervision, $prepared, $running, $verified, $selection, $prompt, $request->getKey());
         } catch (OpenCodeException|WorkspaceException $e) {
             $this->components->error(sprintf('Could not invoke engineering work for [%s]. %s', $id, $e->getMessage()));
             $this->components->twoColumnDetail('Request status', $request->status->value.' (unchanged)');
@@ -241,7 +270,7 @@ class SubmitEngineeringPrompt extends Command
      */
     private function reportSubmission(
         EngineeringInvocation $invocation,
-        ExecutionCompletion $completion,
+        ExecutionSupervision $supervision,
         PreparedWorkspace $prepared,
         RunningServer $running,
         ServerReadiness $verified,
@@ -249,7 +278,7 @@ class SubmitEngineeringPrompt extends Command
         string $prompt,
         string $requestId,
     ): int {
-        $outcome = null;
+        $supervised = null;
 
         $submission = $invocation->submit(
             $prepared,
@@ -280,7 +309,7 @@ class SubmitEngineeringPrompt extends Command
             $this->components->info(sprintf('Accepted: %s', $submission->summary()));
 
             if ($this->option('await')) {
-                $outcome = $this->observeExecution($completion, $prepared, $running, $submission);
+                $supervised = $this->superviseExecution($supervision, $prepared, $running, $submission);
             } else {
                 $this->components->warn(
                     'Acceptance is not completion. The native prompt route answers with the user message, and the '
@@ -311,46 +340,76 @@ class SubmitEngineeringPrompt extends Command
         // could not be observed to completion is not a successful run of this
         // command, and an operator scripting it should not have to parse prose
         // to find that out.
-        return $submission->accepted() && ($outcome === null || $outcome->successful())
+        return $submission->accepted() && ($supervised === null || $supervised->successful())
             ? self::SUCCESS
             : self::FAILURE;
     }
 
     /**
-     * Observe an accepted prompt through to a terminal execution state.
+     * Observe an accepted prompt to its deadline, and stop it if the deadline
+     * is what it reaches.
      *
-     * Reported separately from the submission and never folded into it: the
-     * submission outcome says the runtime took the instruction, and this says
-     * what the runtime then did with it. The two are different claims, made by
-     * different components, against different native routes.
+     * Reported as two outcomes, never folded into one: the execution outcome
+     * says what the runtime did with the instruction, and the interruption
+     * outcome says what the Factory then did to the runtime. Different
+     * components, different native routes, and different things to act on.
      *
-     * A failure here never upgrades or downgrades the submission — the prompt
-     * was still accepted — but it does change what an operator must do next,
-     * which is why the uncertain and timeout cases print what they print.
+     * Nothing here approves a permission, answers a form, retries, resumes or
+     * redispatches anything.
      */
-    private function observeExecution(
-        ExecutionCompletion $completion,
+    private function superviseExecution(
+        ExecutionSupervision $supervision,
         PreparedWorkspace $prepared,
         RunningServer $running,
         PromptSubmission $submission,
-    ): ?ExecutionOutcome {
+    ): ?SupervisedExecution {
+        $deadline = $this->deadlineOption();
+
         $this->newLine();
         $this->components->info(sprintf(
             'Observing execution: the root session, every descendant discovered recursively, outstanding background '
                 .'jobs and anything waiting for a human, until the whole tree is quiet across the settling window of '
-                .'%d ms or the ceiling of %d s passes.',
+                .'%d ms or the execution deadline of %d s passes. Reaching the deadline begins a bounded '
+                .'interruption of the whole tree, descendants first.',
             (int) config('factory.opencode.completion.settling'),
-            (int) config('factory.opencode.completion.timeout'),
+            $deadline ?? (int) config('factory.opencode.execution.deadline'),
         ));
 
         try {
-            $outcome = $completion->await($prepared, $running, $submission);
+            $supervised = $supervision->execute(
+                $prepared,
+                $running,
+                $submission,
+                $deadline === null ? null : $deadline * 1000,
+            );
         } catch (OpenCodeException|WorkspaceException $e) {
             $this->components->error(sprintf('Execution could not be observed: %s', $e->getMessage()));
 
             return null;
         }
 
+        $this->reportOutcome($supervised->execution);
+
+        if ($supervised->interrupted()) {
+            $this->serverAlreadyTerminated = $supervised->interruption?->shutdown !== null;
+
+            $this->reportInterruption($supervised);
+        }
+
+        foreach ($supervised->notes as $note) {
+            $this->components->twoColumnDetail('Not established', $note);
+        }
+
+        $this->newLine();
+
+        $this->concludeExecution($supervised);
+
+        return $supervised;
+    }
+
+    /** What the runtime did with the prompt. */
+    private function reportOutcome(ExecutionOutcome $outcome): void
+    {
         $this->newLine();
 
         foreach ($outcome->describe() as $label => $value) {
@@ -392,25 +451,110 @@ class SubmitEngineeringPrompt extends Command
             $outcome->timedOut() => $this->components->error(sprintf('Timed out: %s', $outcome->summary())),
             default => $this->components->error(sprintf('Uncertain: %s', $outcome->summary())),
         };
+    }
 
-        if ($outcome->mayStillBeRunning()) {
-            $this->components->warn(
-                'Engineering execution was NOT observed stopping. Nothing here interrupts, terminates or approves '
-                    .'anything, and stopping this command does not stop in-container work: the study demonstrated a '
-                    .'server and its tool processes outliving every host-side client. Stopping the server below '
-                    .'terminates the process performing the work; the session, its messages and everything already '
-                    .'written to the checkout remain.'
-            );
-        } else {
-            $this->components->warn(
-                'Execution completion is not achievement. That the runtime finished executing the prompt says '
-                    .'nothing about whether the engineering objective was met, whether the change is correct or '
-                    .'whether anything passes: evaluating an objective is a strategy\'s responsibility and a later '
-                    .'milestone\'s.'
+    /** What the Factory then did to the runtime, and what that established. */
+    private function reportInterruption(SupervisedExecution $supervised): void
+    {
+        $interruption = $supervised->interruption;
+
+        if ($interruption === null) {
+            return;
+        }
+
+        $this->newLine();
+        $this->components->warn(sprintf('Interrupting, because %s.', rtrim((string) $supervised->interruptedBecause, '. ')));
+        $this->newLine();
+
+        foreach ($interruption->describe() as $label => $value) {
+            if (in_array($label, ['interrupts', 'blocked_on', 'outstanding_jobs', 'server_shutdown', 'notes'], true)) {
+                continue;
+            }
+
+            $this->components->twoColumnDetail(
+                ucfirst(str_replace('_', ' ', (string) $label)),
+                match (true) {
+                    is_bool($value) => $value ? 'yes' : 'no',
+                    is_array($value) => $value === [] ? 'none' : implode(', ', array_map('strval', $value)),
+                    default => (string) ($value ?? 'none'),
+                },
             );
         }
 
-        return $outcome;
+        foreach ($interruption->interrupts as $interrupt) {
+            $this->components->twoColumnDetail(
+                sprintf('Interrupted (depth %d)', $interrupt->depth),
+                $interrupt->summary(),
+            );
+        }
+
+        foreach ($interruption->blockedOn as $pending) {
+            $this->components->twoColumnDetail('Left unanswered', $pending->summary());
+        }
+
+        foreach ($interruption->notes as $note) {
+            $this->components->twoColumnDetail('Not established', $note);
+        }
+
+        $this->newLine();
+
+        match ($interruption->state) {
+            InterruptionOutcome::QUIET,
+            InterruptionOutcome::INTERRUPTED => $this->components->info(sprintf('Interrupted: %s', $interruption->summary())),
+            InterruptionOutcome::TERMINATED => $this->components->warn(sprintf('Terminated: %s', $interruption->summary())),
+            default => $this->components->error(sprintf('Uncertain: %s', $interruption->summary())),
+        };
+    }
+
+    /** The one thing an operator has to take away from all of it. */
+    private function concludeExecution(SupervisedExecution $supervised): void
+    {
+        if ($supervised->requiresAdministrativeResolution()) {
+            $this->components->error(sprintf(
+                'This workspace is now HELD against further engineering execution: %s Inspect that container — what '
+                    .'is still running in it is the evidence — and then release the hold deliberately with '
+                    .'"factory:opencode:hold <request> --release".',
+                (string) $supervised->hold()?->refusal(),
+            ));
+
+            return;
+        }
+
+        if ($supervised->mayStillBeRunning()) {
+            $this->components->warn(
+                'Engineering execution was NOT established stopped. Stopping this command does not stop in-container '
+                    .'work: the study demonstrated a server and its tool processes outliving every host-side client. '
+                    .'Stopping the server below terminates the process performing the work; the session, its messages '
+                    .'and everything already written to the checkout remain.'
+            );
+
+            return;
+        }
+
+        if ($supervised->interrupted()) {
+            $this->components->warn(
+                'Interrupted work is not finished work and is not reported as any. Nothing was resumed, retried or '
+                    .'redispatched, and nothing will be: a resubmitted instruction is an engineering agent doing the '
+                    .'work twice, with real file changes no retry can take back. Whatever the agent had already '
+                    .'written to the checkout is still there.'
+            );
+
+            return;
+        }
+
+        $this->components->warn(
+            'Execution completion is not achievement. That the runtime finished executing the prompt says nothing '
+                .'about whether the engineering objective was met, whether the change is correct or whether anything '
+                .'passes: evaluating an objective is a strategy\'s responsibility and a later milestone\'s.'
+        );
+    }
+
+    /** The execution deadline this run was given, when the operator named one. */
+    private function deadlineOption(): ?int
+    {
+        $deadline = (string) $this->option('deadline');
+
+        return $deadline === '' || (int) $deadline < 1 ? null : (int) $deadline;
     }
 
     /** The session's own facts, as the runtime reports them. */
@@ -488,6 +632,16 @@ class SubmitEngineeringPrompt extends Command
      */
     private function shutDown(OpenCodeServer $server, PreparedWorkspace $prepared, RunningServer $running): void
     {
+        if ($this->serverAlreadyTerminated) {
+            $this->newLine();
+            $this->components->info(
+                'The server was already terminated by this run\'s own interruption, and its death was verified '
+                    .'inside the container then. Nothing further was signalled.'
+            );
+
+            return;
+        }
+
         try {
             $shutdown = $server->stop($prepared, $running->connection);
 

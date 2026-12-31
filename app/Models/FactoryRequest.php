@@ -16,6 +16,7 @@ use Illuminate\Database\Eloquent\Concerns\HasUlids;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Throwable;
 
 /**
@@ -101,6 +102,31 @@ class FactoryRequest extends Model
     public function repository(): BelongsTo
     {
         return $this->belongsTo(Repository::class);
+    }
+
+    /**
+     * The engineering invocations performed for this request.
+     *
+     * One-to-many, and the first such relation in the Factory. A request that
+     * is continued across several prompts, or invoked again after an
+     * interruption, is one request and several invocations: each keeps its own
+     * account of what was asked, what ran and what was left behind, and
+     * nothing collapses them onto the request row where the second would
+     * overwrite the first.
+     *
+     * The request's own lifecycle is untouched by any of them. Nothing in
+     * engineering invocation reads or writes `status`.
+     *
+     * @return HasMany<EngineeringInvocation, $this>
+     */
+    public function engineeringInvocations(): HasMany
+    {
+        // Newest first, and by identifier where the clock cannot separate
+        // them: two invocations of one request may be opened inside the same
+        // second, and a ULID is ordered by the moment it was generated.
+        return $this->hasMany(EngineeringInvocation::class)
+            ->orderByDesc('created_at')
+            ->orderByDesc('id');
     }
 
     /** Whether this request carries the repository targeting new work requires. */

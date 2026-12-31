@@ -1,0 +1,68 @@
+{
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": {
+      "repeat_last": true,
+      "turns": [
+        {
+          "text": "Background survival experiment",
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 3
+          }
+        }
+      ]
+    },
+    "primary": {
+      "repeat_last": true,
+      "turns": [
+        {
+          "tool_calls": [
+            {
+              "name": "shell",
+              "arguments": {
+                "command": "setsid sh -c 'echo FACTORY_BG_START > /tmp/bg.marker; sleep 900; echo FACTORY_BG_END >> /tmp/bg.marker' >/dev/null 2>&1 < /dev/null & echo detached; sleep 600",
+                "timeout": 590000
+              }
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 1000,
+            "completion_tokens": 100
+          }
+        },
+        {
+          "text": "Finished after the long command.",
+          "usage": {
+            "prompt_tokens": 1200,
+            "completion_tokens": 120
+          }
+        }
+      ]
+    },
+    "worker-a": {
+      "repeat_last": true,
+      "turns": [
+        {
+          "text": "idle",
+          "usage": {
+            "prompt_tokens": 1,
+            "completion_tokens": 1
+          }
+        }
+      ]
+    },
+    "worker-b": {
+      "repeat_last": true,
+      "turns": [
+        {
+          "text": "idle",
+          "usage": {
+            "prompt_tokens": 1,
+            "completion_tokens": 1
+          }
+        }
+      ]
+    }
+  }
+}

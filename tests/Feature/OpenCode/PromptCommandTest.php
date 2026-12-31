@@ -244,12 +244,15 @@ class PromptCommandTest extends TestCase
             ->expectsOutputToContain('Accepted')
             ->expectsOutputToContain('Blocked')
             ->expectsOutputToContain('waiting for a human')
-            ->expectsOutputToContain('NOT observed stopping')
+            // A blocked tree is interrupted rather than left parked for ever:
+            // nothing here answers a permission, so nothing would ever end it.
+            ->expectsOutputToContain('Interrupting, because')
+            ->expectsOutputToContain('Left unanswered')
             ->assertFailed();
 
         // Nothing was approved and nothing was answered: the only writes in
-        // the whole run are the submission's own, and no reply route was
-        // touched at all.
+        // the whole run are the submission's own and the interrupt route's,
+        // and no reply route was touched at all.
         foreach ($this->transportRequests() as $request) {
             if ($request['method'] === 'GET') {
                 continue;
@@ -257,6 +260,7 @@ class PromptCommandTest extends TestCase
 
             $this->assertContains($request['path'], [
                 '/api/session',
+                '/api/session/'.self::SESSION.'/interrupt',
                 '/api/session/'.self::SESSION.'/prompt',
                 '/api/session/'.self::SESSION.'/agent',
                 '/api/session/'.self::SESSION.'/model',
@@ -418,7 +422,7 @@ class PromptCommandTest extends TestCase
 
         foreach (array_keys($definition->getOptions()) as $option) {
             $this->assertContains($option, [
-                'agent', 'model', 'variant', 'session', 'file', 'await', 'messages', 'keep',
+                'agent', 'model', 'variant', 'session', 'file', 'await', 'deadline', 'messages', 'keep',
                 // Laravel's own global options.
                 'help', 'quiet', 'verbose', 'version', 'ansi', 'no-ansi', 'no-interaction',
                 'env',
@@ -563,6 +567,11 @@ class PromptCommandTest extends TestCase
         config()->set('factory.opencode.completion.settling', 50);
         config()->set('factory.opencode.completion.poll_interval', 10);
         config()->set('factory.opencode.completion.timeout', 2);
+        config()->set('factory.opencode.execution.deadline', 2);
+        config()->set('factory.opencode.execution.interruption.settling', 50);
+        config()->set('factory.opencode.execution.interruption.poll_interval', 10);
+        config()->set('factory.opencode.execution.interruption.deadline', 2);
+        config()->set('factory.opencode.execution.interruption.rounds', 2);
     }
 
     /**

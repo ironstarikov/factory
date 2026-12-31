@@ -80,6 +80,17 @@ final readonly class ExecutionOutcome
         public string $rootSessionId,
         /** The native identifier of the submitted user message, when one was reported. */
         public ?string $messageId = null,
+        /**
+         * The runtime's own clock as of the prompt's arrival, when it was
+         * established.
+         *
+         * The boundary between this operation and whatever the session was
+         * doing before it, and the one number every "is this descendant mine"
+         * question is answered against. Null when no boundary was established,
+         * which is exactly the case where nothing may be attributed to this
+         * operation at all.
+         */
+        public ?int $anchor = null,
         /** Every session of the operation's tree, root first. @var array<int, string> */
         public array $sessionIds = [],
         /** The descendants discovered during this operation. @var array<int, string> */
@@ -229,6 +240,7 @@ final readonly class ExecutionOutcome
             'state' => $this->state,
             'root_session_id' => $this->rootSessionId,
             'message_id' => $this->messageId ?? 'none reported',
+            'anchor' => $this->anchor ?? 'not established',
             'sessions' => count($this->sessionIds),
             'descendants' => $this->descendants === [] ? 'none' : implode(', ', $this->descendants),
             'prompt_executed' => $this->executed,

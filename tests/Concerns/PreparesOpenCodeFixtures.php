@@ -43,6 +43,19 @@ trait PreparesOpenCodeFixtures
     /** Synthetic credential names this test put in the process environment. */
     private array $providedCredentials = [];
 
+    /**
+     * The placeholder a scripted response uses for the identifier the Factory
+     * actually submitted.
+     *
+     * A test cannot know a ULID minted at run time, and a fixture that
+     * answered a fixed identifier instead would hide the difference between a
+     * submission that named its message and one that did not.
+     */
+    public const SUBMITTED_MESSAGE = '{submitted_message_id}';
+
+    /** The identifier the last prompt was submitted under, when it named one. */
+    private ?string $submittedMessageId = null;
+
     /** Every API request the transport made, as method, target and marker. */
     private array $transportRequests = [];
 
@@ -304,6 +317,13 @@ trait PreparesOpenCodeFixtures
             'streamFrames' => [],
             'streamIterations' => 1,
             'terminate' => 'graceful',
+            // Whether the residue probe can read the process table at all.
+            'residue' => 'ok',
+            // Something that happens to the container while the Factory is
+            // mid-operation, keyed to one API call: the only way to express
+            // "a process was re-parented while the tree was being
+            // interrupted", which is the thing residue detection exists for.
+            'onRequest' => null,
             'hidepid' => 'no',
             'unreadable' => 0,
         ], $this->fakeContainer, $overrides);
@@ -422,6 +442,7 @@ trait PreparesOpenCodeFixtures
             str_contains($script, 'launch=no_directory') => $this->answerLaunch($command),
             str_contains($script, 'alive=recycled') => $this->answerIdentity($command),
             str_contains($script, 'pids=%s') => $this->answerSweep($command),
+            str_contains($script, 'orphans=%s') => $this->answerResidue($command),
             str_contains($script, 'hasbody=$5') => $this->answerTransportRequest($command),
             str_contains($script, 'api --server "$server" GET "$target"') => $this->answerTransportStream($command),
             str_contains($script, 'outcome=already_gone') => $this->answerTermination($command),
@@ -722,6 +743,7 @@ trait PreparesOpenCodeFixtures
         string $uid = '1000',
         bool $zombie = false,
         string $variable = 'FACTORY_OPENCODE_SERVER',
+        int $ppid = 0,
     ): void {
         $this->fakeContainer();
 
@@ -734,7 +756,27 @@ trait PreparesOpenCodeFixtures
             'ticks' => $ticks ?? (string) ($this->fakeContainer['clock'] += 1000),
             'uid' => $uid,
             'zombie' => $zombie,
+            // 1 is the container's init having adopted it, which is what a
+            // process re-parented out of a dead server's tree looks like.
+            'ppid' => $ppid,
         ];
+    }
+
+    /**
+     * Put a process in the table that the container's init has adopted.
+     *
+     * The observable signature of a tool process outliving the session or the
+     * server that started it: it had a parent, the parent is gone, and PID 1
+     * picked it up.
+     */
+    protected function containerOrphan(int $pid, bool $runtime = false): void
+    {
+        $this->containerProcess(
+            pid: $pid,
+            argv0: $runtime ? $this->installedExecutable() : '/bin/sh',
+            variable: 'FACTORY_OPENCODE_SHELL',
+            ppid: 1,
+        );
     }
 
     /** Where the pinned executable is installed inside a prepared container. */
@@ -858,6 +900,7 @@ trait PreparesOpenCodeFixtures
             'ticks' => $ticks,
             'uid' => (string) $this->fakeContainer['uid'],
             'zombie' => false,
+            'ppid' => 0,
         ];
 
         return Process::result(sprintf("launch=ok\npid=%d\nticks=%s\n", $pid, $ticks));
@@ -929,6 +972,45 @@ trait PreparesOpenCodeFixtures
     }
 
     /**
+     * Every one of the development user's processes that init has adopted.
+     *
+     * The probe reports a process id and whether its "argv[0]" is the pinned
+     * executable, and nothing else: no argument list, no environment and no
+     * process name ever leaves the container.
+     */
+    private function answerResidue(array $command): mixed
+    {
+        [$bin] = array_pad($this->scriptArguments($command), 1, '');
+
+        if (! $this->fakeContainer['procfs'] || $this->fakeContainer['residue'] === 'unavailable') {
+            return Process::result("probe=unavailable\n");
+        }
+
+        $orphans = [];
+
+        foreach ($this->fakeContainer['processes'] as $pid => $facts) {
+            if ((int) ($facts['ppid'] ?? 0) !== 1 || $facts['zombie']) {
+                continue;
+            }
+
+            if ((string) $facts['uid'] !== (string) $this->fakeContainer['uid']) {
+                continue;
+            }
+
+            $orphans[] = $pid.':'.($facts['argv0'] === $bin ? 'runtime' : 'other');
+        }
+
+        return Process::result(implode("\n", [
+            'probe=ok',
+            'hidden='.$this->fakeContainer['hidepid'],
+            'seen='.(count($this->fakeContainer['processes']) + 4),
+            'unreadable='.($this->fakeContainer['residue'] === 'unreadable' ? 1 : 0),
+            'self=yes',
+            'orphans='.implode(',', $orphans),
+        ])."\n");
+    }
+
+    /**
      * One authenticated API request, answered from the simulated table.
      *
      * The shape it answers in is the pinned native client's own, measured
@@ -955,6 +1037,25 @@ trait PreparesOpenCodeFixtures
             // why it is read from there and not from the argument list.
             'body' => $this->lastInput(),
         ];
+
+        // Remembered before anything is answered, and deliberately before the
+        // scripted outcome is even looked at: a prompt whose transport then
+        // died still named its message, and that is precisely the case where
+        // the identifier matters.
+        if (str_ends_with($path, '/prompt')) {
+            $submitted = json_decode((string) $this->lastInput(), true);
+            $submitted = is_array($submitted) ? ($submitted['id'] ?? null) : null;
+
+            if (is_string($submitted) && $submitted !== '') {
+                $this->submittedMessageId = $submitted;
+            }
+        }
+
+        $hook = $this->fakeContainer['onRequest'] ?? null;
+
+        if (is_callable($hook)) {
+            $hook((string) $method, $path);
+        }
 
         $facts = $this->processListeningOn($port);
 
@@ -996,7 +1097,7 @@ trait PreparesOpenCodeFixtures
                 ? $this->nativeClientRefused()
                 : $this->nativeClientResult(
                     (int) ($scripted['status'] ?? 200),
-                    (string) ($scripted['body'] ?? ''),
+                    $this->withSubmittedMessageId($path, (string) ($scripted['body'] ?? '')),
                 );
         }
 
@@ -1030,6 +1131,40 @@ trait PreparesOpenCodeFixtures
     }
 
     /**
+     * Answer a prompt with the identifier it was submitted under.
+     *
+     * The pinned runtime accepts the user message's own identifier on the
+     * prompt body's `id` and returns it verbatim — measured against a real
+     * server, along with its idempotence within a session and its 409 across
+     * sessions. A fixture that answered a fixed identifier whatever was
+     * submitted would let a submission that silently failed to send one look
+     * exactly like one that did, so this reproduces the echo rather than the
+     * constant.
+     *
+     * A prompt that submitted no identifier is answered exactly as the test
+     * scripted it, which is what the runtime does too: it mints one.
+     */
+    private function withSubmittedMessageId(string $path, string $body): string
+    {
+        if (str_ends_with($path, '/prompt') && $this->submittedMessageId !== null) {
+            $answer = json_decode($body, true);
+
+            if (is_array($answer) && is_array($answer['data'] ?? null)) {
+                $answer['data']['id'] = $this->submittedMessageId;
+                $body = (string) json_encode($answer, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            }
+        }
+
+        // Every other route a test scripts may refer to the same message —
+        // the session's own message list above all — and cannot know an
+        // identifier the Factory minted at run time. The placeholder is how a
+        // fixture says "the message that was actually submitted".
+        return $this->submittedMessageId === null
+            ? $body
+            : str_replace(self::SUBMITTED_MESSAGE, $this->submittedMessageId, $body);
+    }
+
+    /**
      * One subscription, answered as a running transport process.
      *
      * The process is registered in the simulated table carrying the transport
@@ -1051,6 +1186,7 @@ trait PreparesOpenCodeFixtures
             'ticks' => (string) ($this->fakeContainer['clock'] += 1000),
             'uid' => (string) $this->fakeContainer['uid'],
             'zombie' => false,
+            'ppid' => 0,
         ];
 
         $this->transportStreams[] = [
