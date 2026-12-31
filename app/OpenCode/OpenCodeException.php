@@ -832,4 +832,190 @@ class OpenCodeException extends RuntimeException
             implode(', ', NativeConfiguration::PERMISSION_ACTIONS),
         ));
     }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Server process lifecycle
+    |--------------------------------------------------------------------------
+    |
+    | One private OpenCode server per workspace, started inside the prepared
+    | container, owned by PID and terminated by signal. Every failure here is
+    | written on the assumption that the opposite of "running" is not "stopped"
+    | but "unknown", and that an unknown runtime is a reason to refuse rather
+    | than a reason to retry.
+    |
+    */
+
+    public static function configurationNotInstalled(string $workspaceId): self
+    {
+        return self::because('configuration_not_installed', sprintf(
+            'Workspace [%s] has no verified OpenCode configuration, so no server was started. A server inherits its '
+                .'providers, models, agents and policies from the installed configuration; starting one without it '
+                .'would produce a runtime answerable to nothing. Install it with "factory:opencode:configure" first.',
+            $workspaceId,
+        ));
+    }
+
+    public static function conflictingEnvironmentName(string $name, string $because): self
+    {
+        return self::because('conflicting_environment_name', sprintf(
+            'The environment variable [%s] cannot be delivered to the container: %s. Settings, cleared names and '
+                .'secrets are three disjoint channels delivered three different ways, and which one a name travels '
+                .'in decides whether its value reaches the host process table.',
+            $name,
+            $because,
+        ));
+    }
+
+    public static function invalidServerPassword(string $because): self
+    {
+        return self::because('invalid_server_password', sprintf(
+            'The generated OpenCode server password was refused: %s. It is generated per invocation and is never read '
+                .'from configuration, an argument or the environment of the Factory host.',
+            $because,
+        ));
+    }
+
+    public static function serverBusy(string $workspaceId): self
+    {
+        return self::because('server_busy', sprintf(
+            'Another process is already installing, configuring or managing the OpenCode server for workspace [%s]. '
+                .'Nothing was started or stopped. One workspace is worked on by one process at a time, and waiting '
+                .'behind it is not better than saying so.',
+            $workspaceId,
+        ));
+    }
+
+    public static function serverAlreadyRunning(string $workspaceId, string $because): self
+    {
+        return self::because('server_already_running', sprintf(
+            'Workspace [%s] already has a Factory-owned OpenCode server: %s. Only one server per workspace is '
+                .'allowed, because two servers sharing one native data directory merge their sessions under one '
+                .'project. Stop the existing one before starting another.',
+            $workspaceId,
+            $because,
+        ));
+    }
+
+    public static function serverOwnershipUnresolved(string $workspaceId, string $because): self
+    {
+        return self::because('server_ownership_unresolved', sprintf(
+            'Workspace [%s] has an unresolved OpenCode server ownership record: %s. Nothing was started. The record '
+                .'is kept exactly as it is: an unresolved record means a server may be running that the Factory '
+                .'cannot positively identify, and starting a second one over it is the failure this refusal exists '
+                .'to prevent. Resolve it deliberately — nothing here reclaims, restarts or redispatches anything.',
+            $workspaceId,
+            $because,
+        ));
+    }
+
+    public static function orphanedServer(string $workspaceId, string $because): self
+    {
+        return self::because('orphaned_server', sprintf(
+            'Workspace [%s] has an OpenCode server whose owning Factory process is gone: %s. Nothing was started and '
+                .'the server was not reclaimed, restarted or terminated. An orphan is reported for a human decision; '
+                .'adopting one automatically would attach an unknown amount of in-flight engineering work to a '
+                .'process that never started it.',
+            $workspaceId,
+            $because,
+        ));
+    }
+
+    public static function serverStartFailed(string $because): self
+    {
+        return self::because('server_start_failed', sprintf(
+            'The OpenCode server did not start inside the container: %s.',
+            $because,
+        ));
+    }
+
+    public static function serverNotReady(string $because): self
+    {
+        return self::because('server_not_ready', sprintf(
+            'The OpenCode server started but its local endpoint did not answer within the startup deadline: %s. The '
+                .'process was cleaned up; the native session state and the prepared environment were left alone.',
+            $because,
+        ));
+    }
+
+    public static function serverAuthenticationRejected(string $because): self
+    {
+        return self::because('server_authentication_rejected', sprintf(
+            'The OpenCode server rejected the Factory\'s own invocation-scoped password: %s. The password is '
+                .'generated for this invocation and delivered to the process by name, so a rejection means the '
+                .'endpoint that answered is not the server the Factory started.',
+            $because,
+        ));
+    }
+
+    public static function serverIdentityMismatch(string $because): self
+    {
+        return self::because('server_identity_mismatch', sprintf(
+            'The OpenCode server this workspace recorded is not the process that is there: %s. Nothing was adopted '
+                .'and nothing was signalled — a lifecycle that acts on a process it has not identified is how an '
+                .'unrelated process gets killed.',
+            $because,
+        ));
+    }
+
+    public static function serverProbeUnavailable(string $because): self
+    {
+        return self::because('server_probe_unavailable', sprintf(
+            'The OpenCode server could not be probed inside the container: %s. Without a probe a started server '
+                .'cannot be distinguished from a started process, and the Factory will not report the second as the '
+                .'first.',
+            $because,
+        ));
+    }
+
+    public static function serverNotRunning(string $workspaceId): self
+    {
+        return self::because('server_not_running', sprintf(
+            'Workspace [%s] has no Factory-owned OpenCode server to stop. Nothing was signalled.',
+            $workspaceId,
+        ));
+    }
+
+    public static function serverTerminationUnconfirmed(string $workspaceId, string $because): self
+    {
+        return self::because('server_termination_unconfirmed', sprintf(
+            'The OpenCode server for workspace [%s] could not be confirmed terminated: %s. The ownership record was '
+                .'deliberately retained, so the server is still owned and no second one will start over it. An '
+                .'unsuccessful probe is not evidence of absence, and recording a shutdown on the strength of one is '
+                .'how a running server becomes an invisible one. The definitive boundary is releasing the '
+                .'environment, which stops the container.',
+            $workspaceId,
+            $because,
+        ));
+    }
+
+    public static function serverCleanupUnconfirmed(string $workspaceId, string $because): self
+    {
+        return self::because('server_cleanup_unconfirmed', sprintf(
+            'The OpenCode server for workspace [%s] failed to start and the process left behind could not be '
+                .'confirmed terminated: %s. The ownership record was retained with everything needed to identify '
+                .'that process by hand — the container, the process id and its start time — because an unidentified '
+                .'process that may be a server is not something to clean up by guessing.',
+            $workspaceId,
+            $because,
+        ));
+    }
+
+    public static function serverRecordNotWritable(string $because): self
+    {
+        return self::becauseOfAHostPath('server_record_not_writable', sprintf(
+            'The OpenCode server ownership record could not be written beside the workspace: %s. No server was '
+                .'started: a server the Factory cannot record is a server it cannot stop.',
+            $because,
+        ));
+    }
+
+    public static function serverRecordNotReadable(string $because): self
+    {
+        return self::becauseOfAHostPath('server_record_not_readable', sprintf(
+            'The OpenCode server ownership record beside the workspace could not be read: %s. It was not rewritten '
+                .'and nothing was started or stopped.',
+            $because,
+        ));
+    }
 }

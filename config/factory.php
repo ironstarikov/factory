@@ -316,6 +316,62 @@ return [
 
         /*
         |----------------------------------------------------------------------
+        | The private server process
+        |----------------------------------------------------------------------
+        |
+        | One OpenCode server per invocation, started inside the workspace's own
+        | container, bound to container-local loopback, and owned by PID. No
+        | host port is published, no global background service is registered and
+        | no port coordination is needed: two workspaces may bind the same port
+        | because each binds it inside its own network namespace.
+        |
+        | None of this is configurable per repository or per request. A
+        | repository cannot choose where its server listens, how long it may
+        | take to start, or how long it may take to die.
+        |
+        */
+        'server' => [
+            // The interface the server binds inside the container. Loopback,
+            // and not an operator decision: binding anything else would expose
+            // an authenticated engineering runtime to every container on the
+            // Docker bridge. Deliberately not read from the environment.
+            'hostname' => '127.0.0.1',
+
+            /*
+            | The container-local port range one server is drawn from.
+            |
+            | Random within the range rather than fixed, so that a stale process
+            | from an interrupted lifecycle cannot be mistaken for a new
+            | server's listener, and so that nothing in a repository can predict
+            | which port to occupy first. Ports are checked free inside the
+            | container before one is recorded and used.
+            */
+            'port_range' => [4100, 4999],
+
+            /*
+            | Timeouts, in seconds.
+            |
+            | The startup deadline bounds the wait for the server's own endpoint
+            | to answer — the study measured 0.4–0.8 s warm and 0.7 s with a
+            | brand-new data directory running 81 schema migrations, so this is
+            | a ceiling, not a budget. It deliberately does not cover provider
+            | readiness, which is a different question answered in a different
+            | milestone.
+            |
+            | The shutdown grace period is how long a SIGTERM is given before a
+            | SIGKILL follows; the study measured ~300 ms on an idle server, and
+            | termination during a long tool call was not measured.
+            |
+            | The command timeout bounds each individual "docker exec" the
+            | lifecycle makes, none of which is long-running.
+            */
+            'startup_timeout' => env('FACTORY_OPENCODE_SERVER_STARTUP_TIMEOUT', 60),
+            'shutdown_timeout' => env('FACTORY_OPENCODE_SERVER_SHUTDOWN_TIMEOUT', 15),
+            'command_timeout' => env('FACTORY_OPENCODE_SERVER_COMMAND_TIMEOUT', 120),
+        ],
+
+        /*
+        |----------------------------------------------------------------------
         | Dedicated engineering credentials
         |----------------------------------------------------------------------
         |

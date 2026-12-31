@@ -329,7 +329,16 @@ class OpenCodeConfiguration
      * feasibility study measured: "docker exec --env NAME" keeps the value out
      * of the host process table, and "--env NAME=value" does not.
      *
+     * Additional settings may be supplied for one invocation — the server
+     * lifecycle's launch marker is the only current caller — and they are
+     * merged rather than substituted, so a caller cannot displace the
+     * isolation settings by passing its own. A name that is already a runtime
+     * setting, a cleared name or a credential is refused outright: the three
+     * channels are disjoint by construction and nothing may quietly move a
+     * name between them.
+     *
      * @param  array<int, string>  $command
+     * @param  array<string, string>  $settings  Extra non-secret values, delivered inline.
      *
      * @throws OpenCodeException
      * @throws WorkspaceException
@@ -339,14 +348,28 @@ class OpenCodeConfiguration
         array $command,
         InvocationEnvironment $environment,
         ?int $timeout = null,
+        array $settings = [],
     ): CommandResult {
+        $secrets = $environment->secrets();
+
+        foreach (array_keys($settings) as $name) {
+            if (array_key_exists($name, $environment->settings)
+                || array_key_exists($name, $secrets)
+                || in_array($name, $environment->cleared, true)) {
+                throw OpenCodeException::conflictingEnvironmentName(
+                    (string) $name,
+                    'it is already delivered by another channel, and a name may only be delivered once'
+                );
+            }
+        }
+
         return $this->containers->executeAsDevelopmentUser(
             $prepared,
             $command,
-            environment: $environment->secrets(),
+            environment: $secrets,
             timeout: $timeout ?? $this->timeout(),
             cleared: $environment->cleared,
-            settings: $environment->settings,
+            settings: array_merge($environment->settings, $settings),
         );
     }
 

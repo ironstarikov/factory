@@ -22,6 +22,12 @@ namespace App\OpenCode;
  *   are delivered by name through the Docker client's own environment and
  *   appear in no argument list, no file and no log.
  *
+ * A fourth part exists only while a server is being started: the
+ * **server password**. It is not a provider credential and is not configured
+ * anywhere — it is generated for one invocation, travels the same secret
+ * channel the credentials do, and is deliberately absent from everything this
+ * object will show an operator.
+ *
  * Invocation-scoped delivery bounds a credential's lifetime and its blast
  * radius to one container. It does not hide it: every process in that
  * container running as the development user can read /proc/<pid>/environ, and
@@ -30,6 +36,9 @@ namespace App\OpenCode;
  */
 final readonly class InvocationEnvironment
 {
+    /** The native server authentication variable, which the lifecycle supplies itself. */
+    public const SERVER_PASSWORD = 'OPENCODE_SERVER_PASSWORD';
+
     public function __construct(
         /** Non-secret runtime settings, as name => value. @var array<string, string> */
         public array $settings,
@@ -39,7 +48,58 @@ final readonly class InvocationEnvironment
         public EngineeringCredentials $credentials,
         /** Where the native state directories live inside the container. @var array<string, string> */
         public array $state,
+        /**
+         * The invocation-scoped OpenCode server password, when one has been
+         * generated.
+         *
+         * Private on purpose: there is no accessor, "describe()" never shows
+         * it, "__debugInfo()" never shows it, and the only way out of this
+         * object is "secrets()", whose whole contract is that its values are
+         * delivered by name and never written down.
+         */
+        private ?string $serverPassword = null,
     ) {}
+
+    /**
+     * The same environment, carrying one generated server password.
+     *
+     * The password is delivered as OPENCODE_SERVER_PASSWORD, which is on the
+     * cleared list precisely so that an ambient one can never reach a
+     * Factory-started runtime. Supplying the Factory's own therefore has to
+     * take the name *off* that list: a name delivered twice, once empty and
+     * once with a value, is decided by argument order, and a server
+     * lifecycle that depends on argument order is not a lifecycle. So the
+     * name moves from one channel to the other rather than appearing in both.
+     *
+     * @throws OpenCodeException
+     */
+    public function withServerPassword(string $password): self
+    {
+        if ($password === '' || strlen($password) < 32) {
+            throw OpenCodeException::invalidServerPassword('it is shorter than the 32 characters a generated one has');
+        }
+
+        if (array_key_exists(self::SERVER_PASSWORD, $this->settings)) {
+            throw OpenCodeException::invalidServerPassword('the runtime settings already name it, and a setting is delivered inline');
+        }
+
+        return new self(
+            settings: $this->settings,
+            cleared: array_values(array_filter(
+                $this->cleared,
+                static fn (string $name): bool => $name !== self::SERVER_PASSWORD,
+            )),
+            credentials: $this->credentials,
+            state: $this->state,
+            serverPassword: $password,
+        );
+    }
+
+    /** Whether a server password has been generated for this invocation. */
+    public function hasServerPassword(): bool
+    {
+        return $this->serverPassword !== null;
+    }
 
     /**
      * The credentials to deliver by name, as name => value.
@@ -63,7 +123,13 @@ final readonly class InvocationEnvironment
             }
         }
 
-        return $this->credentials->variables();
+        $secrets = $this->credentials->variables();
+
+        if ($this->serverPassword !== null) {
+            $secrets[self::SERVER_PASSWORD] = $this->serverPassword;
+        }
+
+        return $secrets;
     }
 
     /**
@@ -95,6 +161,8 @@ final readonly class InvocationEnvironment
             'settings' => $this->settings,
             'cleared' => $this->cleared,
             'credentials' => $this->credentials->describe(),
+            // Its presence is operationally meaningful and its value never is.
+            'server_password' => $this->serverPassword === null ? 'none generated' : 'generated for this invocation',
         ];
     }
 

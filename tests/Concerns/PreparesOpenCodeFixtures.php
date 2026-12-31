@@ -37,6 +37,12 @@ trait PreparesOpenCodeFixtures
     /** Every faked "docker cp", as [source, destination]. */
     private array $containerTransfers = [];
 
+    /** The full argument list of the most recent faked "docker exec". */
+    private array $lastExec = [];
+
+    /** Synthetic credential names this test put in the process environment. */
+    private array $providedCredentials = [];
+
     /*
     |--------------------------------------------------------------------------
     | Configuration
@@ -68,12 +74,39 @@ trait PreparesOpenCodeFixtures
         config()->set('factory.opencode.releases', $releases);
     }
 
+    /**
+     * Put synthetic engineering credentials in this process's environment.
+     *
+     * Values only ever travel through "getenv", which is how the real
+     * credential resolution reads them, and every name is removed again in
+     * tearDown. Nothing here is a real key and nothing reaches a provider: the
+     * suite makes no model calls at all.
+     *
+     * @param  array<string, string>  $credentials
+     */
+    protected function provideEngineeringCredentials(array $credentials = [
+        'FACTORY_ENGINEERING_DEEPSEEK_API_KEY' => 'sim-canary-DEEPSEEK-0001',
+    ]): void
+    {
+        foreach ($credentials as $name => $value) {
+            putenv($name.'='.$value);
+
+            $this->providedCredentials[] = $name;
+        }
+    }
+
     /** Remove everything this trait created. */
     protected function discardOpenCodeFixtures(): void
     {
         if (isset($this->openCodeCache) && is_dir($this->openCodeCache)) {
             exec('rm -rf '.escapeshellarg($this->openCodeCache));
         }
+
+        foreach ($this->providedCredentials as $name) {
+            putenv($name);
+        }
+
+        $this->providedCredentials = [];
     }
 
     /*
@@ -237,6 +270,28 @@ trait PreparesOpenCodeFixtures
             'sha256sum' => true,
             'executable' => true,
             'failures' => [],
+            // The server lifecycle's view of the container: its kernel boot,
+            // whether it has curl (and so which of the two probe clients is
+            // used), which ports are already bound, and a small simulated
+            // process table.
+            'boot' => '7f3a9c1e-0000-4000-8000-0123456789ab',
+            'client' => true,
+            'logdir' => true,
+            'procNet' => true,
+            'listening' => [],
+            'processes' => [],
+            'nextPid' => 1400,
+            'clock' => 900000,
+            'uid' => '1000',
+            // Escape hatches for the states a real container reaches and a
+            // simulated process table cannot: a server that refuses to start,
+            // an endpoint that rejects the password, a process that survives
+            // SIGKILL, and a process table that cannot be read.
+            'launch' => 'ok',
+            'http' => 'ok',
+            'terminate' => 'graceful',
+            'hidepid' => 'no',
+            'unreadable' => 0,
         ], $this->fakeContainer, $overrides);
     }
 
@@ -338,6 +393,7 @@ trait PreparesOpenCodeFixtures
         $script = implode("\n", $command);
 
         $this->containerCommands[] = ['user' => $user, 'command' => $command];
+        $this->lastExec = $arguments;
 
         if (in_array('exec', $this->fakeContainer['failures'], true)) {
             return Process::result(output: '', errorOutput: 'Error: No such container', exitCode: 1);
@@ -345,6 +401,15 @@ trait PreparesOpenCodeFixtures
 
         return match (true) {
             str_contains($script, 'uname -s') => $this->answerPlatform(),
+            // The server lifecycle probes, most specific marker first: each of
+            // them also prints "probe=unavailable", which is the stray-service
+            // probe's own marker.
+            str_contains($script, 'logdir=yes') => $this->answerPreflight($command),
+            str_contains($script, 'launch=no_directory') => $this->answerLaunch($command),
+            str_contains($script, 'alive=recycled') => $this->answerIdentity($command),
+            str_contains($script, 'pids=%s') => $this->answerSweep($command),
+            str_contains($script, 'status=died') => $this->answerHttpProbe($command),
+            str_contains($script, 'outcome=already_gone') => $this->answerTermination($command),
             str_contains($script, 'probe=unavailable') => $this->answerServiceProbe(),
             // Ordered from the most specific marker to the least: several of
             // these scripts legitimately share a failure token.
@@ -605,6 +670,298 @@ trait PreparesOpenCodeFixtures
     protected function containerState(): array
     {
         return $this->fakeContainer['state'] ?? [];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | The server process lifecycle
+    |--------------------------------------------------------------------------
+    |
+    | A small simulated process table, rather than a set of canned answers. The
+    | lifecycle's whole job is to tell one process from another, so a fixture
+    | that only replayed strings would agree with an implementation that never
+    | looked. Launching adds a process with a start time from a monotonic
+    | clock; identifying, sweeping and terminating all read that same table;
+    | and the HTTP probe answers out of it too, so "the endpoint reports the
+    | PID that was launched" is a fact about the fixture rather than a
+    | restatement of the assertion.
+    |
+    */
+
+    /** Put a process in the faked container's table, as though something else had. */
+    protected function containerProcess(
+        int $pid,
+        string $argv0 = '/opt/factory/bin/opencode',
+        ?string $marker = null,
+        ?int $port = null,
+        ?string $ticks = null,
+        string $uid = '1000',
+        bool $zombie = false,
+    ): void {
+        $this->fakeContainer();
+
+        $this->fakeContainer['processes'][$pid] = [
+            'argv0' => $argv0,
+            'marker' => $marker,
+            'port' => $port,
+            'ticks' => $ticks ?? (string) ($this->fakeContainer['clock'] += 1000),
+            'uid' => $uid,
+            'zombie' => $zombie,
+        ];
+    }
+
+    /** The faked container's process table, as pid => facts. */
+    protected function containerProcesses(): array
+    {
+        return $this->fakeContainer['processes'] ?? [];
+    }
+
+    /** The one process the lifecycle launched, as [pid, facts], or null. */
+    protected function launchedProcess(): ?array
+    {
+        foreach ($this->containerProcesses() as $pid => $facts) {
+            if ($facts['marker'] !== null) {
+                return [$pid, $facts];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The positional arguments of one "sh -c <script> sh a b c" invocation.
+     *
+     * Needed because a command carrying an invocation environment is wrapped
+     * as "env -u NAME ... -- sh -c ...", so the script's own arguments are not
+     * at a fixed offset from the start of the command.
+     *
+     * @return array<int, string>
+     */
+    private function scriptArguments(array $command): array
+    {
+        $position = array_search('-c', $command, true);
+
+        return $position === false ? [] : array_values(array_slice($command, $position + 3));
+    }
+
+    /** The value of one inline "--env NAME=value" on the last faked exec. */
+    private function inlineEnvironment(string $name): ?string
+    {
+        foreach ($this->lastExec as $argument) {
+            if (str_starts_with((string) $argument, $name.'=')) {
+                return substr((string) $argument, strlen($name) + 1);
+            }
+        }
+
+        return null;
+    }
+
+    /** What the container can offer before a launch: boot, client, log, ports. */
+    private function answerPreflight(array $command): mixed
+    {
+        [$ports] = array_pad($this->scriptArguments($command), 1, '');
+
+        $free = array_values(array_diff(
+            array_map(intval(...), array_filter(explode(' ', (string) $ports), 'strlen')),
+            array_map(intval(...), $this->fakeContainer['listening']),
+        ));
+
+        return Process::result(implode("\n", array_filter([
+            'probe=ok',
+            'boot='.$this->fakeContainer['boot'],
+            'client='.($this->fakeContainer['client'] ? 'curl' : 'native'),
+            'logdir='.($this->fakeContainer['logdir'] ? 'yes' : 'no'),
+            'checked='.($this->fakeContainer['procNet'] ? 'yes' : 'no'),
+            'free='.($this->fakeContainer['procNet'] ? implode(',', $free) : ''),
+        ]))."\n");
+    }
+
+    /** Start a server: a new process in the table, carrying the launch marker. */
+    private function answerLaunch(array $command): mixed
+    {
+        [$bin, , , $port] = array_pad($this->scriptArguments($command), 4, '');
+
+        $outcome = (string) $this->fakeContainer['launch'];
+
+        if ($outcome !== 'ok') {
+            return Process::result('launch='.$outcome."\npid=".$this->fakeContainer['nextPid']."\n");
+        }
+
+        $pid = (int) $this->fakeContainer['nextPid']++;
+        $ticks = (string) ($this->fakeContainer['clock'] += 1000);
+
+        $this->fakeContainer['processes'][$pid] = [
+            'argv0' => (string) $bin,
+            'marker' => $this->inlineEnvironment('FACTORY_OPENCODE_SERVER'),
+            'port' => (int) $port,
+            'ticks' => $ticks,
+            'uid' => (string) $this->fakeContainer['uid'],
+            'zombie' => false,
+        ];
+
+        return Process::result(sprintf("launch=ok\npid=%d\nticks=%s\n", $pid, $ticks));
+    }
+
+    /** Whether the process a record names is the process that was launched. */
+    private function answerIdentity(array $command): mixed
+    {
+        [$pid, $want, $marker, $port] = array_pad($this->scriptArguments($command), 4, '');
+
+        if (! $this->fakeContainer['procfs']) {
+            return Process::result("probe=unavailable\n");
+        }
+
+        $facts = $this->fakeContainer['processes'][(int) $pid] ?? null;
+        $head = "probe=ok\nme=".$this->fakeContainer['uid']."\n";
+
+        if ($facts === null) {
+            return Process::result($head."alive=no\n");
+        }
+
+        if ($facts['zombie']) {
+            return Process::result($head."alive=zombie\n");
+        }
+
+        if ($want !== 'none' && $facts['ticks'] !== $want) {
+            return Process::result($head."alive=recycled\n");
+        }
+
+        return Process::result($head.implode("\n", [
+            'alive=yes',
+            'ticks='.$facts['ticks'],
+            'argv0='.$facts['argv0'],
+            'uid='.$facts['uid'],
+            'port='.((int) $facts['port'] === (int) $port ? 'yes' : 'no'),
+            'marker='.match (true) {
+                $facts['marker'] === null => 'no',
+                $facts['marker'] === $marker => 'yes',
+                default => 'no',
+            },
+        ])."\n");
+    }
+
+    /** Every process in the table carrying one launch marker. */
+    private function answerSweep(array $command): mixed
+    {
+        [$marker, $bin] = array_pad($this->scriptArguments($command), 2, '');
+
+        if (! $this->fakeContainer['procfs']) {
+            return Process::result("probe=unavailable\n");
+        }
+
+        $pids = [];
+
+        foreach ($this->fakeContainer['processes'] as $pid => $facts) {
+            if ($facts['argv0'] === $bin && $facts['marker'] === $marker) {
+                $pids[] = $pid;
+            }
+        }
+
+        return Process::result(implode("\n", [
+            'probe=ok',
+            'hidden='.$this->fakeContainer['hidepid'],
+            'seen='.(count($this->fakeContainer['processes']) + 4),
+            'unreadable='.$this->fakeContainer['unreadable'],
+            'self=yes',
+            'pids='.implode(',', $pids),
+        ])."\n");
+    }
+
+    /** The one HTTP request the lifecycle makes, answered from the table. */
+    private function answerHttpProbe(array $command): mixed
+    {
+        [, $port, , $pid] = array_pad($this->scriptArguments($command), 4, '');
+
+        $facts = $this->fakeContainer['processes'][(int) $pid] ?? null;
+        $head = "probe=ok\nclient=".($this->fakeContainer['client'] ? 'curl' : 'native')."\n";
+
+        if ($facts === null || $facts['zombie']) {
+            return Process::result($head."status=died\n");
+        }
+
+        return match ((string) $this->fakeContainer['http']) {
+            'unauthorised' => Process::result($head."status=unauthorised\ncode=401\n"),
+            'timeout' => Process::result($head."status=timeout\ncode=000\n"),
+            'unavailable' => Process::result("probe=unavailable\n"),
+            'wrong_pid' => Process::result($head."status=ok\ncode=200\nbody=".(string) json_encode([
+                'version' => $this->openCodeVersion(),
+                'pid' => (int) $pid + 1,
+                'hostname' => 'container',
+            ])."\n"),
+            'wrong_version' => Process::result($head."status=ok\ncode=200\nbody=".(string) json_encode([
+                'version' => '2.6.0',
+                'pid' => (int) $pid,
+                'hostname' => 'container',
+            ])."\n"),
+            'garbage' => Process::result($head."status=ok\ncode=200\nbody=not-json\n"),
+            default => Process::result($head."status=ok\ncode=200\nbody=".(string) json_encode([
+                'version' => $this->openCodeVersion(),
+                'pid' => (int) $pid,
+                'hostname' => 'container',
+                'urls' => ['http://127.0.0.1:'.$port],
+                'capabilities' => ['persistentPty' => true],
+            ])."\n"),
+        };
+    }
+
+    /** Terminate one positively identified process. */
+    private function answerTermination(array $command): mixed
+    {
+        [$pid, $want, $marker, $bin] = array_pad($this->scriptArguments($command), 4, '');
+
+        if (! $this->fakeContainer['procfs']) {
+            return Process::result("probe=unavailable\n");
+        }
+
+        $facts = $this->fakeContainer['processes'][(int) $pid] ?? null;
+        $head = "probe=ok\n";
+
+        if ($facts === null) {
+            return Process::result($head."outcome=already_gone\nsignalled=no\n");
+        }
+
+        if ($facts['zombie']) {
+            return Process::result($head."outcome=zombie\nsignalled=no\n");
+        }
+
+        if ($want !== 'none' && $facts['ticks'] !== $want) {
+            return Process::result($head."outcome=recycled\nsignalled=no\n");
+        }
+
+        if ($facts['argv0'] !== $bin) {
+            return Process::result($head."outcome=mismatch\nsignalled=no\n");
+        }
+
+        if ($facts['uid'] !== (string) $this->fakeContainer['uid']) {
+            return Process::result($head."outcome=foreign\nsignalled=no\n");
+        }
+
+        if ($facts['marker'] !== $marker) {
+            return Process::result($head."outcome=unmarked\nsignalled=no\n");
+        }
+
+        return match ((string) $this->fakeContainer['terminate']) {
+            'alive' => Process::result($head."outcome=alive\nsignalled=yes\nforced=yes\n"),
+            'unreadable' => Process::result($head."outcome=unreadable\nsignalled=no\n"),
+            'forced' => tap(
+                Process::result($head."outcome=terminated\nsignalled=yes\nforced=yes\n"),
+                fn () => $this->forgetContainerProcess((int) $pid),
+            ),
+            default => tap(
+                Process::result($head."outcome=terminated\nsignalled=yes\nforced=no\n"),
+                fn () => $this->forgetContainerProcess((int) $pid),
+            ),
+        };
+    }
+
+    private function forgetContainerProcess(int $pid): void
+    {
+        unset($this->fakeContainer['processes'][$pid]);
+    }
+
+    private function openCodeVersion(): string
+    {
+        return (string) str_replace('opencode v', '', (string) $this->fakeContainer['version']);
     }
 
     /*

@@ -22,6 +22,7 @@ This project is in the initial design and development stage. The first implement
 | Workspace preparation pipeline integration | **Implemented** |
 | OpenCode 2 runtime distribution | **Implemented** |
 | OpenCode 2 configuration and credentials | **Implemented** |
+| OpenCode 2 server process lifecycle | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -1407,6 +1408,24 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Check the approved release, its artifact integrity metadata, its distribution sources and the cache location in `php artisan factory:doctor` without downloading or installing anything, and never let an uninstalled optional runtime fail a host's diagnostics.
 - Change no repository source, dependency, Dev Container definition, startup script or Git configuration, make installation no part of onboarding or preparation, and leave a Factory Request's status, qualification result and preparation record untouched whatever happens.
 - Verify all of the above with automated tests that need no network access, no Docker, no OpenCode binary and no paid AI services, using deterministic archive fixtures built header by header.
+
+**Done — OpenCode 2 server process lifecycle:**
+
+- Start one private OpenCode server per workspace with the native `opencode serve` mechanism, inside the existing prepared container, as the existing development user, with the repository checkout as its working directory, under the verified Factory-owned configuration and the authorised invocation environment.
+- Bind container-local loopback only, draw the port at random from an administrator-controlled range after checking it free inside the container, publish no host port, require no port coordination between workspaces, and never start or register a global background OpenCode service.
+- Verify the container identity, the installed runtime and the installed configuration — digests and all — before launching anything, and keep startup bounded and non-interactive throughout.
+- Authenticate with the native `OPENCODE_SERVER_PASSWORD` mechanism, generating the password per invocation, moving that name from the cleared channel to the secret one rather than delivering it twice, and keeping it out of every argument list, ownership record, log, diagnostic and returned object.
+- Establish durable, non-secret ownership *before* the launch — container, kernel boot, port and a random launch marker — then record the process id and its start time in clock ticks, so that a recycled process id is positive evidence the owned process is gone rather than an absence of evidence that it is there.
+- Identify a server by four facts together — the pinned executable as `argv[0]`, the development user's uid, the recorded start time, and the launch marker in the process environment — and re-establish all four inside the container in the same command that signals it.
+- Reuse `WorkspaceLock` so a server lifecycle cannot interleave with installation or configuration, allow only one Factory-owned server per workspace, and keep the lifecycle safe when the owning Factory process crashes and its filesystem lock is released — the ownership record refuses the next start, not the lock.
+- Refuse a start over a running, interrupted, orphaned or uncertain claim, never round an unreadable process table down to "stopped", and never reclaim, adopt, restart or redispatch an orphan: there is no scanner, no scheduler and no automatic recovery.
+- Verify startup with the minimum HTTP probe a lifecycle needs — `GET /api/info`, never `GET /api/model/default`, which discloses the resolved provider API key — through `curl` where the image has it and the pinned executable addressed with `--server` where it does not, rejecting authentication failures, startup failures and mismatched process identities.
+- Report a *started* server and say plainly that it is not an engineering-ready one: provider resolution, the effective runtime configuration and model reachability are asserted nowhere in this milestone.
+- Terminate the specific owned process inside the container with bounded graceful termination and forced termination of the verified process if necessary, positively establish its absence, sweep the container for anything else carrying the launch marker, and remove the ownership record only then — retaining it and reporting the uncertainty when termination cannot be confirmed.
+- Preserve native session state, the data directory, the installed configuration, the executable and the container across every shutdown and restart, and signal nothing the Factory has not identified.
+- Attempt bounded cleanup after an ordinary startup failure, retain enough to identify the process by hand when cleanup cannot be confirmed, detect interrupted lifecycles without recovering from them, and leave a Factory Request's status, qualification result and preparation record untouched whatever happens.
+- Provide one minimal administrative command, `factory:opencode:server`, defaulting to reporting and accepting no port, password, container, host path, provider, model or credential.
+- Verify all of the above with automated tests that need no Docker, no OpenCode binary and no paid AI services, against a simulated container process table, and exercise the real pinned executable in two real prepared containers with synthetic credentials only.
 
 **Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `prepared`. A qualified request acquires a complete development environment and stops there; nothing reads the source, writes a file, runs a development command, publishes a branch or opens a pull request on a request's behalf.
 
@@ -4204,9 +4223,10 @@ Two findings came out of this experiment and changed the implementation:
 
 - **The effective runtime configuration is verified only in the narrow sense
   above.** Everything the Factory installs is mechanically validated; what
-  OpenCode resolves for a *production* invocation is the server lifecycle
-  milestone's responsibility, and this chapter does not claim to have
-  established it.
+  OpenCode resolves for a *production* invocation is still unestablished. The
+  [server lifecycle chapter](#engineering-runtime-server-lifecycle--opencode-2)
+  starts a server and says in as many words that it does not establish it
+  either; resolved configuration and provider readiness are a later milestone's.
 - **No live provider has ever been called.** Provider resolution was verified
   against a local stub; real endpoints, real authentication and real pricing are
   unverified.
@@ -4232,22 +4252,418 @@ Two findings came out of this experiment and changed the implementation:
   automatically, and no OpenCode server is started by anything in this
   milestone.
 
-### Prerequisites identified for server lifecycle
+## Engineering runtime server lifecycle — OpenCode 2
 
-- Readiness must assert that the Factory's **own provider** appears in
-  `GET /api/provider`, not that `/api/info` answers; ~1 s here, 1.4–8.2 s in the
-  study.
-- `OPENCODE_SERVER_PASSWORD` must be generated per invocation and must not reach
-  any argument list. It is currently on the cleared list, so the server
-  lifecycle will need to supply it through the secret channel rather than the
-  inline one.
-- Terminate by PID *inside* the container and verify with a process probe; there
-  is no shutdown endpoint, and the probe must establish absence rather than
-  infer it.
-- Never log the resolved configuration: `GET /api/model/default` discloses the
-  resolved API key.
-- Verify whether native repository skills and commands survive
-  `OPENCODE_DISABLE_PROJECT_CONFIG=1`.
+**Implemented.** This chapter describes the private OpenCode server one
+workspace gets: how it is started, how it is owned, how its identity is
+established and how it is stopped. It assumes the [runtime distribution
+chapter](#engineering-runtime--opencode-2) and the [configuration and
+credentials chapter](#engineering-runtime-configuration-and-credentials--opencode-2).
+
+### One private server per workspace, and why
+
+The feasibility study weighed a private server per invocation against a
+persistent server per workspace and recommended the first. The decisive
+argument was **not** startup cost, which is under a second, but credential
+lifetime and termination: a persistent server holds provider API keys in a
+readable `/proc/<pid>/environ` for the life of the workspace and has to be
+drained rather than killed, while a private one dies with its invocation and
+takes its credentials with it.
+
+So the Factory starts one server, inside the workspace's own prepared
+container, bound to container-local loopback, owned by PID. There is no global
+background service, no published host port, no port coordination, no
+supervisor, no restart policy, no reconciliation job and no database table.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\OpenCodeServer` | Start, inspect and stop one server; own the process it started and prove it is that process. |
+| `App\OpenCode\ServerOwnership` | The durable, non-secret claim on one process: container, kernel boot, PID, start time, launch marker. |
+| `App\OpenCode\RunningServer` | A server established as running — and explicitly *not* established as engineering-ready. |
+| `App\OpenCode\ServerStatus` | What a workspace's lifecycle is: absent, running, interrupted, orphaned or uncertain. |
+| `App\OpenCode\ServerShutdown` | A termination that was positively established, and what it deliberately left alone. |
+
+### A started server is not an engineering-ready server
+
+This is the distinction the whole chapter turns on, and the study found it the
+hard way:
+
+```text
+t=   44 ms   GET /api/info            -> 200
+t=  995 ms   GET /api/model/default   -> {"code":"service_starting"}
+t= 3507 ms   GET /api/provider        -> [opencode]              (Factory provider missing)
+t= 4457 ms   GET /api/provider        -> [opencode, sim]         READY
+```
+
+A readiness check that stops at the first line will submit prompts to a runtime
+with no providers. So `RunningServer` reports exactly one thing — the process
+the Factory launched is the process that is running, and its authenticated
+local endpoint answers — and carries `engineeringReady` hard-coded `false`
+rather than leaving the field out, because an absent field reads as an
+oversight and a false one reads as a boundary. Provider resolution, the
+effective runtime configuration and model reachability are a later milestone's.
+
+### What starting actually does
+
+1. The **invocation environment is assembled on the host first**, so an
+   invocation whose engineering credentials cannot be assembled fails before
+   anything in a container changes.
+2. The **container identity** is re-confirmed with Docker.
+3. The **ownership record is read**, and any existing claim refuses the start.
+   This happens *before* runtime verification on purpose: runtime verification
+   refuses any running OpenCode process, so asking it first would describe this
+   workspace's own recorded server as somebody else's stray daemon.
+4. The **installed runtime** and the **installed configuration** are each
+   verified — digest and all — as the distribution and configuration chapters
+   describe.
+5. The **workspace lock** is taken: the same `.lock` file installation and
+   configuration use, so a server lifecycle cannot interleave with either.
+6. The claim is read **again** under the lock, and `confirmNoRuntimeRunning`
+   requires positive confirmation that no OpenCode process at all is running.
+7. A **pre-launch check** inside the container reports its kernel boot
+   identity, a writable log location and which of the offered ports are free.
+8. A **password** (32 random bytes, hex) and a **launch marker** (16 random
+   bytes, hex) are generated.
+9. The **ownership record is written** — before the launch.
+10. The server is launched:
+    `opencode serve --hostname 127.0.0.1 --port <port>`, detached, as the
+    development user, with the repository checkout as its working directory.
+11. The record is **rewritten** with the PID and its start time.
+12. The process identity and the authenticated endpoint are **verified**.
+
+Startup is bounded and non-interactive throughout: every container command has
+a deadline, the readiness wait has a deadline, nothing prompts, nothing retries
+a failed start, and nothing waits behind another process.
+
+### Ownership is four facts, not a PID
+
+A port is a rendezvous, not an identity, and PIDs are recycled — most likely
+in exactly the window where a lifecycle is most likely to be interrupted. So
+the Factory identifies its server by:
+
+- the **container**, as Docker reports it, re-confirmed before anything is
+  signalled;
+- the **kernel boot** the PID belongs to, from
+  `/proc/sys/kernel/random/boot_id`;
+- the **PID and its start time** in clock ticks, from `/proc/<pid>/stat`
+  field 22 — a recycled PID has a later start time, so a mismatch is positive
+  evidence that the original process is *gone*, not an absence of evidence that
+  it is there;
+- a **launch marker**, a random non-secret token delivered in the process
+  environment.
+
+Every one of those is re-checked inside the container immediately before a
+signal is sent, in the same command, because a check made against a process
+that has since exited and had its id reused is worse than no check at all.
+
+```text
+{workspace}/opencode/server.json        mode 0600, outside the repository checkout
+```
+
+```json
+{
+    "workspace_id": "01MB3CB63A9TRX2V7MM4JY95WE",
+    "container_id": "3e0732cb7ef05fb35e1db254084dfdf4f2e16e9042c16971532338389d699190",
+    "development_user": "vscode",
+    "state": "running",
+    "executable": "/opt/factory/bin/opencode",
+    "directory": "/workspaces/repository",
+    "hostname": "127.0.0.1",
+    "port": 4618,
+    "marker": "90b6500e206344b21e43be0f3bce0b03",
+    "started_at": "2026-12-31T01:09:10+00:00",
+    "owner": { "host": "…", "pid": 68323, "started_at": "2026-12-31T01:09:10+00:00" },
+    "boot_id": "a5c72522-c424-4d69-80bc-43e5552f60da",
+    "pid": 378,
+    "start_ticks": "1509788",
+    "version": "2.7.0",
+    "configuration_sha256": "7869baa9…f31b7"
+}
+```
+
+There is no password, no credential and no environment dump in it. It is read
+by operators and printed in failure reports, so everything in it is safe to
+print.
+
+### The interruption window, and the marker that closes it
+
+The record is written *before* the launch because the interval between a
+process existing and the Factory knowing its PID is where an interruption does
+the most damage. A Factory killed in that window leaves behind a record in
+state `starting` carrying the container, the port and the marker — which is
+enough to find the process, identify it and stop it. Nothing else in the
+container carries that marker.
+
+Five states, because "not running" is never a single answer:
+
+| State | Meaning | A new server? |
+| --- | --- | --- |
+| `absent` | No ownership record. | **Permitted** |
+| `running` | A recorded process that is there, is the pinned executable, runs as the development user, carries the marker, and has the recorded start time. | Refused |
+| `interrupted` | A launch whose process identity was never recorded, or a recorded process that is gone and was never resolved. | Refused |
+| `orphaned` | A running server whose owning Factory process is gone. | Refused |
+| `uncertain` | The container could not answer, the process table could not be read, or what is at the recorded PID is not what was started. | Refused |
+
+`uncertain` is the most important of the five: it is the one that must never be
+rounded down to "stopped", because rounding it down is how a second server gets
+started over a live one. Two servers sharing one native data directory merge
+their sessions under one project — the study demonstrated that both Factory
+containers produce the *same* project id, derived from the identical canonical
+path `/workspaces/repository`, so isolation rests **entirely** on separate data
+directories.
+
+**Nothing is reclaimed.** An orphan is reported for a human decision. Killing
+the host-side Docker client does not stop the in-container process, so an
+orphan may be a server with live engineering work attached, and adopting one
+automatically would attach that work to a process that never started it. There
+is no scanner, no scheduler, no redispatch and no automatic recovery anywhere
+in this milestone; the only things that ever look are an operator and the next
+deliberate start.
+
+An interrupted launch is resolved by stopping it, which is not reclaiming it:
+nothing is adopted, continued or restarted, and a process is only ever
+signalled after satisfying the same identity requirements a recorded one does.
+
+### Authentication, and where the password is not
+
+The server authenticates with HTTP Basic, username `opencode`, password from
+`OPENCODE_SERVER_PASSWORD`. That name is on the Factory's cleared list
+precisely so an ambient one can never reach a Factory-started runtime, so
+supplying the Factory's own takes the name *off* that list rather than
+delivering it twice: a name delivered twice, once empty and once with a value,
+is decided by argument order, and a server lifecycle that depends on argument
+order is not a lifecycle.
+
+The password is generated per invocation, delivered to the process **by name**
+through the Docker client's own environment, handed to the verification probe
+the same way, and then dropped. It is in no argument list, no ownership record,
+no log and no returned object — which also means a started server cannot be
+re-probed over HTTP from outside afterwards. That is a property, not a gap: the
+only operations a lifecycle needs on a running server are process-level ones.
+
+One consequence worth stating: if the variable is ever *not* delivered, the
+server prints its own generated password to its log. The Factory always
+delivers it, and the log of a Factory-started server contains exactly one line:
+
+```text
+server listening on http://127.0.0.1:4618
+```
+
+### The probe, and the two clients
+
+`GET /api/info` and nothing else. It reports the version, the PID and the
+hostname and discloses nothing — unlike `GET /api/model/default`, which the
+study found returns the **resolved provider API key**, and which nothing in the
+Factory may call into a log.
+
+Two clients, because one of them is not always there. Of four real
+Factory-prepared containers on the development host, exactly **one** shipped
+`curl`, and the Development Environment Contract does not require it — the
+repository owns its image, and refusing three images out of four for want of an
+HTTP client would be the Factory imposing a dependency it has no business
+imposing.
+
+| Client | Used when | Password delivery |
+| --- | --- | --- |
+| `curl` | The image has it. | A configuration document on standard input (`curl -K -`). |
+| The pinned `opencode` executable | It does not. | From its own environment. |
+
+The fallback is addressed with `--server <url>` on every invocation, which is
+what keeps a CLI invocation from registering the persistent background service
+that is its documented default. It was measured leaving no extra process
+behind. Its one weakness is stated rather than hidden: it reports
+authentication failure in prose, so that single case is recognised by matching
+its message. The executable is pinned to an exact version, so the message is
+pinned with it, but it is the only place in the component that reads what a
+subprocess said rather than how it exited.
+
+### Shutdown
+
+There is **no shutdown endpoint** — of the API's 216 operations, none
+terminates the server. Termination is a signal to a PID inside the container,
+and it is verified inside the container, never inferred from the host.
+
+1. The claim is read and the container confirmed.
+2. The process identity is re-established, in the same command that will signal
+   it.
+3. `SIGTERM`, then a bounded wait.
+4. `SIGKILL` if that was not enough, then a bounded wait.
+5. Absence is **positively established**: the process directory is gone, or it
+   is there with a different start time (the PID has been recycled), or it is a
+   zombie — a terminated process not yet reaped.
+6. The container is **swept** for anything else carrying this lifecycle's
+   marker. That second sweep is what distinguishes "the PID we signalled is
+   gone" from "the server is gone".
+7. Only then is the ownership record removed.
+
+If termination cannot be confirmed, the record is **deliberately retained** —
+which keeps the next start refused — and the uncertainty is reported. An
+unsuccessful probe is never evidence of absence.
+
+A shutdown removes nothing else: not the native session state, not the data
+directory, not the configuration, not the executable and not the container.
+Sessions live in SQLite and a later server continues them, which only holds if
+a stop leaves all of it exactly where it is.
+
+Interrupting active engineering work and its descendant tool processes is a
+different operation with different ordering requirements — the study's
+conservative policy reconciles telemetry and interrupts sessions, children
+first, *before* any process is signalled — and belongs to the engineering
+invocation milestone. The definitive boundary remains
+`php artisan factory:workspace:release`, which stops the container.
+
+### Administrative command
+
+One command, deliberately minimal, provided so the lifecycle can be exercised
+by hand. The engineering invocation code will call the service, not this.
+
+```bash
+php artisan factory:opencode:server <request>            # report; changes nothing
+php artisan factory:opencode:server <request> --start
+php artisan factory:opencode:server <request> --stop
+```
+
+It takes a Factory Request identifier and one verb. It accepts **no** port,
+password, container ID, host path, provider, model or credential: where the
+server listens, what it authenticates with and which configuration it runs
+under are the Factory's own. Reporting is the default, because the common
+reason to run it is to find out what a workspace's lifecycle currently is —
+including whether a previous one was interrupted — and discovering that should
+never start anything.
+
+It never changes a Factory Request's lifecycle status. A server that will not
+start says nothing about whether the Factory accepted the work.
+
+One consequence of running it by hand: each Artisan invocation is its own
+process, so a server started by one `--start` is reported `orphaned` by the
+next command — the Factory process that started it really is gone. That is
+honest rather than awkward; in production a single process starts and stops its
+own server.
+
+### Configuration
+
+```php
+'server' => [
+    'hostname' => '127.0.0.1',          // not an operator decision
+    'port_range' => [4100, 4999],       // container-local; random within it
+    'startup_timeout' => env('FACTORY_OPENCODE_SERVER_STARTUP_TIMEOUT', 60),
+    'shutdown_timeout' => env('FACTORY_OPENCODE_SERVER_SHUTDOWN_TIMEOUT', 15),
+    'command_timeout' => env('FACTORY_OPENCODE_SERVER_COMMAND_TIMEOUT', 120),
+],
+```
+
+The hostname is deliberately not read from the environment: binding anything
+other than loopback would expose an authenticated engineering runtime to every
+container on the Docker bridge. Ports are random within the range rather than
+fixed, so a stale process from an interrupted lifecycle cannot be mistaken for
+a new server's listener, and nothing in a repository can predict which port to
+occupy first. Port allocation needs no coordination at all — two workspaces may
+bind the same port, because each binds it inside its own network namespace.
+
+### What the integration exercise established
+
+Against the real pinned OpenCode 2.7.0 executable in **two** real
+Factory-prepared Dev Containers on **linux/arm64 under Docker Desktop on
+macOS** (Docker Engine 23.0.5), with synthetic canary credentials only:
+
+| # | Demonstrated |
+| --- | --- |
+| 1 | A server started and its authenticated endpoint answered in **1530 ms**; a second workspace's in **1558 ms** |
+| 2 | Exactly one process — `/opt/factory/bin/opencode serve --hostname 127.0.0.1 --port 4618`, RSS ≈ 140 MB, uid 1000 (`vscode`), PPID 1, `cwd → /workspaces/repository` |
+| 3 | `docker port` printed nothing for either container, and no `-p`, `--publish` or `-P` appears in any invocation |
+| 4 | Wrong password → **401**; wrong username → **401**; no credentials → **401** |
+| 5 | The endpoint's own `pid` and `version` matched the launched process and the pinned release |
+| 6 | The synthetic canary key appeared in **no** host process-table entry, and the server's log contained one line and no password |
+| 7 | A second `--start` was refused by name — `orphaned_server`, naming the running PID and the gone owner — and the running server was untouched |
+| 8 | Two workspaces ran servers on 4476 and 4712 in their own containers; neither port was reachable from the other's namespace; records, markers and ports were all distinct |
+| 9 | Stopping one workspace's server left the other's running |
+| 10 | Shutdown: `SIGTERM`, confirmed inside the container in **1339 ms**, `/proc/378` gone, zero `opencode` processes, record removed |
+| 11 | Restart: new PID 1004, new port 4838, **same** `opencode.db` inode 1251679 — native state survived, with all 35 tables intact |
+| 12 | `credential` and `env_secret` held **0 rows** and the canary appeared **0 times** in `strings opencode.db`: environment-delivered keys are not persisted |
+| 13 | An induced interruption (record blanked of PID and start time while the server ran) was reported `interrupted`, the process found **by marker alone**, a start refused, and `--stop` resolved it — terminating only the marked process |
+| 14 | A record naming the wrong executable made `--stop` refuse to signal: `nothing was signalled`, and PID 828 was still running afterwards |
+| 15 | Nothing named `opencode.json` or `server.json` exists anywhere in either repository checkout |
+| 16 | Both containers were returned to the state they were found in; checkouts, installation records, configuration records and snapshots all survived |
+
+Two refusals were demonstrated by accident, which is the best way to
+demonstrate one. A duplicate start was initially refused as a *stray daemon*
+rather than as this workspace's own recorded server — because runtime
+verification refuses any running OpenCode process and was being asked first;
+the ordering was corrected so the ownership record is read before it. And the
+second container turned out to have no `curl`, which is what produced the
+two-client probe above rather than a Factory-imposed image dependency.
+
+**No real credential was used, no provider was contacted, no model was invoked,
+no session was created, no prompt was submitted and no money was spent.**
+
+### Failure behaviour
+
+Every failure is an `App\OpenCode\OpenCodeException` with a stable
+machine-readable `type`. Nothing is retried, repaired, reclaimed or restarted.
+
+| `type` | Meaning |
+| --- | --- |
+| `server_busy` | Another process holds the workspace lock. |
+| `server_already_running` | This workspace already has a Factory-owned server. |
+| `orphaned_server` | A running server whose owning Factory process is gone. |
+| `server_ownership_unresolved` | An interrupted or uncertain claim; a start would be starting a second server over a possible live one. |
+| `server_start_failed` | The process did not start, or started unidentifiably. |
+| `server_not_ready` | The process started and the endpoint never answered. |
+| `server_authentication_rejected` | The endpoint answered 401 to the password it was started with. |
+| `server_identity_mismatch` | What is at that PID, or what answered on that port, is not what was launched. |
+| `server_probe_unavailable` | The probe could not run inside the container. |
+| `server_not_running` | There is no server to stop. |
+| `server_termination_unconfirmed` | Termination could not be established; the record was retained. |
+| `server_cleanup_unconfirmed` | A start failed and what it left behind could not be confirmed terminated; the record was retained with everything needed to identify it by hand. |
+| `configuration_not_installed` | The workspace has no verified configuration to run under. |
+| `invalid_server_password` | A generated password was refused. |
+| `conflicting_environment_name` | A name would be delivered by two channels at once. |
+
+After an ordinary startup failure the Factory attempts **bounded cleanup**:
+terminate what it can positively identify, sweep for anything carrying the
+launch marker, and remove the record only when the container is confirmed
+clear. If cleanup cannot be confirmed the record is retained — which keeps the
+next start refused — and the container, PID and start time stay written down
+for a human.
+
+### Remaining limitations
+
+- **Engineering readiness is not established.** Nothing here asserts that the
+  configuration resolved, that any provider resolved, or that any model can be
+  reached. That is 5.1.3d's, and the study measured the Factory's own provider
+  appearing 1.4–8.2 s after the endpoint first answered.
+- **No HTTP transport exists yet.** One route, `GET /api/info`, is reachable,
+  and only during startup verification. Sessions, prompts, events and SSE are
+  5.1.3c's.
+- **Termination was only exercised on an idle server.** Termination during a
+  long tool call, with `shell` tool calls marked `background` or `persistent`,
+  or with a persistent PTY (which has an explicit `handoff` operation implying
+  survival across restarts) is **unverified**. Such processes may be re-parented
+  to PID 1 and survive; the marker sweep would not see them, because they are
+  not the pinned executable.
+- **Forced termination was not exercised against a real process that ignores
+  `SIGTERM`.** The real server stopped on `SIGTERM` every time; the `SIGKILL`
+  escalation and the unconfirmed-termination path are covered by regression
+  tests only.
+- **The fallback probe matches upstream prose** to recognise a rejected
+  password. It is the only place in the component that reads what a subprocess
+  said; the executable is pinned, so the message is pinned with it.
+- **Native state preservation was established at the filesystem level** — the
+  same database file, same inode, all tables intact across a restart. That
+  sessions *continue* across a restart is the study's finding, not this
+  milestone's: no session was created here.
+- **PID-reuse protection is scoped to one kernel boot.** The boot id is
+  recorded and reported but is not itself a refusal condition; the PID and
+  start time together are.
+- **Owner liveness is informational.** It is answerable only on the host that
+  started the server, and only as far as a PID goes — the owning PID may itself
+  have been reused. Every refusal is driven by the record's existence, not by
+  it.
+- **Linux/amd64 remains unexercised**, here as in the two preceding chapters.
+- **The server's environment is readable** by every process in the container
+  running as the development user, including repository-controlled code. The
+  container is the containment boundary, and
+  `php artisan factory:workspace:release` is the only guaranteed one.
 
 ## Developing the Factory itself
 
