@@ -644,6 +644,58 @@ final readonly class NativeConfiguration
         return is_string($model) ? $model : null;
     }
 
+    /**
+     * The endpoint one provider is configured to talk to, or null when it
+     * declares none and uses its package's own.
+     *
+     * Read by name, because `settings` also carries the `{env:…}` API key
+     * reference and nothing outside this method has any business with the rest
+     * of that object.
+     */
+    public function endpointFor(string $provider): ?string
+    {
+        $endpoint = ((array) $this->document['providers'])[$provider]['settings']['baseURL'] ?? null;
+
+        return is_string($endpoint) && $endpoint !== '' ? $endpoint : null;
+    }
+
+    /**
+     * The models one provider declares, as model id => declared variant ids.
+     *
+     * What a running runtime must have resolved for that provider, in the
+     * shape the comparison needs. Nothing about a model's prices,
+     * capabilities or limits is here: readiness does not ask about those, and
+     * a running runtime that reported different ones would not be less ready.
+     *
+     * @return array<string, array<int, string>>
+     */
+    public function modelsFor(string $provider): array
+    {
+        $declared = ((array) $this->document['providers'])[$provider]['models'] ?? null;
+
+        if (! is_array($declared)) {
+            return [];
+        }
+
+        $models = [];
+
+        foreach ($declared as $model => $definition) {
+            $variants = [];
+
+            foreach (is_array($definition) && is_array($definition['variants'] ?? null) ? $definition['variants'] : [] as $variant) {
+                $id = is_array($variant) ? ($variant['id'] ?? null) : null;
+
+                if (is_string($id) && $id !== '') {
+                    $variants[] = $id;
+                }
+            }
+
+            $models[(string) $model] = $variants;
+        }
+
+        return $models;
+    }
+
     public function policies(): PolicyRules
     {
         return PolicyRules::fromDocument($this->document);

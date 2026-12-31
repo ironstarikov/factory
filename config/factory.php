@@ -372,6 +372,57 @@ return [
 
         /*
         |----------------------------------------------------------------------
+        | Runtime readiness
+        |----------------------------------------------------------------------
+        |
+        | A started server is not an engineering-ready one. The feasibility
+        | study measured "GET /api/info" answering 200 at 44 ms while the
+        | default model still reported "service_starting" at 995 ms and the
+        | Factory's own provider did not appear in "GET /api/provider" until
+        | 4457 ms; provider resolution completed between 1.4 s and 8.2 s across
+        | runs. Readiness verification asks the running runtime what it actually
+        | resolved and compares that against the configuration that was
+        | installed.
+        |
+        | None of this is configurable per repository or per request. A
+        | repository cannot choose how long its own runtime is waited for, nor
+        | what counts as ready.
+        |
+        */
+        'readiness' => [
+            /*
+            | The readiness deadline, in seconds.
+            |
+            | How long the runtime may go on initialising — a required provider
+            | still absent, the default model still reporting that a service is
+            | starting — before verification reports a readiness timeout. The
+            | study's worst measured provider resolution was 8.2 s, so this is a
+            | generous ceiling and not a budget: a server that reaches it has
+            | almost certainly failed to resolve something rather than been
+            | slow, and reporting the two differently is the point.
+            |
+            | It bounds initialisation only. A runtime that has finished
+            | initialising and resolved the wrong thing is reported as a
+            | configuration mismatch immediately, without waiting for this.
+            */
+            'timeout' => env('FACTORY_OPENCODE_READINESS_TIMEOUT', 60),
+
+            /*
+            | The per-request deadline, in seconds.
+            |
+            | Each readiness read is one "docker exec" running the native client,
+            | which costs Docker's ~250 ms plus the client's own ~100 ms and two
+            | HTTP requests. These are small local reads, so the deadline is
+            | deliberately much shorter than the transport's own default: a
+            | configuration route that has not answered in this long is not
+            | going to, and the readiness deadline above is what bounds the
+            | retrying.
+            */
+            'request_timeout' => env('FACTORY_OPENCODE_READINESS_REQUEST_TIMEOUT', 15),
+        ],
+
+        /*
+        |----------------------------------------------------------------------
         | The API transport
         |----------------------------------------------------------------------
         |

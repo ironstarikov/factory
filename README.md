@@ -1446,6 +1446,20 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Provide one minimal administrative command, `factory:opencode:api`, which owns a whole invocation — start, address, stop — and accepts no port, password, container, host path, provider, credential or request header.
 - Verify all of the above with automated tests that need no Docker and no OpenCode binary, against a fixture that answers in the real client's measured shape, and exercise the real pinned executable against two real prepared containers — one of them without `curl` — with synthetic credentials only.
 
+**Done — OpenCode 2 runtime readiness:**
+
+- Establish that a running Factory-owned server has resolved the configuration that was installed for it, using only native read-only OpenCode operations, and never treat a successful `GET /api/info` as engineering readiness — the study measured it answering at 44 ms while the Factory's own provider took 1.4–8.2 s to appear.
+- Verify, against the running runtime, that it is still the launch's own process, that every required provider resolved at its configured endpoint, that every configured model and variant is available, that the default and small model selections are the configured ones, that every configured primary agent and subagent resolved on its configured model, that configuration isolation held, and that no unapproved provider, MCP server or connected integration is enabled.
+- Distinguish temporary runtime initialisation from permanent configuration failure by evidence rather than by guesswork: absences are only findings once initialisation has demonstrably completed, those findings are confirmed on a second poll before they are reported, and a *presence* that cannot un-happen is reported immediately.
+- Report one of five outcomes — initialising, engineering-ready, configuration mismatch, readiness timeout, runtime or transport failure — with one predicate that permits engineering work and four that refuse it; prevent engineering execution on any failure, permit verified shutdown through the existing lifecycle, and restart nothing.
+- Let native OpenCode be the authority rather than extending the PHP configuration validator into a second implementation of it: the validated document supplies the intent, the running runtime supplies the result, and only the fields a readiness decision turns on are extracted from the answers.
+- Carry no response body, body fragment or body digest anywhere, because the native configuration routes resolve the engineering provider API keys into theirs — confirmed again against the real runtime, in three separate routes.
+- Verify the mandatory policies by their effects, since no native route reports an effective policy list, and verify configuration isolation directly from the configuration sources the runtime reports loading.
+- Investigate and document what project configuration isolation actually costs: measured in a real container, `OPENCODE_DISABLE_PROJECT_CONFIG=1` disables a repository's own skills and commands, while a repository-supplied provider and policy-lift attempt failed even with it off, and `AGENTS.md` handling remains unobservable without a model call.
+- Make no paid model call of any kind, and state plainly that resolved configuration proves neither live provider authentication nor model execution compatibility — the runtime resolves any model a configuration declares, including one that does not exist.
+- Provide one minimal administrative command, `factory:opencode:ready`, which owns a whole invocation — start, verify, stop — and accepts no port, password, container, host path, provider, credential, endpoint or timeout.
+- Verify all of the above with automated tests that need no Docker and no OpenCode binary, against a fixture answering in the real runtime's measured shapes, and exercise the real pinned executable in two real prepared containers — one Debian/glibc, one Alpine/musl without `curl` — with synthetic credentials only.
+
 **Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `prepared`. A qualified request acquires a complete development environment and stops there; nothing reads the source, writes a file, runs a development command, publishes a branch or opens a pull request on a request's behalf.
 
 ## What we are not building yet
@@ -4245,7 +4259,9 @@ Two findings came out of this experiment and changed the implementation:
   OpenCode resolves for a *production* invocation is still unestablished. The
   [server lifecycle chapter](#engineering-runtime-server-lifecycle--opencode-2)
   starts a server and says in as many words that it does not establish it
-  either; resolved configuration and provider readiness are a later milestone's.
+  either; the [runtime readiness
+  chapter](#engineering-runtime-readiness--opencode-2) establishes what a
+  *running* server resolved, against a synthetic credential.
 - **No live provider has ever been called.** Provider resolution was verified
   against a local stub; real endpoints, real authentication and real pricing are
   unverified.
@@ -4679,8 +4695,10 @@ for a human.
 
 - **Engineering readiness is not established.** Nothing here asserts that the
   configuration resolved, that any provider resolved, or that any model can be
-  reached. That is 5.1.3d's, and the study measured the Factory's own provider
-  appearing 1.4–8.2 s after the endpoint first answered.
+  reached. That is the [runtime readiness
+  chapter](#engineering-runtime-readiness--opencode-2)'s, and the study
+  measured the Factory's own provider appearing 1.4–8.2 s after the endpoint
+  first answered.
 - **Termination was only exercised on an idle server.** Termination during a
   long tool call, with `shell` tool calls marked `background` or `persistent`,
   or with a persistent PTY (which has an explicit `handoff` operation implying
@@ -5034,7 +5052,302 @@ model was invoked and nothing was spent.
   regression tests only.
 - **`linux/amd64` remains unexercised**, here as in every preceding chapter.
 - **Nothing establishes readiness.** A server that answers `/api/info` may
-  still have no providers resolved. That remains 5.1.3d's.
+  still have no providers resolved. That is the [runtime readiness
+  chapter](#engineering-runtime-readiness--opencode-2)'s.
+
+## Engineering runtime readiness — OpenCode 2
+
+**Implemented.** This chapter describes how the Factory establishes that a
+running Factory-owned OpenCode server has resolved the configuration that was
+installed for it and is ready to be given engineering work. It assumes the
+[server lifecycle chapter](#engineering-runtime-server-lifecycle--opencode-2)
+and the [API transport chapter](#engineering-runtime-api-transport--opencode-2).
+
+It stops at readiness. Nothing here creates a session, submits a prompt,
+interprets an event, calls a model, accounts for cost or publishes anything —
+and **no readiness check can cost money**, because every route it reads is a
+read.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\RuntimeReadiness` | The bounded verification: ask the running runtime, compare it against what was installed. |
+| `App\OpenCode\ServerReadiness` | The outcome, as one of five states, with what was established and what was not. |
+| `App\OpenCode\EffectiveConfiguration` | The named fields extracted from the native answers, and nothing else from them. |
+
+### A started server is not an engineering-ready server
+
+The feasibility study measured one server answering `GET /api/info` with 200 at
+t=44 ms, reporting `{"code":"service_starting"}` from `GET /api/model/default`
+at t=995 ms, and not listing the Factory's own provider in `GET /api/provider`
+until t=4457 ms. **A readiness check that stops at `/api/info` submits prompts
+to a runtime with no providers.**
+
+So `RunningServer::$engineeringReady` is still hard-coded `false`: starting a
+process establishes that a process is running, and nothing more. Readiness is a
+separate question with a separate answer, and this chapter is that answer.
+
+### Native OpenCode is the authority
+
+The Factory does not re-implement OpenCode's configuration resolution and the
+configuration validator is not extended into a second one. The validated
+document supplies the **intent** — which providers, models, variants and agents
+were installed, at which endpoints — and the running runtime supplies the
+**result**, over its own read-only operations. Where the two disagree the
+runtime is right about what is running, and the Factory refuses the server
+rather than arguing with it.
+
+| Asked | Route | What it establishes |
+| --- | --- | --- |
+| Is this still the launch's own server? | `GET /api/info` | The endpoint reports the process id and version this invocation launched. The transport re-checks the whole ownership record on every request besides. |
+| Have the required providers resolved? | `GET /api/provider` | Each required provider is listed and reports `"activation": "enabled"`. |
+| At the configured endpoints? | `GET /api/provider` | Each provider's `settings.baseURL` is the configured one. |
+| Are the required models and variants available? | `GET /api/model` | Every configured model resolved, active and enabled, with every configured variant. |
+| Is the default model selection the configured one? | `GET /api/model/default` | The resolved `providerID`/`id` is the configured `model`. |
+| Is the small model available? | `GET /api/model` | The configured `small_model` is among the resolved models — see the limitation below. |
+| Did the configured agents resolve? | `GET /api/agent`, `GET /api/agent/{id}` | Every configured primary agent and subagent answers its own route, on its configured model. |
+| Is configuration isolation in force? | `GET /api/config` | The system document was loaded and no source inside the repository checkout was. |
+| Are the mandatory policies in force? | `GET /api/provider`, `GET /api/mcp`, `GET /api/integration` | No unapproved provider, no MCP server, no connected integration — and the built-in `opencode` free tier is absent. |
+| What instructional content loaded? | `GET /api/skill`, `GET /api/command` | Reported, never judged. |
+
+Which providers and agents are *required* is the same question credential
+resolution asks, answered the same way: with a selected primary agent it is
+that agent, every declared subagent, the default model's provider and the small
+model's; without one it is every declared agent. The runtime's own built-in
+agents — `build`, `general`, `explore`, `compaction`, `title`, `summary`,
+`plan` — are listed beside the Factory's and are neither required nor rejected.
+
+### Temporary versus permanent, which is the hard part
+
+Initialisation and misconfiguration look identical if you only look once: a
+provider that has not resolved *yet* and a provider that never will are the
+same empty list. Two rules separate them.
+
+**Initialisation is a stage, and it has an observable end.** While a required
+provider is absent, or the default model is still starting, the runtime is
+initialising — those absences are the *only* finding, nothing below them is
+asked about, and they either resolve or they time out. Once every required
+provider has resolved and the default model has answered, initialisation is
+over, and an absence found after that is a configuration failure rather than a
+slow start.
+
+**A configuration finding is confirmed before it is reported.** A missing
+model, variant or agent is observed a second time, a poll later, before it
+becomes a mismatch. The ordering of agent and model resolution relative to
+provider resolution was never measured, and rejecting a server that was one
+tick from ready is worse than the second this costs.
+
+Findings that are *presences* rather than absences are not confirmation-gated
+and are reported immediately, whatever stage initialisation is at: an
+unapproved provider, a repointed endpoint, an attached MCP server, a connected
+integration or a project configuration source that has been loaded cannot
+un-happen, and waiting to see whether they go away would be waiting for
+nothing.
+
+### The five outcomes
+
+| State | Meaning | Engineering |
+| --- | --- | --- |
+| `initialising` | The runtime is up and still resolving. Only `look()` — one observation, no waiting — ever returns it; `verify()` waits that state out. | Refused |
+| `ready` | Everything above was established. | **Permitted** |
+| `mismatch` | The runtime resolved something other than what was installed, or something unapproved is enabled. Permanent: waiting will not fix it and neither would restarting. | Refused |
+| `timeout` | Initialisation never completed within the deadline. A different fact from having resolved the wrong thing. | Refused |
+| `failed` | A runtime or transport failure: the server stopped answering, the container could not be reached, the endpoint is no longer the launched process, or the handle addresses a server that is not this workspace's. | Refused |
+
+`ServerReadiness::engineeringReady()` is the one predicate anything that
+submits work may read, and it is true for exactly one of those. An absent
+answer, a slow answer and a wrong answer are all "no".
+
+**Nothing is restarted, reconfigured or repaired.** A failed readiness stops
+the server through the ordinary lifecycle — which still requires positive
+evidence of termination — and reports. There is no automatic recovery here, by
+design, exactly as there is none in the lifecycle itself.
+
+### The effective configuration, and what is never carried
+
+**The native configuration routes resolve the provider API key into their
+bodies.** Confirmed against the real runtime: `GET /api/provider`,
+`GET /api/model` and `GET /api/model/default` each answered with
+`settings.apiKey` holding the resolved engineering credential.
+
+So nothing carries a body. `EffectiveConfiguration` extracts *named* fields at
+the boundary — provider ids, effective endpoints, model and variant ids, agent
+ids with their mode and model, the resolved default model, configuration source
+paths and types, MCP, integration, skill and command identifiers — and the body
+is dropped. `settings.baseURL` is read by name and `settings` itself is never
+copied.
+
+There is no digest of a response anywhere in readiness, deliberately: a
+fingerprint of a secret-bearing body is still derived from the secret. (The
+transport's own `OpenCodeResponse::describe()` does report a body digest, which
+is why readiness never calls it for a configuration route.) A repointed
+endpoint is reported by naming the *configured* value and saying the effective
+one differs, rather than echoing a value that arrived beside a key.
+
+### Mandatory policies and configuration isolation
+
+**No native route reports the effective policy list**, so none of this reads
+the policies back. It observes what the policies are *for*: the built-in
+`opencode` provider — enabled out of the box, pointed at a third party, with a
+working public key — must be absent from the provider list, no MCP server may
+be attached, and no integration may be connected. That is evidence of effect,
+not of presence, and it is stated as such.
+
+Configuration isolation is observable directly. `GET /api/config` reports the
+configuration *sources* the runtime loaded, and a source inside the repository
+checkout is a project configuration that was loaded whatever
+`OPENCODE_DISABLE_PROJECT_CONFIG` was set to. Each entry carries its whole
+document in `info`; only `type` and `path` are read, and `info` is deliberately
+not descended into.
+
+#### Does project isolation disable legitimate repository skills and commands?
+
+**Yes. Measured, in a real prepared container, with the pinned runtime.** A
+repository-owned skill (`.opencode/skills/factory-probe/SKILL.md`) and command
+(`.opencode/commands/factory-probe.md`) were planted in a checkout and two
+servers were started against it, identical but for the one variable:
+
+| | `GET /api/skill` | `GET /api/command` | `GET /api/config` sources |
+| --- | --- | --- | --- |
+| `OPENCODE_DISABLE_PROJECT_CONFIG=1` (the Factory's) | `opencode`, `report`, `browser` | `init`, `review`, `goal`, `automation` | system document and directory only |
+| `OPENCODE_DISABLE_PROJECT_CONFIG=0` | the same **plus `factory-probe`** | the same **plus `factory-probe`** | the same **plus `/workspaces/repository/opencode.json` and `/workspaces/repository/.opencode`** |
+
+So the isolation the Factory relies on has a real cost: **a repository cannot
+contribute skills or commands to its own engineering runtime.** That is a
+deliberate trade and not an oversight — the same mechanism is what keeps a
+repository from contributing providers, endpoints, agents, MCP servers and
+plugins — but it is a cost, and a repository that ships genuinely useful
+tooling does not get to use it.
+
+Two further findings from the same experiment:
+
+- **The repository could not add a provider even with isolation off.** The
+  planted `opencode.json` declared a `rogue` provider at
+  `http://evil.invalid:9/v1` and a `provider.use * allow` policy intended to
+  lift the Factory's deny. With project configuration *enabled*, the file was
+  loaded — it appears in the sources — and the resolved provider list was still
+  exactly `['deepseek']`. The system-configuration authority established in the
+  study holds against a real lift attempt.
+- **`AGENTS.md` could not be observed at all.** It is not in an agent's
+  resolved `system` prompt (415 characters, the configured prompt, identical
+  with the flag on and off), and no read-only route reports it. Whether project
+  isolation affects `AGENTS.md` handling is therefore **unestablished** — the
+  only way to find out is to run a session and a model call, which is out of
+  this milestone's scope and would cost money.
+
+### Readiness is resolution, not authentication
+
+This is the sentence the command prints and the one to keep: **resolved
+configuration does not prove live provider authentication or model execution
+compatibility.**
+
+A provider resolving at its configured endpoint says nothing about whether the
+credential behind it is accepted, whether that endpoint is reachable from the
+container, or whether the model will execute a request. Every real run in this
+chapter used a synthetic key against `https://api.deepseek.com/v1` and reported
+`ready`; not one byte was sent to DeepSeek.
+
+It is narrower still than that. The runtime resolves **any model the
+configuration declares**, without checking it against the provider: an invented
+`deepseek/deepseek-ghost-9x` was installed, and the runtime resolved it and
+resolved an agent on it. Resolution means the runtime accepted the
+declaration — nothing more.
+
+### Administrative command
+
+```bash
+php artisan factory:opencode:ready <request> [--agent=] [--keep]
+```
+
+It starts a private server, establishes readiness and stops it — one whole
+invocation, for the same reason the API command is: the password is generated
+when the server starts and is gone when the process exits, so there is no
+"check the server I started earlier" verb and there could not be one.
+
+It accepts a Factory Request identifier and, optionally, which configured
+primary agent readiness is being asked about, because that determines which
+providers have to have resolved. It accepts no port, password, container ID,
+host path, provider, credential, endpoint or timeout: what counts as ready is
+the Factory's own. It exits non-zero unless the runtime is ready, and it never
+changes the request's lifecycle status.
+
+### Configuration
+
+```php
+'readiness' => [
+    'timeout' => env('FACTORY_OPENCODE_READINESS_TIMEOUT', 60),
+    'request_timeout' => env('FACTORY_OPENCODE_READINESS_REQUEST_TIMEOUT', 15),
+],
+```
+
+The deadline bounds **initialisation only**. A runtime that has finished
+initialising and resolved the wrong thing is reported as a mismatch
+immediately, without waiting for it. Measured in real containers, a warm server
+answered `/api/info` at 306 ms and had its provider and default model resolved
+at 1.2 s, so 60 s is a ceiling and not a budget. Neither value is configurable
+per repository or per request.
+
+### What the containers actually did
+
+Verified against the real pinned 2.7.0 executable in **two real prepared
+containers** on linux/arm64, built from their own repository Dev Container
+definitions, with synthetic credentials only. No provider was contacted, no
+model was invoked and nothing was spent.
+
+| Demonstrated | Evidence |
+| --- | --- |
+| Successful readiness verification | `ready` in 4 830 ms over 2 polls in a Debian/glibc container, and 6 178 ms over 2 polls in an Alpine/musl container with no `curl`; 12 checks, every one of the table above. |
+| Delayed provider resolution | Both runs needed a second poll: the first found the runtime still initialising. Measured directly: `/api/info` at 306 ms, provider and default model at 1 171 ms warm and 1 207 ms on a freshly started container. |
+| A `/api/info` that is not readiness | The first poll of every run had `/api/info` answering while the provider list was empty and `/api/model/default` answered `"data": null`. |
+| Bounded readiness timeout | With the deadline set to 1 s, verification stopped after **one** poll at 1 108 ms, reporting `timeout` with `provider [deepseek] has not resolved`, and the server was stopped. |
+| Rejection of a configuration override | With the approved document changed underneath a running server, verification reported `mismatch` after **0** polls — the runtime was never asked — and said so as a permanent, configuration-shaped failure. |
+| Server termination during verification | The recorded server was sent `SIGTERM` mid-verification; the next read reported `transport_unreachable`, readiness reported `failed` at 2 270 ms, and the lifecycle then confirmed the server stopped. |
+| Successful shutdown after readiness failure | Every failing run above ended with *the server … is confirmed stopped*, leaving session state, the data directory, the configuration and the container untouched. |
+| Mandatory policies in force | The built-in `opencode` provider was absent from every resolved provider list; `GET /api/mcp` and `GET /api/integration` were empty in every run. |
+| Configuration isolation in force | No configuration source inside `/workspaces/repository` was loaded in any Factory-started server; the same runtime loaded two of them when the flag was off. |
+| No credential disclosure | The canary resolved into `/api/provider`, `/api/model` and `/api/model/default` bodies. It appeared **0** times in the command's output, in **no** process command line in the container, and in **no** host `docker` argument list — while the server process's own `/proc/<pid>/environ` held it, which is where it is supposed to be. |
+| No paid model call | Every request readiness makes is a `GET` on one of the thirteen read-only routes; no session was created and no prompt was submitted. |
+
+Rejection of a missing model or a missing agent is exercised by fault injection
+in the suite and **could not be reproduced against the real runtime**, which is
+itself a result: the configuration validator refuses, on the host, the two
+documents the study found make v2.7.0 silently drop a provider or an agent (an
+unsupported model capability key, an unsupported agent permission action), and
+every other divergence the real runtime simply resolved.
+
+### Remaining limitations
+
+- **Resolution is not authentication.** Stated above, and the single most
+  important limitation in this chapter. No live provider has ever been called.
+- **A declared model always resolves.** The runtime does not check a configured
+  model against the provider, so readiness cannot establish that a model
+  exists, is spelled correctly, or will accept a request.
+- **The small model selection is verified indirectly.** No native route reports
+  the resolved small model, so what is established is that the configured one
+  is among the models the runtime resolved — not that the runtime has selected
+  it for its own title generation.
+- **A provider resolves its whole catalogue.** Declaring `deepseek` resolved
+  `deepseek-flash` and `deepseek-v4-pro` alongside the two configured models.
+  The Factory's configuration selects models for its agents; it does not
+  restrict the set the runtime has.
+- **Mandatory policies are verified by effect, not by presence.** There is no
+  route that reports the effective policy list. A policy that is in force and a
+  policy whose consequence happens not to be visible are indistinguishable from
+  outside.
+- **An integration counts as enabled only if it says so.** `connected` or
+  `enabled` true; an entry that reports neither is read as not live, and that
+  distinction rests on fields whose presence is not guaranteed — no real
+  runtime in these experiments reported a single integration either way.
+- **`AGENTS.md` is unobservable**, as above.
+- **Built-in agents are not restricted.** The runtime's own `build` agent
+  resolves with `{"action":"*","resource":"*","effect":"allow"}` in its
+  permissions. The system `policies` outrank agent permissions — the study
+  established that — so the mandatory tool denials still apply, but readiness
+  does not assert anything about agents the Factory did not configure.
+- **The confirmation poll costs a second.** A genuine configuration mismatch is
+  reported one poll later than it is first seen, deliberately.
+- **`linux/amd64` remains unexercised**, here as in every preceding chapter.
+- **Nothing is submitted.** Engineering invocation, sessions, prompts, event
+  collection and economic accounting remain later milestones'.
 
 ## Developing the Factory itself
 

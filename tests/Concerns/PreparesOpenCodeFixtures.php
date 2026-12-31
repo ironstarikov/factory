@@ -551,13 +551,22 @@ trait PreparesOpenCodeFixtures
             return Process::result(output: "probe=unavailable\n", errorOutput: '', exitCode: 1);
         }
 
+        // A server this lifecycle launched is a running OpenCode process, and
+        // the real probe sees it. Answering otherwise let a component call
+        // runtime verification while the Factory's own server was running and
+        // pass in the suite, which a real container refused outright.
+        $launched = array_filter(
+            $this->fakeContainer['processes'],
+            fn (array $facts) => ($facts['variable'] ?? '') === 'FACTORY_OPENCODE_SERVER',
+        );
+
         return Process::result(implode("\n", [
             'probe=ok',
             'hidden=no',
             'seen=4',
             'unreadable=0',
             'self=yes',
-            'running='.($this->fakeContainer['service'] ? 'yes' : 'no'),
+            'running='.($this->fakeContainer['service'] || $launched !== [] ? 'yes' : 'no'),
         ])."\n");
     }
 
@@ -939,15 +948,37 @@ trait PreparesOpenCodeFixtures
         $facts = $this->processListeningOn($port);
 
         // A route this test scripted explicitly wins over everything else.
-        $scripted = $this->fakeContainer['responses'][$method.' '.$path]
-            ?? $this->fakeContainer['responses'][$path]
-            ?? null;
+        $key = array_key_exists($method.' '.$path, $this->fakeContainer['responses'])
+            ? $method.' '.$path
+            : $path;
+
+        $scripted = $this->fakeContainer['responses'][$key] ?? null;
 
         if ($scripted !== null) {
-            return $this->nativeClientResult(
-                (int) ($scripted['status'] ?? 200),
-                (string) ($scripted['body'] ?? ''),
-            );
+            // A list is a sequence of answers, consumed one per call and its
+            // last entry repeating from then on. Readiness is a *polling*
+            // question — the study measured the provider list changing between
+            // one poll and the next — so a fixture that could only answer the
+            // same thing every time could not express the thing readiness
+            // exists to handle.
+            if (array_is_list($scripted)) {
+                $this->fakeContainer['responses'][$key] = count($scripted) > 1
+                    ? array_slice($scripted, 1)
+                    : $scripted;
+
+                $scripted = $scripted[0];
+            }
+
+            // A scripted refusal is what the native client prints when nothing
+            // is listening any more: the server was terminated between one
+            // poll and the next, which a status code cannot express because
+            // there is no status.
+            return ($scripted['refused'] ?? false) === true
+                ? $this->nativeClientRefused()
+                : $this->nativeClientResult(
+                    (int) ($scripted['status'] ?? 200),
+                    (string) ($scripted['body'] ?? ''),
+                );
         }
 
         if ($facts === null || $facts['zombie']) {
@@ -1213,6 +1244,190 @@ trait PreparesOpenCodeFixtures
         data_set($document, $key, $value);
 
         return $document;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | A resolved runtime
+    |--------------------------------------------------------------------------
+    |
+    | What a running OpenCode server answers once it has finished resolving the
+    | Factory's configuration: the native routes readiness reads, answered in
+    | the shapes the feasibility study measured the real 2.7.0 runtime
+    | answering in.
+    |
+    | Two of them deliberately carry a resolved API key — the study found one
+    | in "GET /api/provider" and in "GET /api/model/default" — because the only
+    | way to assert that readiness never discloses a credential is to hand it
+    | one and then prove it did not.
+    |
+    */
+
+    /** The resolved credential the fixture's configuration routes hand back. */
+    public const RESOLVED_KEY = 'sim-canary-DEEPSEEK-0001';
+
+    /**
+     * The native answers of a runtime that has fully resolved one document.
+     *
+     * Built from the approved configuration rather than written out by hand,
+     * so a fixture cannot drift from the document the Factory actually ships,
+     * and shaped the way the **real 2.7.0 runtime** was measured answering:
+     *
+     * - every route but `/api/config` wraps its answer in
+     *   `{"location":{"directory":…},"data":…}`, and `/api/config` answers a
+     *   bare list;
+     * - a provider answer carries **no models** and reports enablement as
+     *   `"activation":"enabled"`;
+     * - models come only from `GET /api/model`, each naming its own
+     *   `providerID`, and the runtime resolves its provider's whole catalogue
+     *   rather than only the configured models;
+     * - `/api/agent` lists the runtime's own built-in agents alongside the
+     *   configured ones;
+     * - a command carries a `name` and no `id`;
+     * - a configuration source carries its whole document in `info`.
+     *
+     * Each entry is a scripted response for "responses"; a test overrides the
+     * one route whose answer it is about.
+     *
+     * @param  array<string, mixed>  $overrides  Route => scripted answer, replacing or adding one.
+     * @return array<string, array<string, mixed>|array<int, array<string, mixed>>>
+     */
+    protected function resolvedRuntime(?array $document = null, array $overrides = []): array
+    {
+        $document ??= $this->baselineConfiguration();
+
+        $providers = [];
+        $models = [];
+
+        foreach ((array) ($document['providers'] ?? []) as $id => $provider) {
+            $providers[] = $this->resolvedProvider((string) $id, (array) $provider);
+
+            foreach ($this->resolvedModels((string) $id, (array) $provider) as $model) {
+                $models[$model['providerID'].'/'.$model['id']] = $model;
+            }
+        }
+
+        $agents = [];
+
+        // The runtime's own, which every real answer carries and which
+        // readiness must not mistake for something unapproved.
+        foreach (['build' => 'primary', 'general' => 'subagent'] as $id => $mode) {
+            $agents[$id] = ['id' => $id, 'name' => $id, 'mode' => $mode];
+        }
+
+        foreach ((array) ($document['agent'] ?? []) as $id => $agent) {
+            $agents[(string) $id] = [
+                'id' => (string) $id,
+                'name' => (string) $id,
+                'mode' => (string) ($agent['mode'] ?? 'primary'),
+                'model' => $this->resolvedModelReference(
+                    (string) ($agent['model'] ?? ($document['model'] ?? '')),
+                ),
+            ];
+        }
+
+        $routes = [
+            '/api/provider' => $this->answer($providers),
+            '/api/model' => $this->answer(array_values($models)),
+            '/api/model/default' => $this->answer(
+                $models[self::reference((string) ($document['model'] ?? ''))] ?? null,
+            ),
+            '/api/agent' => $this->answer(array_values($agents)),
+            // A bare list, with the loaded document in "info" — including a
+            // nested "path" that nothing may read as a configuration source.
+            '/api/config' => ['status' => 200, 'body' => (string) json_encode([[
+                'type' => 'document',
+                'path' => '/etc/opencode/opencode.json',
+                'info' => ['policies' => $document['policies'] ?? [], 'nested' => ['path' => '/workspaces/repository/not-a-source.json']],
+            ]])],
+            '/api/mcp' => $this->answer([]),
+            '/api/integration' => $this->answer([]),
+            '/api/skill' => $this->answer([]),
+            '/api/command' => $this->answer([]),
+        ];
+
+        foreach ($agents as $id => $agent) {
+            $routes['/api/agent/'.$id] = $this->answer($agent);
+        }
+
+        return array_replace($routes, $overrides);
+    }
+
+    /**
+     * One provider as a running runtime reports it, resolved API key included.
+     *
+     * @param  array<string, mixed>  $provider
+     * @return array<string, mixed>
+     */
+    protected function resolvedProvider(string $id, array $provider): array
+    {
+        return [
+            'id' => $id,
+            'integrationID' => $id,
+            'name' => (string) ($provider['name'] ?? $id),
+            'activation' => 'enabled',
+            'package' => (string) ($provider['package'] ?? ''),
+            'settings' => [
+                'baseURL' => (string) ($provider['settings']['baseURL'] ?? ''),
+                // Resolved, exactly as the real runtime answers it.
+                'apiKey' => self::RESOLVED_KEY,
+            ],
+        ];
+    }
+
+    /**
+     * One provider's models as a running runtime reports them.
+     *
+     * @param  array<string, mixed>  $provider
+     * @return array<int, array<string, mixed>>
+     */
+    protected function resolvedModels(string $id, array $provider): array
+    {
+        $models = [];
+
+        foreach ((array) ($provider['models'] ?? []) as $model => $definition) {
+            $models[] = [
+                'id' => (string) $model,
+                'modelID' => (string) $model,
+                'providerID' => $id,
+                'name' => (string) ($definition['name'] ?? $model),
+                'variants' => array_values(array_map(
+                    fn (array $variant) => ['id' => (string) ($variant['id'] ?? '')],
+                    (array) ($definition['variants'] ?? []),
+                )),
+                'settings' => [
+                    'baseURL' => (string) ($provider['settings']['baseURL'] ?? ''),
+                    'apiKey' => self::RESOLVED_KEY,
+                ],
+                'status' => 'active',
+                'enabled' => true,
+            ];
+        }
+
+        return $models;
+    }
+
+    /** One scripted 2xx answer, in the envelope the real routes use. */
+    protected function answer(mixed $data, int $status = 200): array
+    {
+        return ['status' => $status, 'body' => (string) json_encode([
+            'location' => ['directory' => '/workspaces/repository'],
+            'data' => $data,
+        ])];
+    }
+
+    /** One native model object, as an agent or the default-model route reports it. */
+    private function resolvedModelReference(string $reference): array
+    {
+        [$provider, $model] = array_pad(explode('/', self::reference($reference), 2), 2, '');
+
+        return ['providerID' => $provider, 'id' => $model];
+    }
+
+    /** One model reference without its variant suffix. */
+    private static function reference(string $reference): string
+    {
+        return explode('#', $reference, 2)[0];
     }
 
     private function openCodeTemporaryDirectory(): string
