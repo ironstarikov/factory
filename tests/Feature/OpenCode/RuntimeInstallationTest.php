@@ -748,6 +748,98 @@ class RuntimeInstallationTest extends TestCase
         }
     }
 
+    public function test_an_unreadable_process_entry_cannot_establish_that_no_runtime_is_running(): void
+    {
+        // The probe enumerated the table but could not read part of it. An
+        // unreadable entry is not an absent runtime.
+        $this->fakeContainer(['serviceProbe' => Process::result(
+            "probe=ok\nhidden=no\nseen=7\nunreadable=2\nself=yes\nrunning=no\n"
+        )]);
+
+        try {
+            $this->installation()->install($this->prepared);
+            $this->fail('An unreadable process table must not be reported as confirmed absence.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('runtime_state_unknown', $e->type);
+            $this->assertStringContainsString('2 of the 7 process entries', $e->getMessage());
+        }
+    }
+
+    public function test_a_process_table_that_hides_other_users_cannot_establish_that_no_runtime_is_running(): void
+    {
+        // Under hidepid, a runtime started by another user is not listed at
+        // all, so there is not even an unreadable entry to count.
+        $this->fakeContainer(['serviceProbe' => Process::result(
+            "probe=ok\nhidden=yes\nseen=3\nunreadable=0\nself=yes\nrunning=no\n"
+        )]);
+
+        try {
+            $this->installation()->install($this->prepared);
+            $this->fail('A process table that hides other users must not be reported as confirmed absence.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('runtime_state_unknown', $e->type);
+            $this->assertStringContainsString('does not list the processes of other users', $e->getMessage());
+        }
+    }
+
+    public function test_a_probe_that_cannot_see_its_own_process_establishes_nothing(): void
+    {
+        $this->fakeContainer(['serviceProbe' => Process::result(
+            "probe=ok\nhidden=no\nseen=3\nunreadable=0\nself=no\nrunning=no\n"
+        )]);
+
+        try {
+            $this->installation()->install($this->prepared);
+            $this->fail('A probe that cannot see itself must not be reported as confirmed absence.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('runtime_state_unknown', $e->type);
+            $this->assertStringContainsString('its own process', $e->getMessage());
+        }
+    }
+
+    public function test_a_probe_that_does_not_say_how_much_it_read_establishes_nothing(): void
+    {
+        // The answer the probe used to give, before it reported coverage.
+        $this->fakeContainer(['serviceProbe' => Process::result("probe=ok\nrunning=no\n")]);
+
+        try {
+            $this->installation()->install($this->prepared);
+            $this->fail('A probe that reports no coverage must not be reported as confirmed absence.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('runtime_state_unknown', $e->type);
+        }
+    }
+
+    public function test_a_sighting_is_reported_as_a_stray_service_even_when_part_of_the_table_was_unreadable(): void
+    {
+        // Finding a runtime is never uncertain: what the probe could not read
+        // cannot unfind what it did.
+        $this->fakeContainer(['serviceProbe' => Process::result(
+            "probe=ok\nhidden=yes\nseen=7\nunreadable=2\nself=no\nrunning=yes\n"
+        )]);
+
+        try {
+            $this->installation()->install($this->prepared);
+            $this->fail('A stray service must be reported.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('stray_service', $e->type);
+        }
+    }
+
+    public function test_an_ordinary_process_termination_race_is_not_uncertainty(): void
+    {
+        // Processes that exited between the listing and the read leave no
+        // entry behind; only entries that are still there and still unreadable
+        // are counted, so an ordinary race does not fail an installation.
+        $this->fakeContainer(['serviceProbe' => Process::result(
+            "probe=ok\nhidden=no\nseen=5\nunreadable=0\nself=yes\nrunning=no\n"
+        )]);
+
+        $runtime = $this->installation()->install($this->prepared);
+
+        $this->assertContains('no OpenCode service is left running in the container', $runtime->verified);
+    }
+
     /*
     |--------------------------------------------------------------------------
     | Artifact provenance

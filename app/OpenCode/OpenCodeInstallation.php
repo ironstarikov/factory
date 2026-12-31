@@ -511,6 +511,28 @@ class OpenCodeInstallation
      * configuration change lands on a live runtime, so each of those is its
      * own reported failure rather than a silent pass.
      *
+     * The probe therefore has to say how much of the process table it actually
+     * read, not only what it found there. Its first version skipped every
+     * entry whose "cmdline" it could not read and then reported "running=no",
+     * so a process table the development user cannot see would have been
+     * reported as confirmed absence. Three things are measured instead:
+     *
+     * - **Entries it could not read.** Distinguished from the ordinary race in
+     *   which a process exits between the directory listing and the read: that
+     *   leaves no directory behind and is not counted, while an entry that is
+     *   still there and still unreadable is.
+     * - **Whether it can see itself.** The probe's own shell is a process in
+     *   that table. If its own entry is not among the ones enumerated, the
+     *   enumeration is not describing this container's processes and nothing
+     *   it reports means anything.
+     * - **Whether "/proc" hides other users' processes.** Under hidepid, a
+     *   runtime started by another user is not merely unreadable, it is not
+     *   listed at all — so there is nothing to count, and the only honest
+     *   answer is that absence could not be established from in here.
+     *
+     * None of this stops or owns a running server; it establishes whether one
+     * is there. Ownership and termination belong to the server lifecycle.
+     *
      * Read out of "/proc" rather than with pgrep, which plenty of slim images
      * do not have, and matched on argv[0] alone so that the probe cannot match
      * itself.
@@ -522,13 +544,36 @@ class OpenCodeInstallation
     {
         $result = $this->asDevelopmentUser($prepared, ['sh', '-c', <<<'SH'
             if [ ! -d /proc/1 ]; then echo 'probe=unavailable'; exit 1; fi
+            hidden=unknown
+            if [ -r /proc/self/mounts ]; then
+                hidden=no
+                while read -r source target fstype options rest; do
+                    [ "$target" = /proc ] && [ "$fstype" = proc ] || continue
+                    case ",$options," in
+                        *,hidepid=0,*|*,hidepid=off,*) ;;
+                        *,hidepid=*) hidden=yes ;;
+                    esac
+                done < /proc/self/mounts
+            fi
             found=no
+            seen=0
+            unreadable=0
+            self=no
             for d in /proc/[0-9]*; do
-                [ -r "$d/cmdline" ] || continue
+                # A directory that is gone is a process that exited between the
+                # listing and the read, which is ordinary and says nothing.
+                [ -d "$d" ] || continue
+                seen=$((seen + 1))
+                [ "$d" = "/proc/$$" ] && self=yes
+                if [ ! -r "$d/cmdline" ]; then
+                    unreadable=$((unreadable + 1))
+                    continue
+                fi
                 argv0=$(head -c 4096 "$d/cmdline" 2>/dev/null | tr '\0' '\n' | head -n 1)
                 case "$argv0" in */opencode|opencode) found=yes ;; esac
             done
-            printf 'probe=ok\nrunning=%s\n' "$found"
+            printf 'probe=ok\nhidden=%s\nseen=%s\nunreadable=%s\nself=%s\nrunning=%s\n' \
+                "$hidden" "$seen" "$unreadable" "$self" "$found"
             SH]);
 
         if ($result->failed()) {
@@ -543,12 +588,59 @@ class OpenCodeInstallation
 
         $running = $facts['running'] ?? '';
 
+        // A positive sighting is reported as what it is whatever else the
+        // probe could not read: finding a runtime is never uncertain.
         if ($running === 'yes') {
             throw OpenCodeException::strayService();
         }
 
         if ($running !== 'no') {
             throw OpenCodeException::runtimeStateUnknown('the process probe answered with something else');
+        }
+
+        self::requireCompleteProcessTable($facts);
+    }
+
+    /**
+     * Fail unless the probe actually enumerated the container's processes.
+     *
+     * Everything here turns "the probe found nothing" into "there is nothing",
+     * and each of these says that step cannot be taken.
+     *
+     * @param  array<string, string>  $facts
+     *
+     * @throws OpenCodeException
+     */
+    private static function requireCompleteProcessTable(array $facts): void
+    {
+        if (($facts['self'] ?? '') !== 'yes') {
+            throw OpenCodeException::runtimeStateUnknown(
+                'the process probe did not find its own process in the table it enumerated, so what it enumerated is '
+                    .'not this container\'s processes'
+            );
+        }
+
+        if (($facts['hidden'] ?? '') !== 'no') {
+            throw OpenCodeException::runtimeStateUnknown(
+                '"/proc" in this container does not list the processes of other users, so a runtime started by '
+                    .'another user would not appear in the probe at all'
+            );
+        }
+
+        $seen = $facts['seen'] ?? '';
+        $unreadable = $facts['unreadable'] ?? '';
+
+        if (preg_match('/^\d+$/', $seen) !== 1 || preg_match('/^\d+$/', $unreadable) !== 1) {
+            throw OpenCodeException::runtimeStateUnknown('the process probe did not report how much of the process table it read');
+        }
+
+        if ((int) $unreadable > 0) {
+            throw OpenCodeException::runtimeStateUnknown(sprintf(
+                '%d of the %d process entries in the container could not be read, and an unreadable entry is not an '
+                    .'absent runtime',
+                (int) $unreadable,
+                (int) $seen,
+            ));
         }
     }
 

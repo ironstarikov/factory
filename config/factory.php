@@ -330,14 +330,17 @@ return [
         | — as "providers.<id>.env" and "{env:NAME}" — to the host variable its
         | value is read from. Both default to the same name, which is the
         | ordinary case; they are separable so an operator whose secret store
-        | uses different names does not have to rename anything.
+        | uses different names renames within this namespace.
         |
         | Adding a provider is one native configuration block plus one line
         | here. No PHP changes, no provider adapter, no registry.
         |
-        | Every name must begin with FACTORY_ENGINEERING_, which is what keeps a
+        | Both halves must begin with FACTORY_ENGINEERING_ — the credential name
+        | and the host variable it is read from — which is what keeps a
         | credential mapping from ever naming PATH, HOME, a Docker setting, an
         | OPENCODE_* configuration variable or another Factory secret.
+        | Constraining only the name would still have allowed
+        | FACTORY_ENGINEERING_DEEPSEEK_API_KEY => APP_KEY.
         |
         | A missing value is not a configuration error: a provider nobody has
         | selected needs no key. It becomes an error when an invocation

@@ -14,9 +14,9 @@ namespace App\OpenCode;
  * configuration and one credential mapping, and no PHP changes at all.
  *
  * What is validated here is deliberately *mechanical*: that the document is
- * structurally a v2 configuration, that the Factory's mandatory policies are
- * present and actually resolve to deny, that every provider and model a
- * reference names exists, that every credential it refers to is a permitted
+ * structurally a v2 configuration, that each of the Factory's mandatory
+ * actions is denied for every resource by an explicit broad rule that nothing
+ * after it undermines, that every provider and model a reference names exists, that every credential it refers to is a permitted
  * engineering credential name, and that no literal secret is in it. That is
  * not the same as the resolved effective runtime configuration, which only a
  * running server can report; establishing *that* belongs to the server
@@ -47,9 +47,6 @@ final readonly class NativeConfiguration
         'shell:git remote add origin https://example.invalid/x.git',
         'shell:gh pr create --title x --body y',
     ];
-
-    /** A resource no administrator would ever approve, used to probe deny-by-default. */
-    private const UNAPPROVED_PROBE = 'factory-unapproved-probe';
 
     /**
      * The model capability keys v2.7.0 accepts.
@@ -138,8 +135,8 @@ final readonly class NativeConfiguration
                 count($agents), count($agents) === 1 ? '' : 's', implode(', ', array_keys($agents))),
             sprintf('the default model [%s] and small model [%s] resolve to approved providers',
                 (string) $document['model'], (string) $document['small_model']),
-            sprintf('%d mandatory system policies deny unapproved providers, MCP servers, plugins, integrations, '
-                .'external directories and remote publishing', $policies->count()),
+            sprintf('%d system policies deny providers, MCP servers, plugins and integrations for every resource '
+                .'before any exception, and deny external directories and remote publishing', $policies->count()),
             'every credential reference names a permitted engineering credential, and no literal credential is present',
             'no agent permission ordering resolves a mandatory restriction to "allow"',
         ]);
@@ -278,11 +275,7 @@ final readonly class NativeConfiguration
     private static function requireMandatoryPolicies(PolicyRules $policies, array $providers): void
     {
         foreach (self::DENIED_BY_DEFAULT as $action) {
-            if (! $policies->denies($action, self::UNAPPROVED_PROBE)) {
-                throw OpenCodeException::missingMandatoryPolicy(sprintf(
-                    '"%s" does not resolve to "deny" for an unapproved resource', $action,
-                ));
-            }
+            self::requireDenyByDefault($policies, $action);
         }
 
         foreach (self::DENIED_TOOL_USE as $resource) {
@@ -308,6 +301,93 @@ final readonly class NativeConfiguration
                 throw OpenCodeException::unapprovedProvider((string) $id);
             }
         }
+    }
+
+    /**
+     * Require one action to be denied by default, by an explicit broad rule.
+     *
+     * The earlier implementation asked the evaluator what one synthetic
+     * resource name resolved to. That is not the same question: denying
+     * "factory-unapproved-probe" is satisfied by a rule that denies exactly
+     * that string, and says nothing about the next resource an administrator
+     * did not think of. Deny-by-default is a property of the rule *list*, so
+     * it is the list that is checked.
+     *
+     * What is required is the shape the shipped baseline already uses: one
+     * rule denying the action for every resource ("resource": "*"), and after
+     * it only deliberate exceptions that each name a single resource exactly.
+     * A later rule that is broad again lifts the default for everything, and a
+     * later wildcard allow lifts it for a family of resources nobody
+     * enumerated — last-match-wins means both silently win, so both are
+     * refused. Narrower *denies* after the default are left alone: they can
+     * only restrict further.
+     *
+     * This stays deliberately mechanical. It is not an implementation of
+     * OpenCode's policy engine, and native OpenCode remains authoritative over
+     * what the running server actually enforces.
+     *
+     * @throws OpenCodeException
+     */
+    private static function requireDenyByDefault(PolicyRules $policies, string $action): void
+    {
+        $denied = false;
+
+        foreach ($policies->all() as $rule) {
+            if (! PolicyRules::matches($rule['action'], $action)) {
+                continue;
+            }
+
+            $broad = self::coversEveryResource($rule['resource']);
+
+            if ($broad && $rule['effect'] === 'deny') {
+                $denied = true;
+
+                continue;
+            }
+
+            if (! $denied || $rule['effect'] === 'deny') {
+                continue;
+            }
+
+            if ($broad) {
+                throw OpenCodeException::missingMandatoryPolicy(sprintf(
+                    'the rule {"action": "%s", "resource": "%s", "effect": "%s"} follows the deny-by-default rule for '
+                        .'"%s" and lifts it for every resource',
+                    $rule['action'], $rule['resource'], $rule['effect'], $action,
+                ));
+            }
+
+            if (self::isWildcard($rule['resource'])) {
+                throw OpenCodeException::missingMandatoryPolicy(sprintf(
+                    'the rule {"action": "%s", "resource": "%s", "effect": "%s"} lifts the deny-by-default rule for '
+                        .'"%s" across a family of resources; an exception to a mandatory restriction must name one '
+                        .'resource exactly',
+                    $rule['action'], $rule['resource'], $rule['effect'], $action,
+                ));
+            }
+        }
+
+        if (! $denied) {
+            throw OpenCodeException::missingMandatoryPolicy(sprintf(
+                'no rule denies "%s" for every resource. A deny-by-default policy is written as {"action": "%s", '
+                    .'"resource": "*", "effect": "deny"}, followed by one exact-resource exception per approved '
+                    .'resource; denying a particular unapproved name instead establishes nothing about the next one',
+                $action,
+                $action,
+            ));
+        }
+    }
+
+    /** Whether one resource pattern matches every resource there could be. */
+    private static function coversEveryResource(string $pattern): bool
+    {
+        return preg_match('/^\*+$/', $pattern) === 1;
+    }
+
+    /** Whether one resource pattern names a family rather than one resource. */
+    private static function isWildcard(string $pattern): bool
+    {
+        return strpbrk($pattern, '*?') !== false;
     }
 
     /**

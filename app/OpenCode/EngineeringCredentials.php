@@ -37,6 +37,27 @@ final readonly class EngineeringCredentials
     /**
      * Resolve the credentials one invocation needs.
      *
+     * An explicit approved provider set is a *check*, not a filter. It used to
+     * be intersected with the reachable set, which quietly produced an
+     * apparently complete credential selection that was missing a provider the
+     * native configuration requires — the primary agent's own model, a
+     * reachable subagent's, the default model or the small model OpenCode uses
+     * internally for title generation. The resulting invocation would have
+     * started and then failed somewhere inside a model call, which is exactly
+     * the failure this class exists to move earlier. So a selection that
+     * excludes a required provider is refused here instead, and the resolved
+     * set is always what the configuration requires.
+     *
+     * The selected agent is checked against the declared primary agents for
+     * the same reason: an unknown identifier silently resolved to "the default
+     * model and every declared subagent", which is not the invocation anybody
+     * asked for.
+     *
+     * Reachability itself stays the deliberately conservative superset
+     * described on providersReachableFrom(); there is no dependency graph
+     * here. Which providers a running server *actually* resolves is a separate
+     * claim, and establishing it belongs to the server lifecycle.
+     *
      * @param  array<string, string>  $mappings  Credential name => host variable name.
      * @param  string|null  $agent  The selected primary agent, or null for every declared agent.
      * @param  array<int, string>|null  $approved  An explicit administrator-approved provider set, when one is given.
@@ -49,6 +70,10 @@ final readonly class EngineeringCredentials
         ?string $agent = null,
         ?array $approved = null,
     ): self {
+        if ($agent !== null && ! in_array($agent, $configuration->agentIdsInMode('primary'), true)) {
+            throw OpenCodeException::unknownPrimaryAgent($agent, $configuration->agentIdsInMode('primary'));
+        }
+
         $reachable = $configuration->providersReachableFrom($agent);
 
         if ($approved !== null) {
@@ -58,7 +83,11 @@ final readonly class EngineeringCredentials
                 }
             }
 
-            $reachable = array_values(array_intersect($reachable, $approved));
+            $excluded = array_values(array_diff($reachable, array_map(strval(...), $approved)));
+
+            if ($excluded !== []) {
+                throw OpenCodeException::inconsistentProviderSelection($excluded, $agent);
+            }
         }
 
         $names = [];

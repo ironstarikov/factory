@@ -140,15 +140,121 @@ class EngineeringCredentialsTest extends TestCase
         $this->assertTrue($credentials->complete());
     }
 
-    public function test_an_explicit_approved_provider_set_narrows_the_selection(): void
+    public function test_an_explicit_approved_provider_set_confirms_the_required_one(): void
     {
-        $this->approveConfiguration($this->multiProviderConfiguration());
         $this->supply('FACTORY_ENGINEERING_DEEPSEEK_API_KEY', self::CANARY);
 
         $credentials = $this->configuration()->credentialsFor('factory-primary', ['deepseek']);
 
         $this->assertSame(['deepseek'], $credentials->providers);
         $this->assertTrue($credentials->complete());
+    }
+
+    public function test_an_approved_provider_set_may_be_wider_than_the_invocation_needs(): void
+    {
+        // Approving more than one invocation reaches is an administrator's
+        // business; what is resolved is still only what it reaches. Here the
+        // primary agent and its subagents all run on deepseek, and openai is
+        // only OpenCode's internal small model.
+        $document = $this->multiProviderConfiguration();
+        $document['agent']['factory-reviewer']['model'] = 'deepseek/deepseek-chat';
+
+        $this->approveConfiguration($document);
+
+        $this->supply('FACTORY_ENGINEERING_DEEPSEEK_API_KEY', self::CANARY);
+        $this->supply('FACTORY_ENGINEERING_ANTHROPIC_API_KEY', 'synthetic-canary-anthropic');
+        $this->supply('FACTORY_ENGINEERING_OPENAI_API_KEY', 'synthetic-canary-openai');
+
+        // Every declared provider, where this invocation reaches three of them.
+        $credentials = $this->configuration()->credentialsFor(
+            'factory-primary',
+            ['deepseek', 'anthropic', 'openai'],
+        );
+
+        $this->assertEqualsCanonicalizing(['deepseek', 'openai'], $credentials->providers);
+        $this->assertNotContains('anthropic', $credentials->providers);
+        $this->assertTrue($credentials->complete());
+    }
+
+    public function test_an_approved_provider_set_excluding_a_required_provider_is_refused(): void
+    {
+        // The selection used to be intersected with what the configuration
+        // requires, which reported an apparently complete set of credentials
+        // for an invocation that cannot run: anthropic is a reachable
+        // subagent's provider and openai is the small model OpenCode uses
+        // internally, and neither is optional.
+        $this->approveConfiguration($this->multiProviderConfiguration());
+        $this->supply('FACTORY_ENGINEERING_DEEPSEEK_API_KEY', self::CANARY);
+
+        try {
+            $this->configuration()->credentialsFor('factory-primary', ['deepseek']);
+            $this->fail('An inconsistent provider selection must be refused.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('inconsistent_provider_selection', $e->type);
+            $this->assertStringContainsString('anthropic', $e->getMessage());
+            $this->assertStringContainsString('openai', $e->getMessage());
+        }
+    }
+
+    public function test_an_approved_provider_set_excluding_the_internal_small_model_provider_is_refused(): void
+    {
+        $document = $this->multiProviderConfiguration();
+
+        // The primary agent and every subagent run on deepseek; only
+        // OpenCode's own title generation needs openai.
+        $document['agent']['factory-reviewer']['model'] = 'deepseek/deepseek-chat';
+
+        $this->approveConfiguration($document);
+        $this->supply('FACTORY_ENGINEERING_DEEPSEEK_API_KEY', self::CANARY);
+
+        try {
+            $this->configuration()->credentialsFor('factory-primary', ['deepseek']);
+            $this->fail('A selection excluding the internal small model provider must be refused.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('inconsistent_provider_selection', $e->type);
+            $this->assertStringContainsString('openai', $e->getMessage());
+        }
+    }
+
+    public function test_an_inconsistent_selection_fails_before_any_container_command(): void
+    {
+        $this->approveConfiguration($this->multiProviderConfiguration());
+        $this->supply('FACTORY_ENGINEERING_DEEPSEEK_API_KEY', self::CANARY);
+
+        try {
+            $this->configuration()->environmentFor('factory-primary', ['deepseek']);
+        } catch (OpenCodeException $e) {
+            $this->assertSame('inconsistent_provider_selection', $e->type);
+            $this->assertSame([], $this->containerCommands);
+
+            return;
+        }
+
+        $this->fail('An environment was constructed from an inconsistent provider selection.');
+    }
+
+    public function test_an_unknown_primary_agent_is_refused(): void
+    {
+        try {
+            $this->configuration()->credentialsFor('factory-impostor');
+            $this->fail('An unknown primary agent must be refused.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('unknown_primary_agent', $e->type);
+            $this->assertStringContainsString('factory-primary', $e->getMessage());
+        }
+    }
+
+    public function test_a_subagent_may_not_be_selected_as_the_primary_agent(): void
+    {
+        // It is declared, and it is still not something an invocation runs as.
+        $this->assertContains('factory-explorer', $this->configuration()->approved()->agentIds());
+
+        try {
+            $this->configuration()->credentialsFor('factory-explorer');
+            $this->fail('A subagent must not be selected as the primary agent.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('unknown_primary_agent', $e->type);
+        }
     }
 
     public function test_an_approved_provider_set_naming_an_undeclared_provider_is_refused(): void

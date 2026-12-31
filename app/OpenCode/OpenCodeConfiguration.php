@@ -205,11 +205,24 @@ class OpenCodeConfiguration
      * The administrator-controlled engineering credential mappings, validated.
      *
      * Credential name inside the container => host variable its value is read
-     * from. The prefix requirement is the whole of the safety argument: a name
-     * that must begin with FACTORY_ENGINEERING_ cannot be PATH, HOME, an XDG
-     * path, a Docker setting, an OPENCODE_* control variable, the application
-     * key, the intake token, a database credential or one of the dev container
-     * tooling's permanently prohibited names.
+     * from. The prefix requirement is the whole of the safety argument, and it
+     * applies to *both* halves: a name that must begin with
+     * FACTORY_ENGINEERING_ cannot be PATH, HOME, an XDG path, a Docker
+     * setting, an OPENCODE_* control variable, the application key, the intake
+     * token, a database credential or one of the dev container tooling's
+     * permanently prohibited names.
+     *
+     * Requiring it of the *source* as well is what makes that an isolation
+     * boundary rather than a naming convention. A mapping is two names, and
+     * constraining only the destination left the host side open: a mapping of
+     * FACTORY_ENGINEERING_DEEPSEEK_API_KEY => APP_KEY would have forwarded this
+     * Factory's own application key into an engineering runtime under a name
+     * that looks like a provider credential. Engineering secrets live in their
+     * own namespace on the host too, so an operator whose secret store uses
+     * different names renames within FACTORY_ENGINEERING_* and nothing else is
+     * reachable from here. The dev container tooling's own prohibited-name
+     * list is unchanged and still removes those names from every subprocess
+     * environment; this keeps a mapping from ever having to be caught by it.
      *
      * @return array<string, string>
      *
@@ -236,6 +249,12 @@ class OpenCodeConfiguration
 
             if (! is_string($source) || preg_match('/^[A-Z][A-Z0-9_]*$/', $source) !== 1) {
                 throw OpenCodeException::invalidCredentialMapping($name, 'it names no usable host variable to read from');
+            }
+
+            if (! str_starts_with($source, self::CREDENTIAL_PREFIX)) {
+                throw OpenCodeException::invalidCredentialMapping($name, sprintf(
+                    'it reads from the host variable [%s], which is not a dedicated engineering credential', $source,
+                ));
             }
 
             $mappings[$name] = $source;

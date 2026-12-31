@@ -3280,6 +3280,19 @@ That distinction is what stops a configuration change from landing on a live
 runtime, and it is why configuring a workspace refuses to proceed when the
 runtime's state cannot be confirmed.
 
+So the probe reports how much of the process table it actually read, not only
+what it found there. Three things make a "no" uncertain rather than confirmed:
+
+| Condition | Why absence cannot be claimed |
+| --- | --- |
+| A process entry that is still present and still unreadable | An unreadable entry is not an absent runtime. Entries whose directory has gone are the ordinary race in which a process exits between the listing and the read — those are not counted, and do not fail anything |
+| The probe cannot find its own process in what it enumerated | Then what it enumerated is not this container's processes, and nothing it reports means anything |
+| `/proc` is mounted with `hidepid` | Another user's runtime is not merely unreadable, it is not listed at all, so there is not even an entry to count |
+
+A *sighting* is never uncertain: `running=yes` is reported as a stray service
+whatever else the probe could not read. None of this stops or owns a running
+server — establishing whether one is there is a different thing from owning it.
+
 ### Installation identity and version pinning
 
 Each installation is recorded beside the workspace, outside the repository
@@ -3592,7 +3605,7 @@ Before a document is transferred anywhere, the Factory establishes
 | Models | `model` and `small_model` resolve to a declared provider and model, and any `#variant` the model declares |
 | Agents | Every agent has a supported mode, at least one is primary, and every agent model reference resolves |
 | Permissions | Every permission action is one the runtime accepts, and no agent's rule *ordering* resolves a Factory-mandated restriction to `allow` |
-| Policies | The mandatory deny-by-default policies are present **and actually resolve to deny** |
+| Policies | Each mandatory action is denied for **every** resource (`"resource": "*"`) by an explicit rule, followed only by exceptions that each name one resource exactly — a later broad rule, or a later wildcard allow, is refused |
 | Providers vs policies | Every declared provider is explicitly allowed; the built-in `opencode` provider is denied unless deliberately declared |
 | Integrations | Every declared MCP server and plugin has a policy allowing it |
 | Credentials | Every referenced variable is a permitted engineering credential name |
@@ -3855,10 +3868,16 @@ FACTORY_ENGINEERING_OPENAI_API_KEY
 
 These are examples, not a closed list: `factory.opencode.credentials` maps the
 variable name the *native configuration* refers to to the host variable its
-value is read from, and adding a mapping needs no code change. Every mapped name
-must begin with `FACTORY_ENGINEERING_`, which is what makes it impossible for a
-credential mapping to name `PATH`, `HOME`, an XDG path, a Docker setting, an
-`OPENCODE_*` control variable or another Factory secret.
+value is read from, and adding a mapping needs no code change. **Both halves of
+a mapping must begin with `FACTORY_ENGINEERING_`** — the credential name inside
+the container and the host variable its value is read from. That is what makes
+it impossible for a credential mapping to name `PATH`, `HOME`, an XDG path, a
+Docker setting, an `OPENCODE_*` control variable or another Factory secret:
+constraining only the destination would still have allowed
+`FACTORY_ENGINEERING_DEEPSEEK_API_KEY → APP_KEY`, forwarding this Factory's own
+application key under a name that looks like a provider credential. Renaming
+*within* the namespace is the supported case, for an operator whose secret store
+uses different names.
 
 The dev container tooling's permanent prohibition on forwarding `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`, `APP_KEY`, `GH_TOKEN`, the database credentials and the
@@ -3873,9 +3892,17 @@ declares the name, and `{env:NAME}` substitutes the value.
 Which credentials an invocation needs is resolved from the configuration itself:
 the selected primary agent's model, **every permitted subagent's model** —
 because a subagent may delegate to another — the default model, and the small
-model OpenCode uses internally. An explicit administrator-approved provider set
-can narrow it further. It is a simple, explicit superset, not a permission
-graph.
+model OpenCode uses internally. It is a simple, explicit superset, not a
+permission graph.
+
+An explicit administrator-approved provider set is a **check, not a filter**: a
+selection that excludes a provider the configuration requires is refused
+(`inconsistent_provider_selection`) rather than quietly intersected into an
+apparently complete set of credentials for an invocation that cannot run. A
+selected agent identifier is likewise checked against the configuration's
+declared *primary* agents (`unknown_primary_agent`); an unrecognised one is
+never fallen back from. Which providers a running server actually resolves is a
+separate claim, and the server lifecycle establishes it.
 
 - A provider nothing selects needs no credential, and a missing one for it is
   not an error.

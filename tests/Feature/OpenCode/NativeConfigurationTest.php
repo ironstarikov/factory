@@ -334,6 +334,105 @@ class NativeConfigurationTest extends TestCase
         $this->assertFailsWith('missing_mandatory_policy');
     }
 
+    public function test_denying_one_unapproved_resource_is_not_a_deny_by_default_policy(): void
+    {
+        // Denying a resource name nobody would ever approve says nothing about
+        // the next resource an administrator did not think of. The required
+        // restriction is a broad deny, and that is what is checked for.
+        $document = $this->baselineConfiguration();
+
+        $document['policies'] = array_values(array_map(
+            fn (array $rule) => in_array($rule['action'], NativeConfiguration::DENIED_BY_DEFAULT, true)
+                && $rule['resource'] === '*'
+                    ? ['action' => $rule['action'], 'resource' => 'factory-unapproved-probe', 'effect' => 'deny']
+                    : $rule,
+            $document['policies'],
+        ));
+
+        // The narrow deny satisfies the question the old implementation asked.
+        $this->approveConfiguration($document);
+        $this->assertTrue(PolicyRules::fromDocument($document)->denies('provider.use', 'factory-unapproved-probe'));
+
+        $this->assertFailsWith('missing_mandatory_policy');
+    }
+
+    public function test_a_deny_by_default_rule_is_required_for_every_mandatory_action(): void
+    {
+        foreach (NativeConfiguration::DENIED_BY_DEFAULT as $action) {
+            $document = $this->baselineConfiguration();
+
+            $document['policies'] = array_values(array_filter(
+                $document['policies'],
+                fn (array $rule) => ! ($rule['action'] === $action && $rule['resource'] === '*'),
+            ));
+
+            $this->approveConfiguration($document);
+
+            try {
+                $this->configuration()->approved();
+                $this->fail(sprintf('A configuration with no deny-by-default rule for "%s" must be refused.', $action));
+            } catch (OpenCodeException $e) {
+                $this->assertSame('missing_mandatory_policy', $e->type, $action);
+                $this->assertStringContainsString($action, $e->getMessage());
+            }
+        }
+    }
+
+    public function test_a_wildcard_exception_after_a_deny_by_default_rule_is_refused(): void
+    {
+        // Not broad enough to be caught as an allow-all, and broad enough to
+        // enable a family of providers nobody enumerated.
+        $document = $this->baselineConfiguration();
+        $document['policies'][] = ['action' => 'provider.use', 'resource' => 'deep*', 'effect' => 'allow'];
+
+        $this->approveConfiguration($document);
+
+        $this->assertFailsWith('missing_mandatory_policy');
+    }
+
+    public function test_a_broad_rule_in_any_other_effect_after_a_deny_by_default_rule_is_refused(): void
+    {
+        foreach (['allow', 'ask'] as $effect) {
+            $document = $this->baselineConfiguration();
+            $document['policies'][] = ['action' => '*', 'resource' => '*', 'effect' => $effect];
+
+            $this->approveConfiguration($document);
+
+            try {
+                $this->configuration()->approved();
+                $this->fail(sprintf('A trailing broad "%s" rule must be refused.', $effect));
+            } catch (OpenCodeException $e) {
+                $this->assertSame('missing_mandatory_policy', $e->type, $effect);
+            }
+        }
+    }
+
+    public function test_exact_resource_exceptions_after_the_deny_by_default_rules_are_how_things_are_approved(): void
+    {
+        $document = $this->baselineConfiguration();
+
+        $document['mcp'] = ['repository-tools' => ['type' => 'local', 'command' => ['/usr/local/bin/tools']]];
+        $document['policies'][] = ['action' => 'mcp.use', 'resource' => 'repository-tools', 'effect' => 'allow'];
+
+        $this->approveConfiguration($document);
+
+        $policies = $this->configuration()->approved()->policies();
+
+        $this->assertTrue($policies->allows('mcp.use', 'repository-tools'));
+        $this->assertTrue($policies->denies('mcp.use', 'anything-else'));
+    }
+
+    public function test_a_narrower_deny_after_a_deny_by_default_rule_is_left_alone(): void
+    {
+        // It can only restrict further, so there is nothing to refuse.
+        $document = $this->baselineConfiguration();
+        $document['policies'][] = ['action' => 'provider.use', 'resource' => 'rogue*', 'effect' => 'deny'];
+
+        $this->approveConfiguration($document);
+
+        $this->assertTrue($this->configuration()->approved()->policies()->denies('provider.use', 'rogue-one'));
+    }
+
     public function test_removing_a_mandatory_publishing_policy_is_refused(): void
     {
         $document = $this->baselineConfiguration();
@@ -477,13 +576,52 @@ class NativeConfigurationTest extends TestCase
 
     public function test_a_credential_mapping_may_not_name_a_runtime_control_variable(): void
     {
-        config()->set('factory.opencode.credentials', ['FACTORY_ENGINEERING_OPENCODE_SERVER_PASSWORD' => 'OPENCODE_SERVER_PASSWORD']);
-
-        $this->configuration()->credentialMappings();
-
         config()->set('factory.opencode.credentials', ['OPENCODE_API_KEY' => 'OPENCODE_API_KEY']);
 
         $this->assertFailsWith('invalid_credential_mapping');
+    }
+
+    public function test_a_credential_mapping_may_not_read_from_an_unrelated_factory_secret(): void
+    {
+        // A mapping is two names, and constraining only the destination left
+        // the host side open: this one would have forwarded the Factory's own
+        // application key into an engineering runtime under a name that looks
+        // like a provider credential.
+        config()->set('factory.opencode.credentials', ['FACTORY_ENGINEERING_DEEPSEEK_API_KEY' => 'APP_KEY']);
+
+        $this->assertFailsWith('invalid_credential_mapping');
+    }
+
+    public function test_a_credential_mapping_may_not_read_from_a_prohibited_or_control_variable(): void
+    {
+        foreach ([
+            'APP_KEY', 'FACTORY_INTAKE_TOKEN', 'DB_PASSWORD', 'DATABASE_URL', 'GH_TOKEN', 'GITHUB_TOKEN',
+            'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'AWS_SECRET_ACCESS_KEY', 'SSH_AUTH_SOCK',
+            'OPENCODE_SERVER_PASSWORD', 'OPENCODE_CONFIG_CONTENT', 'PATH', 'HOME',
+        ] as $source) {
+            config()->set('factory.opencode.credentials', ['FACTORY_ENGINEERING_DEEPSEEK_API_KEY' => $source]);
+
+            try {
+                $this->configuration()->credentialMappings();
+                $this->fail(sprintf('A mapping reading from [%s] must be refused.', $source));
+            } catch (OpenCodeException $e) {
+                $this->assertSame('invalid_credential_mapping', $e->type, $source);
+            }
+        }
+    }
+
+    public function test_a_credential_mapping_may_still_rename_within_the_engineering_namespace(): void
+    {
+        // Which is the whole of what the host side is for: an operator whose
+        // secret store uses different names renames within the namespace.
+        config()->set('factory.opencode.credentials', [
+            'FACTORY_ENGINEERING_DEEPSEEK_API_KEY' => 'FACTORY_ENGINEERING_VAULT_SLOT_ONE',
+        ]);
+
+        $this->assertSame(
+            ['FACTORY_ENGINEERING_DEEPSEEK_API_KEY' => 'FACTORY_ENGINEERING_VAULT_SLOT_ONE'],
+            $this->configuration()->credentialMappings(),
+        );
     }
 
     /*

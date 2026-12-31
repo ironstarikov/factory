@@ -471,7 +471,14 @@ trait PreparesOpenCodeFixtures
             return Process::result(output: "probe=unavailable\n", errorOutput: '', exitCode: 1);
         }
 
-        return Process::result("probe=ok\nrunning=".($this->fakeContainer['service'] ? 'yes' : 'no')."\n");
+        return Process::result(implode("\n", [
+            'probe=ok',
+            'hidden=no',
+            'seen=4',
+            'unreadable=0',
+            'self=yes',
+            'running='.($this->fakeContainer['service'] ? 'yes' : 'no'),
+        ])."\n");
     }
 
     private function answerExamineConfiguration(array $command): mixed

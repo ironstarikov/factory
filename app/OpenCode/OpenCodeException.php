@@ -570,6 +570,36 @@ class OpenCodeException extends RuntimeException
         ));
     }
 
+    /**
+     * @param  array<int, string>  $excluded
+     */
+    public static function inconsistentProviderSelection(array $excluded, ?string $agent): self
+    {
+        return self::because('inconsistent_provider_selection', sprintf(
+            'The approved provider set excludes %s, which %s requires. Narrowing a selection does not narrow what the '
+                .'configuration needs: the primary agent\'s own model, every reachable subagent\'s model, the default '
+                .'model and the small model OpenCode uses internally for title generation all resolve through '
+                .'providers, and an invocation missing one of them fails inside a model call rather than before it. '
+                .'Approve those providers or change the configuration; no runtime was started.',
+            implode(', ', array_map(fn (string $provider) => sprintf('[%s]', $provider), $excluded)),
+            $agent === null ? 'this configuration' : sprintf('an invocation of agent [%s]', $agent),
+        ));
+    }
+
+    /**
+     * @param  array<int, string>  $declared
+     */
+    public static function unknownPrimaryAgent(string $agent, array $declared): self
+    {
+        return self::because('unknown_primary_agent', sprintf(
+            'No primary agent [%s] is declared in the approved OpenCode configuration. The primary agents it declares '
+                .'are: %s. An agent identifier is never guessed at or fallen back from, because an unrecognised one '
+                .'would silently resolve to a different invocation than the one that was asked for.',
+            $agent,
+            $declared === [] ? 'none' : implode(', ', $declared),
+        ));
+    }
+
     public static function uncontrolledIntegration(string $kind, string $name): self
     {
         return self::because('uncontrolled_integration', sprintf(
