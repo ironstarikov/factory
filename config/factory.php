@@ -465,6 +465,86 @@ return [
 
         /*
         |----------------------------------------------------------------------
+        | Engineering invocation
+        |----------------------------------------------------------------------
+        |
+        | Submitting one engineering prompt to a native OpenCode session on a
+        | server that has been verified engineering-ready. One invocation per
+        | workspace, no retries of any kind, and acceptance reported as
+        | acceptance rather than as completion.
+        |
+        | None of this is configurable per repository or per request. A
+        | repository cannot choose which model it runs on, how large an
+        | instruction it may submit, or how long its own submission is waited
+        | for.
+        |
+        */
+        'invocation' => [
+            /*
+            | Timeouts, in seconds.
+            |
+            | The request deadline bounds the short session reads and writes —
+            | creating a session, retrieving one, listing its messages, asking
+            | which sessions are running — each of which is one "docker exec"
+            | running the native client against container-local loopback.
+            |
+            | The prompt deadline bounds the submission itself. It is larger
+            | because the runtime does more before it answers: the study
+            | measured the prompt route answering with the *user message*, but
+            | a cold runtime also generates a title on its small model first.
+            | Overrunning it is not a failure that can be retried — the request
+            | may well have been accepted — so the outcome is reported as
+            | uncertain, deliberately, and the value is a ceiling chosen so
+            | that reaching it means something is wrong rather than slow.
+            */
+            'request_timeout' => env('FACTORY_OPENCODE_INVOCATION_REQUEST_TIMEOUT', 30),
+            'prompt_timeout' => env('FACTORY_OPENCODE_INVOCATION_PROMPT_TIMEOUT', 120),
+
+            /*
+            | The largest instruction that may be submitted, in bytes.
+            |
+            | Administrative and generous. A prompt travels over standard input
+            | into the container and is an instruction, not a payload channel:
+            | a repository-sized one is a sign that something other than a task
+            | is being submitted, and the agent has a checkout it can read for
+            | itself.
+            */
+            'max_prompt_bytes' => env('FACTORY_OPENCODE_MAX_PROMPT_BYTES', 65536),
+
+            /*
+            | How many of a session's messages are read back at once.
+            |
+            | The native message route pages, answers newest-first unless told
+            | otherwise, and follows opaque cursors. Engineering invocation
+            | reads one ascending page so that an operator can see what a
+            | session contains; reading whole transcripts belongs with event
+            | collection, which is a later milestone with a different shape.
+            */
+            'message_limit' => env('FACTORY_OPENCODE_MESSAGE_LIMIT', 200),
+
+            /*
+            | Providers whose models cost nothing to invoke.
+            |
+            | Named by an administrator, and meaningful to exactly one caller:
+            | the administrative prompt command, which refuses to submit
+            | engineering work against anything else. Durable invocation
+            | recording does not exist yet, so a paid invocation started by
+            | hand would spend money the Factory could not afterwards account
+            | for, attribute or reconcile — and an administrative command is
+            | not where unrestricted paid execution belongs in any case.
+            |
+            | It restricts the command and not the invocation component: the
+            | Factory's own execution will call that component with a paid
+            | provider once there is a record of what it did.
+            */
+            'simulated_providers' => array_values(array_filter(array_map(
+                'trim',
+                explode(',', (string) env('FACTORY_OPENCODE_SIMULATED_PROVIDERS', 'sim')),
+            ))),
+        ],
+
+        /*
+        |----------------------------------------------------------------------
         | Dedicated engineering credentials
         |----------------------------------------------------------------------
         |
@@ -497,6 +577,12 @@ return [
         |
         */
         'credentials' => [
+            // The simulated provider the administrative prompt command is
+            // restricted to. Its "key" authenticates nothing real: it exists
+            // so that a simulated provider is configured exactly the way a
+            // paid one is, and so that the experiments that exercise
+            // engineering invocation need no special case.
+            'FACTORY_ENGINEERING_SIM_API_KEY' => env('FACTORY_ENGINEERING_SIM_SOURCE', 'FACTORY_ENGINEERING_SIM_API_KEY'),
             'FACTORY_ENGINEERING_DEEPSEEK_API_KEY' => env('FACTORY_ENGINEERING_DEEPSEEK_SOURCE', 'FACTORY_ENGINEERING_DEEPSEEK_API_KEY'),
             'FACTORY_ENGINEERING_OPENROUTER_API_KEY' => env('FACTORY_ENGINEERING_OPENROUTER_SOURCE', 'FACTORY_ENGINEERING_OPENROUTER_API_KEY'),
             'FACTORY_ENGINEERING_ANTHROPIC_API_KEY' => env('FACTORY_ENGINEERING_ANTHROPIC_SOURCE', 'FACTORY_ENGINEERING_ANTHROPIC_API_KEY'),

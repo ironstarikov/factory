@@ -796,6 +796,14 @@ trait PreparesOpenCodeFixtures
         return $position === false ? [] : array_values(array_slice($command, $position + 3));
     }
 
+    /** The standard input of the most recent faked invocation, when it had any. */
+    private function lastInput(): ?string
+    {
+        $last = $this->invocations === [] ? null : $this->invocations[array_key_last($this->invocations)];
+
+        return is_string($last['input'] ?? null) ? $last['input'] : null;
+    }
+
     /** The value of one inline "--env NAME=value" on the last faked exec. */
     private function inlineEnvironment(string $name): ?string
     {
@@ -943,6 +951,9 @@ trait PreparesOpenCodeFixtures
             'server' => (string) $server,
             'marker' => $this->inlineEnvironment('FACTORY_OPENCODE_TRANSPORT'),
             'password' => $this->namedEnvironment('OPENCODE_SERVER_PASSWORD'),
+            // Assembled inside the container from standard input, which is
+            // why it is read from there and not from the argument list.
+            'body' => $this->lastInput(),
         ];
 
         $facts = $this->processListeningOn($port);
@@ -973,6 +984,14 @@ trait PreparesOpenCodeFixtures
             // is listening any more: the server was terminated between one
             // poll and the next, which a status code cannot express because
             // there is no status.
+            // A scripted authentication rejection is what the client prints
+            // when the server refuses the password during the version
+            // handshake it makes *before* the request: no status, non-zero
+            // exit, and the route never reached.
+            if (($scripted['unauthorised'] ?? false) === true) {
+                return $this->nativeClientRejectedThePassword();
+            }
+
             return ($scripted['refused'] ?? false) === true
                 ? $this->nativeClientRefused()
                 : $this->nativeClientResult(

@@ -3773,7 +3773,9 @@ no model identifier or price is hardcoded anywhere in it.
 
 The shipped baseline configures DeepSeek. `resources/opencode/examples/providers.example.json`
 documents DeepSeek, OpenRouter, Anthropic, OpenAI and a custom OpenAI-compatible
-endpoint together, and is not loaded by anything:
+endpoint together, and `resources/opencode/examples/simulated.example.json`
+configures the `sim` provider the engineering-invocation experiments run
+against. Neither is loaded by anything:
 
 ```jsonc
 {
@@ -4267,9 +4269,12 @@ Two findings came out of this experiment and changed the implementation:
   unverified.
 - **Linux/amd64 remains unexercised**, here as in runtime distribution.
 - **Whether disabling project configuration also disables native repository
-  skills and commands is unverified.** `AGENTS.md` is unaffected; the rest is a
-  prerequisite for the next milestone, and the Factory will not re-enable
-  project runtime configuration to restore an instructional feature.
+  skills and commands is unverified.** `AGENTS.md` was assumed unaffected; the
+  rest is a prerequisite for the next milestone, and the Factory will not
+  re-enable project runtime configuration to restore an instructional feature.
+  *That assumption was wrong, and was later measured: with the flag set, a
+  repository's `AGENTS.md` does not reach the model at all. See [engineering
+  invocation](#engineering-invocation--native-sessions-and-prompts--opencode-2).*
 - **System configuration is not a sandbox**, and root ownership does not protect
   against a privileged development user: `sudo -n true` succeeds as `vscode` in
   the Factory's own prepared container. Configuration constrains a cooperating
@@ -5230,9 +5235,12 @@ Two further findings from the same experiment:
 - **`AGENTS.md` could not be observed at all.** It is not in an agent's
   resolved `system` prompt (415 characters, the configured prompt, identical
   with the flag on and off), and no read-only route reports it. Whether project
-  isolation affects `AGENTS.md` handling is therefore **unestablished** — the
+  isolation affects `AGENTS.md` handling was therefore **unestablished** — the
   only way to find out is to run a session and a model call, which is out of
-  this milestone's scope and would cost money.
+  this milestone's scope and would cost money. *It has since been established,
+  with a simulated provider and a control run: project isolation suppresses
+  repository `AGENTS.md` instructions entirely. See [engineering
+  invocation](#engineering-invocation--native-sessions-and-prompts--opencode-2).*
 
 ### Readiness is resolution, not authentication
 
@@ -5337,7 +5345,8 @@ every other divergence the real runtime simply resolved.
   `enabled` true; an entry that reports neither is read as not live, and that
   distinction rests on fields whose presence is not guaranteed — no real
   runtime in these experiments reported a single integration either way.
-- **`AGENTS.md` is unobservable**, as above.
+- **`AGENTS.md` is unobservable**, as above — *since established: it does not
+  reach the model while project configuration is disabled.*
 - **Built-in agents are not restricted.** The runtime's own `build` agent
   resolves with `{"action":"*","resource":"*","effect":"allow"}` in its
   permissions. The system `policies` outrank agent permissions — the study
@@ -5348,6 +5357,356 @@ every other divergence the real runtime simply resolved.
 - **`linux/amd64` remains unexercised**, here as in every preceding chapter.
 - **Nothing is submitted.** Engineering invocation, sessions, prompts, event
   collection and economic accounting remain later milestones'.
+
+## Engineering invocation — native sessions and prompts — OpenCode 2
+
+**Implemented.** This chapter describes how the Factory creates and continues
+**native OpenCode sessions** and submits one engineering prompt to a runtime
+that has been *verified* engineering-ready. It assumes the [server lifecycle
+chapter](#engineering-runtime-server-lifecycle--opencode-2), the [API transport
+chapter](#engineering-runtime-api-transport--opencode-2) and the [runtime
+readiness chapter](#engineering-runtime-readiness--opencode-2), and reuses all
+three unchanged.
+
+It stops at submission. Nothing here waits for work to finish, detects
+completion, follows descendants, interrupts anything, records an invocation
+durably, collects events, accounts for cost or publishes. **A prompt the
+runtime accepted is a prompt the runtime accepted**, and this chapter is
+scrupulous about not saying more than that.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\EngineeringSelection` | One authorised choice of primary agent, model and variant, checked against the administrator's own document. |
+| `App\OpenCode\NativeSessions` | The native session operations: create, retrieve, read messages, apply a selection, prompt, and ask what is running. |
+| `App\OpenCode\NativeSession` | One session as the runtime reports it. A reading, never a copy. |
+| `App\OpenCode\SessionMessage` | One message as the runtime reports it. |
+| `App\OpenCode\EngineeringInvocation` | The boundary: what must be true before anything is sent, and what the attempt became. |
+| `App\OpenCode\PromptSubmission` | The outcome: accepted, rejected, or uncertain. |
+
+### There is no Factory session store, and there will not be one
+
+OpenCode persists sessions in SQLite under the per-workspace data directory the
+Factory already points `HOME` and the XDG variables at. The feasibility study
+measured what that buys: four sessions, their costs and their metadata all
+intact after the server process was replaced, and a continuation that added two
+model calls without re-executing a single historical tool operation.
+
+So the Factory keeps the session **id** and asks the runtime for everything
+else. There is no sessions table, no conversation store, no message mirror and
+no migration of any of it. Continuation across a private server restart is
+therefore not a feature that was implemented — it is a property of where the
+data lives. A new server started in the same prepared workspace reads the same
+database, and a prompt on the recorded id continues the conversation.
+
+### Authorisation comes from the administrator's document, never from the runtime
+
+This is the single most important rule in the chapter. A running OpenCode
+server resolves a provider's **entire catalogue**: the readiness work measured
+declaring `deepseek` and watching `deepseek-flash` and `deepseek-v4-pro` appear
+in `GET /api/model` beside the two models the Factory had configured. A
+selection validated against what the runtime resolved would therefore let an
+invocation reach any model the provider happens to sell, at any price, with no
+administrative act of any kind.
+
+`EngineeringSelection::authorise()` consults `NativeConfiguration` — the
+validated, administrator-owned document the Factory installed at the system
+location — and nothing else:
+
+| Refused | Because |
+| --- | --- |
+| An agent the document does not declare in `primary` mode | A subagent is not an invocation entry point, and an unrecognised id would silently resolve to a different invocation than the one asked for. |
+| A model the document does not declare for that provider | A provider's catalogue is not an authorisation. |
+| A provider the document does not declare | The same, one level up. |
+| A variant the model does not declare | A variant changes what a model does and what it costs. |
+| Two different variants for one selection | `sim/reasoner#high` plus `--variant=low` is two requests, and nothing resolves them by precedence. |
+| A provider the document's own mandatory policies deny | Evaluated last-match-wins, exactly as the runtime evaluates it. |
+
+A selection carries no credential, no endpoint and no price. Where the model is
+reached and which key authenticates it stay in the configuration, where the
+server already holds them.
+
+### What the pinned runtime's prompt route actually accepts
+
+Read out of the runtime's own `openapi.json` and then confirmed against a live
+server, because it contradicts the obvious design:
+
+```jsonc
+// POST /api/session/{sessionID}/prompt
+{ "type": "object", "required": ["text"], "additionalProperties": false,
+  "properties": { "id": …, "text": …, "files": …, "agents": …, "skills": …,
+                  "metadata": …, "delivery": …, "resume": … } }
+```
+
+**There is no `agent` and no `model` in a prompt.** The agent and model a
+prompt runs on are the ones stored on the *session*. A session the Factory
+creates for an invocation carries them from `POST /api/session`; a session
+being **continued** carries whatever the previous invocation left on it, so the
+invocation applies the authorised selection with `POST …/agent` and
+`POST …/model` — two idempotent 204s — *before* the prompt is sent. "Explicitly
+selected" has to mean explicitly selected every time, not the first time.
+
+Two further measured details the implementation depends on:
+
+- The prompt route answers `{"data":{"id":"msg_…","type":"user","payload":{…}}}`
+  — the **user message**, immediately, with the assistant yet to produce a
+  token. Acceptance is structurally incapable of being completion.
+- A session created without a variant comes back reporting `"variant":
+  "default"`. That is the runtime saying *none*, not the name of a variant any
+  administrator declared, and it is read as none.
+
+### Three outcomes, because two would be a lie
+
+| Outcome | Meaning | What follows |
+| --- | --- | --- |
+| **accepted** | The server answered the prompt route in the 2xx range and the answer was understood. | The runtime has the instruction. Nothing about the work is implied. |
+| **rejected** | Nothing is running because of it: the Factory refused before anything was sent, or the server itself answered outside 2xx. | Address the cause and submit again. |
+| **uncertain** | The request was sent and its fate was not established: a deadline overran, the transport died, the container stopped answering, or a 2xx came back unreadable. | **Nothing is resubmitted.** Read the session's own messages. |
+
+The third state earns its keep. This transport has no retries of any kind, on
+purpose — a retried POST against a session API is a duplicated instruction, and
+a duplicated instruction is an engineering agent doing the work twice, with
+real file changes and real tool calls that no retry can take back — so the
+boundary has to be able to say *I do not know* rather than fold that case into
+either of the others.
+
+The split is structural rather than a guess. Four transport failures are
+established to have put nothing on the wire — an invalid request, a stale
+connection, no connection, and an authentication rejection, which the native
+client raises during the version handshake it makes *before* every call — and
+those are rejections. **Everything else that goes wrong once the prompt request
+has begun is uncertain by default**, which is the direction that cannot cause a
+duplicate.
+
+### Acceptance is not completion
+
+`PromptSubmission::engineeringComplete()` is hard-coded `false`, including —
+especially — when the prompt was accepted. An absent method would read as an
+oversight; a false one reads as a boundary. The feasibility study measured a
+root session reporting `execution.succeeded` three times over 870 ms while
+three descendants were still working, and acting on the first would have
+truncated the invocation and under-reported its cost by about fifty times.
+Composing completion from `session.active`, `experimental.job` and
+`permission.request` with a settling window is a later milestone's.
+
+### One engineering invocation per workspace
+
+Enforced at three depths, which is three different failure modes rather than
+belt-and-braces:
+
+1. **The server lifecycle** already refuses a second private server in a
+   workspace that has one, so a competing invocation cannot get a runtime at
+   all. This is the one that fires in practice.
+2. **The workspace's advisory lock** is held across the whole submission, so
+   two submissions cannot interleave.
+3. **The runtime itself** is asked whether any session is running
+   (`GET /api/session/active`), so a workspace whose previous prompt is still
+   being worked on refuses rather than stacking a second instruction onto a
+   session that may be mid-tool-call. A failure to establish that is itself a
+   refusal. This reads one route and only ever acts on a *non-empty* answer —
+   the direction that cannot be wrong — and it is emphatically not a
+   completion check.
+
+### Which workspace a session belongs to
+
+Two checks, not equally strong, so both are made and neither is oversold.
+
+The **recorded** one is decisive where it applies: every session the Factory
+creates carries `factory_workspace_id` in its native `metadata`, and a session
+whose recorded workspace is not this one is refused outright.
+
+The **structural** one covers sessions the Factory did not create — a native
+subagent's child, for instance. It compares the directory the runtime reports
+against this container's checkout location. That is genuinely weaker, and the
+study said why: every Factory container mounts its checkout at the same path,
+so two workspaces produce the *same* OpenCode project id. What actually
+isolates them is the separate data directory, which the experiments below
+confirm in both directions.
+
+A caller-supplied session identifier becomes a URL path segment, so anything
+that is not `ses_` followed by alphanumerics is refused before a request is
+made.
+
+### Native subagents are preserved by being left alone
+
+Nothing here creates, drives, schedules or monitors a subagent. The
+administrator's document declares them, the runtime delegates to them natively
+at depth, and a session carrying a `parentID` is read and never driven.
+
+### Administrative command
+
+```bash
+php artisan factory:opencode:prompt <request> --agent= [--model=] [--variant=]
+                                   [--session=] [--file=] [--messages] [--keep]
+```
+
+It starts a private server, verifies readiness, creates or continues a native
+session, optionally submits one prompt, and stops the server — one whole
+invocation, for the same reason the API and readiness commands are: the server
+password is generated when the server starts and is gone when the process
+exits. The session is the part that outlives all of it, and the id the command
+prints can be handed back with `--session=` to continue across as many private
+servers as an operator cares to start.
+
+The prompt is read from a **file**, because a prompt on a command line is a
+prompt in the host process table. Without `--file` nothing is submitted and the
+command simply reports the session — which is also how an uncertain submission
+is resolved.
+
+**It will not spend money.** A selection whose provider is not one of the
+administrator's declared simulated providers is refused before a server is
+started:
+
+```
+The provider [deepseek] is not one of this installation's simulated providers
+([sim]), and this administrative command submits engineering work only against
+a simulated one. Durable invocation recording does not exist yet, so a paid
+invocation started here would spend money the Factory could not afterwards
+account for, attribute or reconcile. Nothing was submitted.
+```
+
+That boundary is on the **command**, not on the component: the Factory's own
+execution will call `EngineeringInvocation` with a paid provider once 5.1.4d
+gives it a record of what it did.
+
+### Configuration
+
+```php
+'invocation' => [
+    'request_timeout' => env('FACTORY_OPENCODE_INVOCATION_REQUEST_TIMEOUT', 30),
+    'prompt_timeout' => env('FACTORY_OPENCODE_INVOCATION_PROMPT_TIMEOUT', 120),
+    'max_prompt_bytes' => env('FACTORY_OPENCODE_MAX_PROMPT_BYTES', 65536),
+    'message_limit' => env('FACTORY_OPENCODE_MESSAGE_LIMIT', 200),
+    'simulated_providers' => /* FACTORY_OPENCODE_SIMULATED_PROVIDERS, default "sim" */,
+],
+```
+
+None of it is configurable per repository or per request. A repository cannot
+choose which model it runs on, how large an instruction it may submit, or how
+long its own submission is waited for. The prompt ceiling is administrative and
+generous: a prompt travels on standard input into the container and is an
+instruction, not a payload channel — the agent has a checkout it can read.
+
+### Does a repository's `AGENTS.md` reach the model under `OPENCODE_DISABLE_PROJECT_CONFIG=1`?
+
+**No. Established experimentally, with a control, and the answer is
+unambiguous.**
+
+A canary comment was appended to the checkout's own `AGENTS.md` inside a real
+prepared container, and the simulated provider logged every model request the
+runtime made.
+
+| Run | `OPENCODE_DISABLE_PROJECT_CONFIG` | Canary in any model request | System prompt |
+| --- | --- | --- | --- |
+| Factory invocation | `1` (as the Factory always sets it) | **0 occurrences** across 129 797 bytes of logged request bodies | 6 043 bytes: the agent prompt, model identity, tool contract, skills, `<env>` |
+| Control, same container, same session store | unset | **present**, twice | 7 656 bytes — the **whole** `AGENTS.md` appended verbatim, immediately before `Today's date` |
+
+So the project-configuration switch the Factory already sets for *configuration
+isolation* also, as a side effect, suppresses repository-owned *instructions*
+entirely. The two are different things — instructions legitimately belong to a
+repository; providers, models, endpoints, policies and storage locations do not
+— and OpenCode's one switch governs both.
+
+**The policy is unchanged.** `OPENCODE_DISABLE_PROJECT_CONFIG=1` stays, because
+configuration isolation is the thing it was adopted for and the authority
+experiment showed an env-delivered policy can be lifted by a repository.
+Nothing was built to extract, inject or summarise `AGENTS.md`: a custom
+instruction channel is exactly the sort of parallel mechanism this integration
+avoids. What this experiment changes is that the consequence is now **measured
+rather than assumed**, and recorded as a limitation that a later milestone may
+decide to address natively — by delivering repository instruction files through
+the system configuration's own `agents`/`skills` directories, or by revisiting
+the switch once policy delivery no longer depends on it.
+
+### Reproducing the experiments
+
+`resources/opencode/examples/simulated.example.json` is the exact
+administrator document the experiments below ran under: one `sim` provider at
+`http://host.docker.internal:8099/v1`, three models — `primary`, `reasoner`
+with `low`/`high` variants, and `titler` as the small model — and the shipped
+agents and mandatory policies otherwise unchanged. Serve it with
+`docs/research/opencode-2/scripts/sim_provider.py`, point
+`FACTORY_OPENCODE_CONFIG` at it, set `FACTORY_ENGINEERING_SIM_API_KEY` to
+whatever the script's `api_key` is, and run `factory:opencode:configure`
+followed by `factory:opencode:prompt`. Nothing else differs from an ordinary
+installation, which is the point: a simulated provider is configured exactly
+the way a paid one is.
+
+The small model matters. Without a separate one, OpenCode's automatic
+title-generation call consumes the first scripted turn of the primary model —
+a finding from the feasibility study that this milestone's runs confirmed
+again, in the provider log, on every single invocation.
+
+### What the containers actually did
+
+Verified against the real pinned 2.7.0 executable, in **two real prepared
+containers** — one Debian/glibc, one Alpine/musl with no `curl` — against the
+**simulated provider only**. No paid provider was contacted, no real model was
+invoked and nothing was spent.
+
+| Demonstrated | Evidence |
+| --- | --- |
+| Native session creation | `POST /api/session` with the selected agent, the Model.Ref and Factory metadata; the runtime returned `ses_d35740914ffe0Gt2jAAh3ktAbT`, and `GET` returned it with `factory_workspace_id` and `factory_request_id` intact. |
+| Prompt submission and response retrieval | `accepted` in **728 ms**, message `msg_2ca91c8cf001M0FqRPGB1Dz4KF`; `--messages` then listed the user prompt, the assistant's `write` tool call and its reply. |
+| An observable repository file change | The agent wrote `MILESTONE_5141A.txt` into the checkout — `-rw-r--r-- vscode vscode 49`, *written by the Factory primary engineering agent* — through OpenCode's own `write` tool, not through PHP. |
+| Session continuation after a server restart | The first server was confirmed stopped; a second private server in the same workspace continued `ses_d356e382dffeG31wbbjfasYktX` in **1 167 ms**, and the conversation came back with all seven messages and a continuation turn the provider produced from the prior history. No historical tool call was re-executed. |
+| Explicit agent, model and variant selection | `--model=sim/reasoner --variant=high` reached the provider as `"reasoning_effort": "high"` in the logged request body, and the assistant message came back labelled `sim/reasoner#high`. |
+| Rejection of unauthorised selections | An undeclared model (`sim/gpt-9`), an undeclared variant (`extreme`), a subagent as primary (`factory-explorer`), two conflicting variants, and a session identifier that was a traversal attempt (`../../api/info`) — each refused with its own sentence, none reaching a server. |
+| The simulated-provider boundary | The shipped paid configuration was refused under the default simulated list before a server was started, as was `sim` with the list set to something else. |
+| Rejection by a runtime that is not engineering-ready | With the approved document diverging from the installed one, readiness reported `mismatch`, **nothing was submitted**, and the server was still confirmed stopped. |
+| Correct handling of a rejected submission | Workspace 2 asked to continue workspace 1's session: `404`, `session_not_found`, nothing created in its place. |
+| Correct handling of an **uncertain** submission | The server was terminated inside the prompt window: `uncertain`, `transport_unreachable`, not resubmitted. Reading the session afterwards with a fresh server showed **zero messages** — the prompt had not arrived — which is exactly how the command tells an operator to resolve one. |
+| Independent sessions in two workspaces | Each workspace's agent created its own session and wrote its own `MILESTONE_5141A.txt` in its own checkout; **both** cross-workspace continuations answered `404`. |
+| One invocation per workspace | With the first server kept running, a second invocation in the same workspace was refused by the lifecycle before anything was started. |
+| No credential disclosure | The simulated provider's canary key appeared **0** times in the command's output, **0** times anywhere in the checkout, and **0** times in the whole experiment transcript — while the server process's own environment held it, which is where it is supposed to be. |
+| The prompt never reaching a host process table | Across 300 samples of the host process table during live submissions, the prompt canary appeared **0** times; request bodies travel on standard input and are assembled inside the container. |
+
+### Remaining limitations
+
+- **Acceptance is the strongest claim available.** Nothing here observes the
+  end of any engineering work. A submission that was accepted and then failed
+  inside the runtime looks identical, from this boundary, to one that succeeded.
+- **An uncertain outcome is resolved by a human.** The Factory does not
+  resubmit, and until 5.1.4d records invocations durably there is no automatic
+  way to find the session an uncertain submission belongs to other than the id
+  the command printed.
+- **The uncertainty window is small and was hard to hit.** The prompt route
+  answers in well under a second, so reproducing an uncertain outcome against a
+  real container required terminating the server inside a window of a few
+  hundred milliseconds. That is good news operationally and it does mean the
+  path is exercised once in a real container and extensively in the suite.
+- **The native active-session guard rarely fires in practice.** The server
+  lifecycle refuses a second server first, so the third depth of the
+  one-invocation rule is exercised in the suite rather than in the containers.
+- **Directory comparison is not isolation.** Every Factory container mounts its
+  checkout at the same path, so the structural ownership check is a consistency
+  check. The separate data directory is what isolates, and that is what the
+  cross-workspace experiments actually demonstrate.
+- **One page of messages.** The native message route pages behind opaque
+  cursors; this reads one ascending page up to the configured ceiling. Whole
+  transcripts belong with event collection.
+- **The prompt route offers an idempotency key and the Factory does not use
+  it.** `POST …/prompt` accepts a client-supplied `id`, documented as making
+  retries safe. It is deliberately not used: the Factory does not know the
+  runtime's identifier ordering convention, and a client-generated id that
+  sorts wrongly would corrupt the conversation order in the runtime's own
+  store — a real cost for a benefit this milestone explicitly refuses. It is
+  recorded here as an option for 5.1.4d.
+- **Model and agent are applied to a continued session in two separate
+  requests.** Both answer 204 and both are idempotent, but there is no atomic
+  "set both"; a failure between them leaves the session with the new agent and
+  the old model, and the submission is refused at that point rather than sent.
+- **A small-model request carried `reasoning_effort: low`** in the observed
+  provider log, for a model that declares no variants. Unexplained, harmless
+  here, and noted because it was seen.
+- **`AGENTS.md` is suppressed**, as above. A repository cannot currently give
+  the engineering agent instructions.
+- **No durable record.** Nothing in this milestone writes an invocation, a
+  session id or an outcome anywhere. A process that exits forgets the session
+  id it created unless an operator copied it.
+- **`linux/amd64` remains unexercised**, here as in every preceding chapter.
+- **Nothing is executed by the Factory's own pipeline.** Strategies, queue
+  execution, completion detection, descendant monitoring, interruption,
+  instrumentation, token accounting and publishing remain later milestones'.
 
 ## Developing the Factory itself
 

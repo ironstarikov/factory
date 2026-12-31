@@ -523,6 +523,10 @@ trait PreparesDevContainerFixtures
             'command' => implode(' ', array_map(fn (string $a) => "'".$a."'", $arguments)),
             'arguments' => $arguments,
             'environment' => $process->environment,
+            // Request bodies travel on standard input, deliberately, so that
+            // a prompt never appears in a host process table. Capturing it
+            // here is what lets a test assert both halves of that.
+            'input' => is_string($process->input) ? $process->input : null,
         ];
 
         return $arguments;
