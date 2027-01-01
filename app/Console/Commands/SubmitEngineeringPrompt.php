@@ -49,7 +49,7 @@ use Throwable;
  *
  * **It refuses to spend money.** A selection whose provider is not one of the
  * administrator's declared simulated providers is refused before a server is
- * even started: token accounting and cost reconciliation do not exist yet, and
+ * even started: nothing performed here is recorded, its cost least of all, and
  * an administrative command is not where unrestricted paid engineering
  * execution belongs in any case.
  *

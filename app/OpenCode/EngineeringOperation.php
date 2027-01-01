@@ -265,14 +265,18 @@ class EngineeringOperation
         $reconciled = null;
         $failure = null;
         $reason = null;
+        $timings = new PhaseTimings($startedAt);
 
         try {
             // 3. The runtime and its configuration. Both are idempotent: a
             //    container that already has the approved version and the
             //    approved document gets them back without anything being
             //    copied or written.
-            $this->installation->install($prepared);
-            $configured = $this->configuration->configure($prepared);
+            $configured = $timings->measure(PhaseTimings::PREPARATION, function () use ($prepared) {
+                $this->installation->install($prepared);
+
+                return $this->configuration->configure($prepared);
+            });
 
             $record->recordRuntime(
                 $configured,
@@ -280,12 +284,16 @@ class EngineeringOperation
             );
 
             // 4. The private server.
-            $running = $this->server->start($prepared, $selection->agent);
+            $running = $timings->measure(
+                PhaseTimings::STARTUP, fn () => $this->server->start($prepared, $selection->agent),
+            );
             $record->recordServer($running);
 
             // 5. Readiness. A started server is not an engineering-ready one,
             //    and the difference was measured in seconds.
-            $verified = $this->readiness->verify($prepared, $running, $selection->agent);
+            $verified = $timings->measure(
+                PhaseTimings::READINESS, fn () => $this->readiness->verify($prepared, $running, $selection->agent),
+            );
             $record->recordReadiness($verified);
 
             if (! $verified->engineeringReady()) {
@@ -300,9 +308,9 @@ class EngineeringOperation
                 // Before the session as well as before the prompt: the
                 // runtime replays nothing, so what is not being listened for
                 // when it happens is not evidence later.
-                $collection = $this->acquisition->begin(
+                $collection = $timings->measure(PhaseTimings::SUBSCRIPTION, fn () => $this->acquisition->begin(
                     $prepared, $running, (string) $record->getKey(), $sessionId !== null,
-                );
+                ));
                 $record->beginCollection();
 
                 // 6 and 7. The submission intent is persisted before the
@@ -311,7 +319,7 @@ class EngineeringOperation
                 //    answer is that nobody knows whether the runtime has it.
                 $record->intendSubmission($sessionId);
 
-                $submission = $this->invocation->submit(
+                $submission = $timings->measure(PhaseTimings::SUBMISSION, fn () => $this->invocation->submit(
                     $prepared,
                     $running,
                     $verified,
@@ -320,7 +328,7 @@ class EngineeringOperation
                     $sessionId,
                     [NativeSessions::REQUEST_KEY => (string) $record->factory_request_id],
                     $messageId,
-                );
+                ));
                 $collection->drain();
 
                 // The one legitimate way an uncertain submission changes: the
@@ -334,9 +342,9 @@ class EngineeringOperation
                 //    interrupts what reaches it. Both outcomes come back side
                 //    by side and neither overwrites the other.
                 if ($submission->accepted()) {
-                    $supervised = $this->supervision->execute(
+                    $supervised = $timings->measure(PhaseTimings::SUPERVISION, fn () => $this->supervision->execute(
                         $prepared, $running, $submission, $deadlineMs, $collection->drain(...),
-                    );
+                    ));
                     $record->recordExecution($supervised);
                 }
             }
@@ -355,7 +363,9 @@ class EngineeringOperation
                 $record->beginReconciliation();
                 $persisted = $supervised?->interruption?->shutdown !== null
                     ? PersistedEvidence::unavailable('server_already_terminated')
-                    : $this->recovery->recover($prepared, $running, $submission, fn () => $collection?->drain());
+                    : $timings->measure(PhaseTimings::RECOVERY, fn () => $this->recovery->recover(
+                        $prepared, $running, $submission, fn () => $collection?->drain(),
+                    ));
             }
 
             // 11. The server, whenever one was started. A failure anywhere
@@ -369,7 +379,9 @@ class EngineeringOperation
                     $collection?->expectServerStop();
                 }
 
-                [$shutdown, $note] = $this->shutDown($prepared, $running, $supervised);
+                [$shutdown, $note] = $timings->measure(
+                    PhaseTimings::SHUTDOWN, fn () => $this->shutDown($prepared, $running, $supervised),
+                );
 
                 if ($note !== null) {
                     $notes[] = $note;
@@ -399,13 +411,13 @@ class EngineeringOperation
             // 12. Reconciled last, against a journal nothing more will be
             //     written to.
             if ($persisted !== null && $submission !== null) {
-                $reconciled = $this->reconciliation->reconcile(
+                $reconciled = $timings->measure(PhaseTimings::MERGE, fn () => $this->reconciliation->reconcile(
                     (string) $record->getKey(),
                     $submission,
                     $persisted,
                     $collected,
                     settled: $supervised !== null && ! $supervised->mayStillBeRunning(),
-                );
+                ));
                 $record->recordReconciliation($reconciled);
             }
         }
@@ -415,6 +427,7 @@ class EngineeringOperation
         // 13. The record is released last, and only once everything above is
         //     written. Until it is, the workspace stays claimed by this
         //     invocation, which is what an interrupted Factory leaves behind.
+        $record->recordMeasurements($timings->toArray());
         $recorded = $failure !== null && $submission === null
             ? $record->fail($failure, (string) $reason)
             : $record->resolve($failure, $reason);

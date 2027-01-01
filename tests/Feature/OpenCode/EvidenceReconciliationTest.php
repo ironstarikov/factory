@@ -146,6 +146,19 @@ class EvidenceReconciliationTest extends TestCase
         $this->assertSame(0.1, $evidence['steps'][0]['cost']);
     }
 
+    public function test_a_field_only_the_events_had_is_not_called_corroborated_by_the_step_around_it(): void
+    {
+        $this->singleAgentInvocation();
+        unset($this->messages[self::ROOT][1]['tokens']);
+        $this->hearEverything();
+
+        [, $evidence] = $this->reconcile();
+
+        $this->assertSame('corroborated', $evidence['steps'][0]['source']);
+        $this->assertSame(['tokens_input'], $evidence['steps'][0]['unconfirmed']);
+        $this->assertArrayNotHasKey('unconfirmed', $evidence['steps'][1]);
+    }
+
     public function test_one_call_identifier_used_by_two_steps_is_two_tool_calls(): void
     {
         $this->singleAgentInvocation();

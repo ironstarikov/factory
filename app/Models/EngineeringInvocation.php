@@ -17,6 +17,7 @@ use App\Workspaces\PreparedWorkspace;
 use Illuminate\Database\Eloquent\Concerns\HasUlids;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\QueryException;
 
 /**
  * One engineering invocation the Factory performed, durably.
@@ -94,6 +95,7 @@ class EngineeringInvocation extends Model
             'held' => 'boolean',
             'collection' => 'array',
             'reconciliation' => 'array',
+            'measurements' => 'array',
             'notes' => 'array',
             'prepared_at' => 'datetime',
             'server_started_at' => 'datetime',
@@ -408,6 +410,24 @@ class EngineeringInvocation extends Model
                 counts: (array) ($this->reconciliation['counts'] ?? []),
             ))->summary(),
         };
+    }
+
+    /**
+     * How long the Factory's own steps took.
+     *
+     * Written immediately before the invocation is released, and the one
+     * write here that may fail without consequence: a workspace is not left
+     * claimed because a stopwatch could not be recorded.
+     *
+     * @param  array<string, mixed>  $measurements
+     */
+    public function recordMeasurements(array $measurements): bool
+    {
+        try {
+            return $this->write(['measurements' => $this->encodeJson($measurements)]);
+        } catch (QueryException) {
+            return false;
+        }
     }
 
     /** One sentence the Factory wrote about something it could not establish. */

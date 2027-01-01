@@ -143,6 +143,31 @@ class OpenCodeTransport
         ?array $body = null,
         ?int $timeout = null,
     ): OpenCodeResponse {
+        $startedAt = hrtime(true);
+
+        try {
+            return $this->send($prepared, $connection, $method, $path, $query, $body, $timeout);
+        } finally {
+            $connection->requests->record($startedAt);
+        }
+    }
+
+    /**
+     * @param  array<string, scalar>  $query
+     * @param  array<mixed>|null  $body
+     *
+     * @throws OpenCodeException
+     * @throws WorkspaceException
+     */
+    private function send(
+        PreparedWorkspace $prepared,
+        ServerConnection $connection,
+        string $method,
+        string $path,
+        array $query,
+        ?array $body,
+        ?int $timeout,
+    ): OpenCodeResponse {
         $this->confirmConnection($prepared, $connection);
 
         $method = $this->requireMethod($method);

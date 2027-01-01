@@ -27,7 +27,9 @@ use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
 use Closure;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Schema;
 use Tests\Concerns\PreparesDevContainerFixtures;
 use Tests\Concerns\PreparesOpenCodeFixtures;
 use Tests\Doubles\ScriptedEventFeed;
@@ -862,6 +864,51 @@ class DurableEngineeringInvocationTest extends TestCase
         foreach ([self::PROMPT, 'Done.', 'sim-canary', 'Factory invocation', '/workspaces/repository'] as $private) {
             $this->assertStringNotContainsString($private, $contents);
         }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Instrumentation
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_every_step_is_timed_and_its_native_requests_are_counted(): void
+    {
+        $this->collecting();
+        $record = $this->recorded($this->invoke());
+        $phases = $record->measurements['phases'];
+
+        $this->assertSame([
+            'runtime_preparation', 'server_startup', 'runtime_readiness', 'event_subscription', 'prompt_submission',
+            'supervision', 'evidence_recovery', 'server_shutdown', 'evidence_merge',
+        ], array_keys($phases));
+        $this->assertSame([true], array_values(array_unique(array_column($phases, 'finished'))));
+        $this->assertSame($record->reconciliation['requests'], $phases['evidence_recovery']['requests']);
+        $this->assertGreaterThan(0, $phases['server_startup']['requests']);
+        $this->assertSame(0, $phases['server_shutdown']['requests']);
+        $this->assertGreaterThanOrEqual(array_sum(array_column($phases, 'ms')) - count($phases), $record->measurements['total_ms']);
+    }
+
+    public function test_a_step_that_failed_is_timed_and_the_invocation_is_still_released(): void
+    {
+        $this->fakeContainer(['responses' => $this->runtime(), 'launch' => 'fails']);
+
+        $record = $this->recorded(app(EngineeringOperation::class)->invoke($this->request, 'factory-primary', self::PROMPT));
+
+        $this->assertFalse($record->measurements['phases']['server_startup']['finished']);
+        $this->assertArrayNotHasKey('runtime_readiness', $record->measurements['phases']);
+        $this->assertNull($record->active_workspace_id);
+    }
+
+    public function test_measurements_that_cannot_be_recorded_change_nothing_else(): void
+    {
+        Schema::table('engineering_invocations', fn (Blueprint $table) => $table->dropColumn('measurements'));
+
+        $outcome = $this->invoke();
+
+        $this->assertTrue($outcome->successful(), $outcome->summary());
+        $this->assertTrue($outcome->recorded);
+        $this->assertNull($this->recorded($outcome)->active_workspace_id);
     }
 
     /*

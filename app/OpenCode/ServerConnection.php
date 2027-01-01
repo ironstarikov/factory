@@ -70,6 +70,8 @@ final class ServerConnection implements JsonSerializable
          * each transport client the same way.
          */
         private readonly string $password,
+        /** What using this handle has cost so far. */
+        public readonly RequestMeter $requests = new RequestMeter,
     ) {}
 
     /**

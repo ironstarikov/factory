@@ -537,11 +537,10 @@ return [
             | Named by an administrator, and meaningful to exactly two callers:
             | the administrative prompt command and the administrative
             | invocation command, both of which refuse to submit engineering
-            | work against anything else. A durable invocation record now
-            | exists, so *what* a run did is recoverable — but token accounting
-            | and cost reconciliation do not, and an administrative command is
-            | not where unrestricted paid engineering execution belongs in any
-            | case.
+            | work against anything else. What a run did and the usage it
+            | reported are recoverable from its record — but not what it cost,
+            | and an administrative command is not where unrestricted paid
+            | engineering execution belongs in any case.
             |
             | It restricts the commands and not the components: the Factory's
             | own execution will call engineering invocation with a paid

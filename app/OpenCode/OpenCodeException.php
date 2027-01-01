@@ -1395,7 +1395,7 @@ class OpenCodeException extends RuntimeException
         return self::because('engineering_not_simulated', sprintf(
             'The provider [%s] is not one of this installation\'s simulated providers (%s), and this administrative '
                 .'command submits engineering work only against a simulated one. A durable invocation record now '
-                .'exists, so what a run did is recorded — but token accounting and cost reconciliation do not, and an '
+                .'exists and the usage a run reported can be read back — but what it cost cannot be established, and an '
                 .'administrative command is not where unrestricted paid engineering execution belongs. Nothing was '
                 .'submitted.',
             $provider,

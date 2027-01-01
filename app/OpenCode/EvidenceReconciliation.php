@@ -20,7 +20,8 @@ use Throwable;
  * | `observed` | Only the event stream has it. |
  *
  * `recovered` as a list names the individual fields the stream reports and did
- * not, for an entry both have. **Recovering a step does not recover its
+ * not, for an entry both have, and `unconfirmed` the ones only the stream
+ * reported. **Recovering a step does not recover its
  * events**: what was streamed, and when, is still missing, the collection's own
  * outcome is copied here unimproved, and everything under `persisted_times` is
  * the runtime's record rather than something the Factory saw.
@@ -71,7 +72,13 @@ class EvidenceReconciliation
         }
 
         try {
-            $evidence = $this->evidence(ObservedEvidence::of($invocationId), $persisted, $submission);
+            $evidence = $this->evidence(
+                ObservedEvidence::of($invocationId),
+                $persisted,
+                (string) $submission->sessionId,
+                array_filter([$submission->messageId, $submission->requestedMessageId]),
+                $submission->accepted() && ! $submission->continued,
+            );
             $counts = $evidence['counts'];
             $written = EvidenceRecord::write($invocationId, [
                 'state' => $this->state($persisted),
@@ -104,6 +111,34 @@ class EvidenceReconciliation
         );
     }
 
+    /**
+     * What the events alone establish, for an invocation nobody reconciled.
+     *
+     * The same attribution, with no persisted state to hold it against, and
+     * nothing is written. Its Factory process is gone, so this is as much as
+     * will ever be known.
+     *
+     * @param  array<int, string>  $messages  The identifiers the prompt was or may have been recorded under.
+     * @param  bool  $created  Whether the session was created to receive that prompt.
+     * @return array<string, mixed>
+     */
+    public function fromEvents(
+        ObservedEvidence $observed,
+        string $root,
+        array $messages,
+        bool $created,
+        string $because,
+    ): array {
+        $persisted = PersistedEvidence::unavailable($because);
+        $evidence = $this->evidence($observed, $persisted, $root, $messages, $created);
+
+        return [
+            'state' => $this->state($persisted),
+            'reasons' => $persisted->reasons(),
+            'submission' => ['session' => $root, 'recorded_at' => null],
+        ] + $evidence;
+    }
+
     private function state(PersistedEvidence $persisted): string
     {
         return match (true) {
@@ -113,13 +148,18 @@ class EvidenceReconciliation
         };
     }
 
-    /** @return array<string, mixed> */
+    /**
+     * @param  array<int, string>  $messages
+     * @return array<string, mixed>
+     */
     private function evidence(
         ObservedEvidence $observed,
         PersistedEvidence $persisted,
-        PromptSubmission $submission,
+        string $root,
+        array $messages,
+        bool $created,
     ): array {
-        $this->attribute($observed, $persisted, $submission);
+        $this->attribute($observed, $persisted, $root, $messages, $created);
 
         [$steps, $tools] = $this->persistedWork($persisted);
         $kept = $steps + $tools;
@@ -170,23 +210,25 @@ class EvidenceReconciliation
      * the runtime's. What reading the persisted state decided is not reopened:
      * a message the runtime demonstrably does not hold is not found again in
      * an event, and a session refused there is refused here.
+     *
+     * @param  array<int, string>  $messages
      */
     private function attribute(
         ObservedEvidence $observed,
         PersistedEvidence $persisted,
-        PromptSubmission $submission,
+        string $root,
+        array $messages,
+        bool $created,
     ): void {
         $scope = $persisted->scope;
-        $root = (string) $submission->sessionId;
 
         if ($root === '' || $persisted->refuted) {
             return;
         }
 
         if (! $scope->has($root)) {
-            $names = array_filter([$submission->messageId, $submission->requestedMessageId]);
             $submissions = $observed->submissions[$root] ?? [];
-            $ours = array_find_key($submissions, fn (string $message) => in_array($message, $names, true));
+            $ours = array_find_key($submissions, fn (string $message) => in_array($message, $messages, true));
 
             if ($ours !== null) {
                 $scope->admit(
@@ -195,7 +237,7 @@ class EvidenceReconciliation
                     after: $ours,
                     before: array_find_key($submissions, fn (string $message, int $position) => $position > $ours),
                 );
-            } elseif ($submission->accepted() && ! $submission->continued && $submissions === []) {
+            } elseif ($created && $submissions === []) {
                 $scope->admit($root, InvocationScope::CREATED);
             } else {
                 // Neither source says where the invocation begins.
@@ -366,6 +408,7 @@ class EvidenceReconciliation
         ] + $values['fields'] + [
             'conflicts' => $values['conflicts'],
             'recovered' => $observed === null ? null : $values['recovered'],
+            'unconfirmed' => $kept === null ? null : $values['unconfirmed'],
             'retries' => ($observed['retries'] ?? 0) ?: null,
             // Which events described it. Absent means none was received.
             'events' => $observed['events'] ?? null,
@@ -377,13 +420,14 @@ class EvidenceReconciliation
     /**
      * @param  array<string, mixed>  $observed
      * @param  array<string, mixed>|null  $kept
-     * @return array{fields: array<string, mixed>, conflicts: array<string, array<string, mixed>>, recovered: array<int, string>}
+     * @return array{fields: array<string, mixed>, conflicts: array<string, array<string, mixed>>, recovered: array<int, string>, unconfirmed: array<int, string>}
      */
     private function compare(array $observed, ?array $kept): array
     {
         $fields = [];
         $conflicts = [];
         $recovered = [];
+        $unconfirmed = [];
 
         foreach (self::COMPARABLE as $name) {
             $heard = $observed[$name] ?? null;
@@ -396,11 +440,13 @@ class EvidenceReconciliation
 
                 if ($heard === null) {
                     $recovered[] = $name;
+                } elseif ($held === null) {
+                    $unconfirmed[] = $name;
                 }
             }
         }
 
-        return compact('fields', 'conflicts', 'recovered');
+        return compact('fields', 'conflicts', 'recovered', 'unconfirmed');
     }
 
     /** `0` and `0.0` are one amount written by two encoders. */

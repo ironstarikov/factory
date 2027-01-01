@@ -31,6 +31,14 @@ final class ObservedEvidence
     /** Where each submission was delivered: session => position => message. @var array<string, array<int, string>> */
     public array $submissions = [];
 
+    /**
+     * Every permission the runtime asked a human for. Not persisted anywhere
+     * the Factory reads, so these events are the only account of them.
+     *
+     * @var array<string, array{session: string, created: int|null, position: int, settled: string|null}>
+     */
+    public array $permissions = [];
+
     private function __construct() {}
 
     public static function of(string $invocationId): self
@@ -79,6 +87,12 @@ final class ObservedEvidence
             $this->submissions[$session][$position] = (string) ($fields['message'] ?? '');
         } elseif (preg_match('/^session\.execution\.(succeeded|failed|interrupted)$/D', $type, $matches) === 1) {
             $this->executions[] = $at + ['outcome' => $matches[1]];
+        } elseif (isset($fields['permission']) && str_starts_with($type, 'permission.')) {
+            $this->permissions[$fields['permission']] ??= $at + ['settled' => null];
+
+            if ($type !== 'permission.asked') {
+                $this->permissions[$fields['permission']]['settled'] = $fields['reply'] ?? 'rejected';
+            }
         } elseif (isset($fields['message']) && str_starts_with($type, 'session.tool.')) {
             if (isset($fields['call'])) {
                 $this->tool($type, $at, $fields);
@@ -103,6 +117,12 @@ final class ObservedEvidence
             $step['retries']++;
         } else {
             $step['events'][] = substr($type, strlen('session.step.'));
+            $step['times'] = match ($type) {
+                // The last one: a step that was retried began again.
+                'session.step.started' => ['started' => $at['created']],
+                'session.step.ended', 'session.step.failed' => ['ended' => $at['created']],
+                default => [],
+            } + ($step['times'] ?? []);
             $step['fields'] = array_diff_key($fields, ['message' => true, 'started' => true]) + $step['fields'];
         }
 
@@ -130,6 +150,11 @@ final class ObservedEvidence
         };
 
         $tool['events'][] = substr($type, strlen('session.tool.'));
+        $tool['times'] = match ($type) {
+            'session.tool.called' => ['started' => $at['created']],
+            'session.tool.success', 'session.tool.failed' => ['ended' => $at['created']],
+            default => [],
+        } + ($tool['times'] ?? []);
         $tool['fields'] = $status + $fields + $tool['fields'];
 
         $this->tools[$key] = $tool;

@@ -1,0 +1,38 @@
+{
+  "_comment": "Milestone 5.1.5c. Work whose every number is different, so that a metric attributed to the wrong agent, model or token category cannot be right by accident: cached and reasoning tokens, a tool that fails, one that does not exist, parallel subagents and a nested one. Compare with the provider's own --log.",
+  "api_key": "sim-canary-PRIMARY-7f3a",
+  "models": {
+    "titler": { "repeat_last": true, "turns": [ { "text": "Metrics experiment", "usage": { "prompt_tokens": 11, "completion_tokens": 3 } } ] },
+    "primary": {
+      "repeat_last": true,
+      "turns": [
+        { "reasoning": "secret-canary-reasoning", "tool_calls": [
+            { "name": "shell", "arguments": { "command": "echo secret-canary-output; exit 3" } },
+            { "name": "read", "arguments": { "path": "NOPE_MISSING.txt" } },
+            { "name": "bogus_tool", "arguments": { "a": 1 } } ],
+          "usage": { "prompt_tokens": 1001, "completion_tokens": 101, "prompt_tokens_details": { "cached_tokens": 401 }, "completion_tokens_details": { "reasoning_tokens": 41 } } },
+        { "tool_calls": [
+            { "name": "subagent", "arguments": { "agent": "alpha", "description": "a half", "prompt": "x" } },
+            { "name": "subagent", "arguments": { "agent": "beta", "description": "b half", "prompt": "y" } } ],
+          "usage": { "prompt_tokens": 2003, "completion_tokens": 207, "prompt_tokens_details": { "cached_tokens": 1009 } } },
+        { "text": "All delegated work is complete.", "usage": { "prompt_tokens": 3011, "completion_tokens": 307 } }
+      ]
+    },
+    "worker-a": {
+      "repeat_last": true,
+      "turns": [
+        { "delay": 1.5, "tool_calls": [ { "name": "write", "arguments": { "path": "EXPERIMENT_ALPHA.txt", "content": "alpha\n" } } ],
+          "usage": { "prompt_tokens": 503, "completion_tokens": 53, "completion_tokens_details": { "reasoning_tokens": 17 } } },
+        { "text": "Alpha finished.", "usage": { "prompt_tokens": 607, "completion_tokens": 61 } }
+      ]
+    },
+    "worker-b": {
+      "repeat_last": true,
+      "turns": [
+        { "tool_calls": [ { "name": "subagent", "arguments": { "agent": "alpha", "description": "nested alpha", "prompt": "z" } } ],
+          "usage": { "prompt_tokens": 701, "completion_tokens": 71 } },
+        { "delay": 2.5, "text": "Beta finished.", "usage": { "prompt_tokens": 809, "completion_tokens": 83, "prompt_tokens_details": { "cached_tokens": 307 } } }
+      ]
+    }
+  }
+}

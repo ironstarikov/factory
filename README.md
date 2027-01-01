@@ -31,6 +31,7 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 durable engineering invocation | **Implemented** |
 | OpenCode 2 native event collection | **Implemented** |
 | OpenCode 2 execution evidence reconciliation | **Implemented** |
+| OpenCode 2 structured instrumentation | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -6516,9 +6517,10 @@ php artisan factory:opencode:invocations <request> --abandon=<invocation> --beca
 record: that one holds nothing, which makes it the right tool for exercising
 the native boundary by hand and the wrong one for work the Factory has to
 account for. Both still refuse any provider the administrator has not declared
-simulated — a durable record now says *what* a run did, but token accounting
-and cost reconciliation do not exist, and an administrative command is not
-where unrestricted paid engineering execution belongs.
+simulated — the record says what a run did and [what usage it
+reported](#structured-instrumentation--opencode-2), but not what it cost, and an
+administrative command is not where unrestricted paid engineering execution
+belongs.
 
 ### What the containers actually did
 
@@ -6747,7 +6749,8 @@ retained at all (`App\Workspaces\StreamedProcess`).
 Factory reads what the runtime *persisted* about the invocation, combines it
 with the event journal, and writes one credential-free record saying which model
 steps and tool calls were this invocation's and how it knows. It adds nothing up:
-totals, prices and billing belong to later work.
+totals are the [next chapter](#structured-instrumentation--opencode-2)'s, and
+prices and billing belong to later work.
 
 | Component | Responsibility |
 | --- | --- |
@@ -6886,6 +6889,144 @@ the Factory had given up on it. Such a launch is now revoked, or stays
 - **An earlier prompt's background work is neither waited for nor interrupted.**
   It ends with the server, which is stopped when the invocation is over.
 - **Records are never deleted**, like journals, and there is one per invocation.
+
+## Structured instrumentation — OpenCode 2
+
+**Implemented.** Every durable invocation can be read back as structured metrics:
+who did what, with which model, using how many tokens, and where the time went.
+They are **derived when asked for** from the invocation's row, its
+[evidence record](#execution-evidence-reconciliation--opencode-2) and its event
+journal. No metric of engineering work is stored, and nothing is started or
+contacted to produce one.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\InvocationMetrics` | Derives every metric. Decides no attribution of its own. |
+| `App\OpenCode\Metric` | One number and whether it is known. |
+| `App\OpenCode\PhaseTimings` | Measures the Factory's own steps while they happen. |
+| `App\OpenCode\RequestMeter` | Counts a connection's native requests and the time spent waiting for them. |
+| `factory:opencode:metrics` | The administrative access. |
+
+```sh
+php artisan factory:opencode:metrics <invocation>          # to read
+php artisan factory:opencode:metrics <invocation> --json   # one document, nothing else on stdout
+```
+
+`factory:opencode:invocations <request>` lists the identifiers. An unknown one is
+an error on stderr and a non-zero exit.
+
+### Known, or not
+
+Every number is an object, and **`value` is null unless all of it is known**:
+
+```json
+{"state":"partial","value":null,"at_least":1000,"missing":1,
+ "because":["usage_not_reported"],"sources":{"corroborated":1}}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `known` | All of it was established. Zero means zero. |
+| `partial` | `at_least` is what is known; something was not reported, or not all the work could be found. |
+| `conflicting` | Two sources disagree. The contested part is in no total. |
+| `unavailable` | Nothing establishes any of it. |
+| `not_applicable` | It did not happen: no interruption, no prompt accepted. |
+
+`sources` counts the readings behind a number by where **that field** came from,
+so usage recovered for a step whose beginning was heard is `recovered`, not
+`corroborated`. Nothing here consults whether the engineering work succeeded.
+
+If the evidence record is not the one whose SHA-256 the invocation recorded, it is
+`altered` and used for nothing. If the Factory died before reconciling, the journal
+alone is attributed by the same rules, in memory, and everything is `partial`.
+
+### Definitions
+
+| Metric | Definition |
+| --- | --- |
+| `sessions` | Attributed sessions, each with its parent and depth; the root is 0. A session's numbers are its own and never its descendants'. |
+| `model_steps`, `step_outcomes` | One per evidence entry: `completed`, `failed`, or `interrupted` when the runtime says `aborted`. |
+| `retries_scheduled` | Further attempts the runtime announced, whether or not it got to make them. Known only if the event collection is complete. |
+| `tokens` | `input`, `output`, `reasoning`, `cache_read`, `cache_write`, summed over steps, each exactly as the runtime reports it. |
+| `usage_outside_steps` | What the runtime counted for a session and no step explains, such as a title. It belongs to no agent or model. |
+| `usage_accounting` | Whether that is all the usage there was: `complete`, `incomplete` or `not_established`, with reasons. |
+| `tools` | Calls, the runtime's own outcome for each, and time from running to returning. |
+| `executions` | How native executions ended. A parent is run again for each background result. |
+| `interactions` | Permissions asked for, by reply or `unanswered`; and what was blocking when observation ended. |
+| `by_agent`, `by_model`, `by_tool` | The same, grouped. A model is provider, model and variant. Work that does not say whose it is goes under null, and then no group claims to be whole. |
+
+- **There is no token total.** Whether one category includes another is a matter
+  for the provider and its adapter. With the one exercised here the runtime takes
+  cached tokens out of `input` and reasoning out of `output`; that is an
+  observation and not a promise.
+- **Accounting is never `complete` after a failed, interrupted or retried
+  attempt**, even if the step reported usage.
+- **A continued session's running total is never used**, because it covers work
+  from before. Its steps are counted from its own prompt.
+
+### Time
+
+| `durations_ms` | Covers |
+| --- | --- |
+| `invocation` | From the beginning until just before the workspace is released |
+| `runtime_preparation`, `server_startup`, `runtime_readiness`, `event_subscription`, `prompt_submission` | Each step, in order |
+| `engineering_execution` | From the prompt being recorded to the last attributed thing ending, on the runtime's clock |
+| `execution_observation` | How long the Factory watched |
+| `completion_observation` | The part of that after the work had ended; `completion_settling` is the part spent confirming it |
+| `interruption`, `evidence_recovery`, `server_shutdown`, `evidence_merge` | Each, if it happened |
+
+These passed once, on a clock. **Anything named `cumulative` did not**: it adds up
+agents that worked at the same time, and exceeds the time that passed.
+
+`basis` says how each was obtained. Steps are `measured` into the invocation's
+`measurements` column. An invocation from before that column falls back to
+`timestamps`, which resolve to one second, and a step within one second is
+`unavailable` rather than zero. `native_requests` is the transport's own cost by
+step: each request confirms the connection and starts a client in the container.
+
+Recording the measurements is the one write that may fail without consequence. It
+changes no outcome and never keeps a workspace claimed.
+
+### What the containers actually did
+
+Pinned 2.7.0 on `linux/arm64-musl`, simulated provider, no paid model call. Every
+step there reports different usage, and the metrics were compared per model with
+what the provider's own log says it was asked for and answered:
+
+| Demonstrated | Result |
+| --- | --- |
+| One agent | 2 steps, 1 tool call, equal to the provider's record; accounting `complete` |
+| Parallel and nested agents, three models | 4 sessions to depth 2, 12 steps; input, output, reasoning and cached tokens equal per model. `read` and a nonexistent tool counted as errors |
+| The same with the event stream cut | The same numbers, all `recovered`; retries and permissions `unavailable`, accounting `not_established` |
+| A second prompt in the same session | 1 step and only its usage; outside-step usage `unavailable` |
+| A provider failing with 500 and 401, then a deadline | 4 retries scheduled, where the provider saw the attempt and 3 more; usage for both failing models `unavailable`; accounting `incomplete` |
+| A permission nobody answered | 1 `unanswered` and blocking; the step interrupted |
+| Server killed (the previous chapter's evidence) | Everything `partial`, and no more than the provider's record |
+| Without a server | Every document was produced with no OpenCode server running |
+| No disclosure | no document contained a prompt, content, file name or key canary |
+
+One invocation's cost on that machine, with the work itself taking 6.3 s of 28.0 s:
+preparation 1.8 s, startup 3.2 s, readiness 7.5 s, completion observation 5.4 s,
+recovery 1.4 s, shutdown 1.3 s. It made 66 native requests and spent 20.0 s waiting
+for them. Nothing was optimised.
+
+### Remaining limitations
+
+- **Usage is what the runtime reported**, which for a failed, retried or cut-off
+  attempt is usually nothing. What a provider billed is not established by any of
+  this, and there is no money in it.
+- **Retries and permissions are known from events alone**, and a lost stream loses
+  them.
+- **A retried step's time is that of its last attempt** where the runtime kept it.
+- **A delegation's tool time is not its child's work.** It returns when the child
+  has been started.
+- **`completion_observation` is an estimate**: a difference between a duration on
+  the runtime's clock and one on the Factory's. It is short by the time the
+  submission's answer took, and `unavailable` where the two do not fit.
+- **Waiting for a request is not divided** between Docker, the client and the server.
+- **A form or question is known only if it was blocking when observation ended.**
+- **Measurements are written once, at the end.** An interrupted Factory leaves none.
+- **One invocation at a time.** Nothing aggregates across them.
 
 ## Developing the Factory itself
 
