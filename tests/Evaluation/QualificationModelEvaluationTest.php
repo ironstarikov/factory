@@ -42,6 +42,11 @@ class QualificationModelEvaluationTest extends TestCase
         }
     }
 
+    protected function callsRealProviders(): bool
+    {
+        return true;
+    }
+
     /** @param array<string, mixed> $context */
     #[DataProvider('examples')]
     public function test_the_model_reaches_the_expected_decision(

@@ -1152,6 +1152,10 @@ Model accuracy is a separate, deliberately small concern: `tests/Evaluation/qual
 FACTORY_LIVE_AI_EVALUATION=true php artisan test --testsuite=Evaluation
 ```
 
+Every other test runs without the keys of whoever is running it. The application
+reads `.env`, so the base `TestCase` removes any `FACTORY_ENGINEERING_*` value once
+it has booted, and refuses an HTTP request nothing has faked.
+
 Without that flag these tests skip themselves. There is no benchmarking framework, and the application never branches on the examples.
 
 ### Execution and workspace preparation
