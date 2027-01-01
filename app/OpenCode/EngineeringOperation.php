@@ -39,8 +39,11 @@ use Throwable;
  *  7. the submission intent is persisted, and only then is the prompt sent;
  *  8. execution is supervised to its deadline;
  *  9. work that reached the deadline is interrupted;
- * 10. the server is stopped and its death confirmed;
- * 11. every outcome above is recorded durably, independently.
+ * 10. what the runtime persisted about the invocation is read, while there is
+ *     still a server to read it from;
+ * 11. the server is stopped and its death confirmed;
+ * 12. the events and the persisted state are reconciled into one record;
+ * 13. every outcome above is recorded durably, independently.
  *
  * ## Four outcomes, never folded into one
  *
@@ -58,6 +61,10 @@ use Throwable;
  * collection is gets recorded beside the four outcomes and never among them:
  * failing to instrument an execution neither stops it, nor changes what it is
  * reported to have done, nor goes unsaid.
+ *
+ * The same holds for reconciling them with what the runtime persisted. It is
+ * attempted however execution ended, it is bounded, and it uses the server
+ * that is there: one that is already gone is not started again to be asked.
  *
  * ## One invocation per workspace, and no recovery
  *
@@ -88,6 +95,8 @@ class EngineeringOperation
         private readonly EventAcquisition $acquisition,
         private readonly ExecutionSupervision $supervision,
         private readonly ExecutionHolds $holds,
+        private readonly EvidenceRecovery $recovery,
+        private readonly EvidenceReconciliation $reconciliation,
     ) {}
 
     /**
@@ -251,6 +260,8 @@ class EngineeringOperation
         $shutdown = null;
         $collection = null;
         $collected = null;
+        $persisted = null;
+        $reconciled = null;
         $failure = null;
         $reason = null;
 
@@ -332,7 +343,17 @@ class EngineeringOperation
             $failure = $e instanceof OpenCodeException ? ($e->type ?? 'opencode_failure') : 'workspace_unavailable';
             $reason = $e->getMessage();
         } finally {
-            // 10. The server, whenever one was started. A failure anywhere
+            // 10. The persisted state, while there is a server to ask. An
+            //     interruption that terminated it has already closed that
+            //     door, which is recorded rather than undone.
+            if ($running !== null && ($submission?->accepted() || $submission?->uncertain())) {
+                $record->beginReconciliation();
+                $persisted = $supervised?->interruption?->shutdown !== null
+                    ? PersistedEvidence::unavailable('server_already_terminated')
+                    : $this->recovery->recover($prepared, $running, $submission, fn () => $collection?->drain());
+            }
+
+            // 11. The server, whenever one was started. A failure anywhere
             //     above is exactly the case where a server left running
             //     matters most; an invocation refused before a server existed
             //     has nothing to stop and records no shutdown at all, because
@@ -363,11 +384,24 @@ class EngineeringOperation
                         .'container. It is a client that reads events and performs no engineering work';
                 }
             }
+
+            // 12. Reconciled last, against a journal nothing more will be
+            //     written to.
+            if ($persisted !== null && $submission !== null) {
+                $reconciled = $this->reconciliation->reconcile(
+                    (string) $record->getKey(),
+                    $submission,
+                    $persisted,
+                    $collected,
+                    settled: $supervised !== null && ! $supervised->mayStillBeRunning(),
+                );
+                $record->recordReconciliation($reconciled);
+            }
         }
 
         $notes = [...$notes, ...($supervised?->notes ?? [])];
 
-        // 11. The record is released last, and only once everything above is
+        // 13. The record is released last, and only once everything above is
         //     written. Until it is, the workspace stays claimed by this
         //     invocation, which is what an interrupted Factory leaves behind.
         $recorded = $failure !== null && $submission === null
@@ -387,6 +421,7 @@ class EngineeringOperation
             shutdown: $shutdown,
             serverStarted: $running !== null,
             collection: $collected,
+            reconciliation: $reconciled,
             failure: $failure,
             reason: $reason,
             notes: $notes,

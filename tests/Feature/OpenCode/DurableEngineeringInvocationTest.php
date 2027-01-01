@@ -10,6 +10,7 @@ use App\Models\FactoryRequest;
 use App\OpenCode\CollectionOutcome;
 use App\OpenCode\EngineeringOperation;
 use App\OpenCode\EventJournal;
+use App\OpenCode\EvidenceRecord;
 use App\OpenCode\ExecutionHold;
 use App\OpenCode\ExecutionHolds;
 use App\OpenCode\ExecutionOutcome;
@@ -21,6 +22,7 @@ use App\OpenCode\OpenCodeException;
 use App\OpenCode\OpenCodeInstallation;
 use App\OpenCode\OpenCodeTransport;
 use App\OpenCode\PromptSubmission;
+use App\OpenCode\ReconciliationOutcome;
 use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
@@ -722,6 +724,108 @@ class DurableEngineeringInvocationTest extends TestCase
         $this->assertStringNotContainsString(self::PROMPT, $journal);
         $this->assertStringNotContainsString('sim-canary-DEEPSEEK-0001', $journal);
         $this->assertStringContainsString('"withheld":["tool"]', $journal);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Evidence reconciliation
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_persisted_state_is_reconciled_after_execution_and_before_the_server_is_stopped(): void
+    {
+        $serving = [];
+
+        $this->collecting(function (string $method, string $path) use (&$serving): void {
+            $record = EngineeringInvocation::query()->firstOrFail();
+
+            if ($record->reconciliation_state === ReconciliationOutcome::RECONCILING) {
+                $serving[] = $method.' '.$path;
+                $this->assertNotNull($this->launchedProcess());
+                $this->assertSame(ExecutionOutcome::COMPLETED, $record->execution_state);
+            }
+        });
+
+        $outcome = $this->invoke();
+        $record = $this->recorded($outcome);
+        $evidence = EvidenceRecord::read((string) $record->getKey());
+
+        $this->assertTrue($outcome->successful(), $outcome->summary());
+        $this->assertContains('GET /api/session/'.self::SESSION.'/message', $serving);
+        $this->assertSame([], array_filter($serving, fn (string $request) => ! str_starts_with($request, 'GET ')));
+
+        // The fixture's one step reports no usage, and that is said.
+        $this->assertSame(['usage_not_reported'], $record->reconciliation['reasons']);
+        $this->assertSame(['msg_0002'], array_column($evidence['steps'], 'id'));
+        $this->assertSame($record->native_message_id, $evidence['submission']['message']);
+        $this->assertSame(
+            hash_file('sha256', EvidenceRecord::pathFor((string) $record->getKey())),
+            $record->reconciliation['sha256'],
+        );
+        $this->assertStringContainsString('1 of them recovered', $record->evidenceReconciliation());
+    }
+
+    public function test_a_reconciliation_that_fails_changes_neither_the_execution_nor_the_cleanup(): void
+    {
+        $this->collecting(function (string $method, string $path): void {
+            if (EngineeringInvocation::query()->firstOrFail()->reconciliation_state !== null) {
+                $this->fakeContainer['responses']['/api/session/'.self::SESSION] = ['status' => 500, 'body' => '{}'];
+            }
+        });
+
+        $outcome = $this->invoke();
+        $record = $this->recorded($outcome);
+
+        $this->assertTrue($outcome->successful(), $outcome->summary());
+        $this->assertTrue($outcome->cleanlyStopped());
+        $this->assertNull($record->failure);
+        $this->assertNotSame(ReconciliationOutcome::RECONCILED, $record->reconciliation_state);
+        $this->assertContains('native_history_unreadable', $record->reconciliation['reasons']);
+        $this->assertNotNull(EvidenceRecord::read((string) $record->getKey()));
+    }
+
+    public function test_an_interrupted_execution_is_reconciled_and_stays_an_interrupted_execution(): void
+    {
+        $outcome = $this->invoke(
+            ['/api/session/active' => [$this->answer([]), $this->answer([self::SESSION])]],
+            deadlineMs: 1,
+        );
+
+        $record = $this->recorded($outcome);
+
+        $this->assertFalse($outcome->successful());
+        $this->assertSame(ExecutionOutcome::TIMEOUT, $record->execution_state);
+        $this->assertSame(['recovered' => 1], $record->reconciliation['counts']['steps']);
+    }
+
+    public function test_a_refused_prompt_leaves_nothing_to_reconcile(): void
+    {
+        $outcome = $this->invoke([
+            'POST /api/session/'.self::SESSION.'/prompt' => ['status' => 400, 'body' => '{"_tag":"InvalidRequestError"}'],
+        ]);
+
+        $this->assertNull($outcome->reconciliation);
+        $this->assertSame('none', $this->recorded($outcome)->evidenceReconciliation());
+    }
+
+    public function test_a_reconciliation_its_factory_process_never_finished_is_reported_as_that(): void
+    {
+        $live = $this->stranded(getmypid() ?: null);
+        $live->beginReconciliation();
+        $this->assertSame(ReconciliationOutcome::RECONCILING, $live->refresh()->evidenceReconciliation());
+
+        $live->forceFill(['owner' => ['pid' => 2147483646] + (array) $live->owner])->save();
+        $this->assertSame('never finished', $live->refresh()->evidenceReconciliation());
+    }
+
+    public function test_neither_the_prompt_nor_a_credential_nor_an_answer_reaches_the_evidence_record(): void
+    {
+        $outcome = $this->invoke();
+        $contents = (string) file_get_contents(EvidenceRecord::pathFor($outcome->invocationId));
+
+        foreach ([self::PROMPT, 'Done.', 'sim-canary', 'Factory invocation', '/workspaces/repository'] as $private) {
+            $this->assertStringNotContainsString($private, $contents);
+        }
     }
 
     /*

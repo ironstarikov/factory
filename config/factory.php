@@ -817,6 +817,36 @@ return [
 
         /*
         |----------------------------------------------------------------------
+        | Evidence reconciliation
+        |----------------------------------------------------------------------
+        |
+        | What the runtime persisted about an invocation is read once, after
+        | execution has ended and before the server is stopped, and reconciled
+        | with its event journal into one credential-free record. As with
+        | collection, no value here can change the outcome of the work.
+        |
+        */
+        'reconciliation' => [
+            /*
+            | Where the reconciled records are kept, on the Factory host, one
+            | file per invocation. Nothing here is deleted automatically.
+            */
+            'path' => env('FACTORY_OPENCODE_EVIDENCE', storage_path('factory/evidence')),
+
+            /*
+            | How long reading persisted state may take altogether, in seconds.
+            | It is time the server is kept running after the work is over.
+            | Each request takes about 200 ms and a session needs at least one;
+            | reaching this keeps what was read and records the rest as unread.
+            */
+            'deadline' => env('FACTORY_OPENCODE_RECONCILIATION_DEADLINE', 60),
+
+            // Records per request. The pinned runtime refuses more than 200.
+            'page_size' => env('FACTORY_OPENCODE_RECONCILIATION_PAGE', 50),
+        ],
+
+        /*
+        |----------------------------------------------------------------------
         | Dedicated engineering credentials
         |----------------------------------------------------------------------
         |

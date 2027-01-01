@@ -8,14 +8,8 @@ namespace App\OpenCode;
  * Native events quote prompts, reasoning, tool arguments, tool output, file
  * patches and whatever a provider put in an error body — including, measured,
  * a rejected API key. So nothing is copied and then redacted. Each event type
- * names the fields that may be kept and the shape each must have, and
- * everything else in the payload is never looked at.
- *
- * The shape matters as much as the name. A tool name is chosen by a model and
- * a finish reason by a provider, so an allowlisted field still has to *be* an
- * identifier, a count, an amount, a timestamp or a flag. One that is not is
- * withheld, and its name is recorded so that its absence is not mistaken for
- * the runtime having said nothing.
+ * names the fields that may be kept and the shape each must have, everything
+ * else in the payload is never looked at, and {@see NativeFields} enforces it.
  *
  * A type that is not listed here is kept, as its envelope: identifier, type,
  * time, aggregate, sequence and session. The runtime declares over a hundred
@@ -41,28 +35,6 @@ final readonly class NativeEvent
         'shell' => ['metadata.shellID', 'id'],
     ];
 
-    /** Never the message or the response body: providers quote credentials in both. */
-    private const ERROR = [
-        'error' => ['error.type', 'name'],
-        'error_status' => ['error.status', 'integer'],
-    ];
-
-    private const USAGE = [
-        'tokens_input' => ['tokens.input', 'integer'],
-        'tokens_output' => ['tokens.output', 'integer'],
-        'tokens_reasoning' => ['tokens.reasoning', 'integer'],
-        'tokens_cache_read' => ['tokens.cache.read', 'integer'],
-        'tokens_cache_write' => ['tokens.cache.write', 'integer'],
-        'cost' => ['cost', 'amount'],
-    ];
-
-    private const SELECTION = [
-        'agent' => ['agent', 'name'],
-        'model' => ['model.id', 'name'],
-        'provider' => ['model.providerID', 'name'],
-        'variant' => ['model.variant', 'name'],
-    ];
-
     private const PART = self::STEP + ['ordinal' => ['ordinal', 'integer']];
 
     private const INBOX = ['message' => ['inboxID', 'id']];
@@ -73,13 +45,13 @@ final readonly class NativeEvent
      * @var array<string, array<string, array{0: string, 1: string}>>
      */
     private const FIELDS = [
-        'session.created' => self::SELECTION + [
+        'session.created' => NativeFields::SELECTION + [
             'parent_session' => ['parentID', 'session'],
             'runtime' => ['version', 'name'],
         ],
         'session.forked' => ['parent_session' => ['parentID', 'session']],
-        'session.agent.selected' => self::SELECTION,
-        'session.model.selected' => self::SELECTION,
+        'session.agent.selected' => NativeFields::SELECTION,
+        'session.model.selected' => NativeFields::SELECTION,
         'session.renamed' => [],
         'session.deleted' => [],
         'session.idle' => [],
@@ -96,22 +68,22 @@ final readonly class NativeEvent
 
         'session.execution.started' => [],
         'session.execution.succeeded' => [],
-        'session.execution.failed' => self::ERROR,
+        'session.execution.failed' => NativeFields::ERROR,
         'session.execution.interrupted' => ['reason' => ['reason', 'name']],
 
-        'session.step.started' => self::STEP + self::SELECTION + ['started' => ['started', 'integer']],
+        'session.step.started' => self::STEP + NativeFields::SELECTION + ['started' => ['started', 'integer']],
         'session.step.first-token' => self::STEP,
         'session.step.streamed' => self::STEP,
-        'session.step.ended' => self::STEP + self::USAGE + [
+        'session.step.ended' => self::STEP + NativeFields::USAGE + [
             'finish' => ['finish', 'name'],
             'raw_finish' => ['rawFinish', 'name'],
         ],
-        'session.step.failed' => self::STEP + self::ERROR + self::USAGE,
-        'session.retry.scheduled' => self::STEP + self::ERROR + [
+        'session.step.failed' => self::STEP + NativeFields::ERROR + NativeFields::USAGE,
+        'session.retry.scheduled' => self::STEP + NativeFields::ERROR + [
             'attempt' => ['attempt', 'integer'],
             'retry_at' => ['at', 'integer'],
         ],
-        'session.usage.updated' => self::USAGE,
+        'session.usage.updated' => NativeFields::USAGE,
 
         'session.text.started' => self::PART,
         'session.text.ended' => self::PART,
@@ -123,11 +95,11 @@ final readonly class NativeEvent
         'session.tool.called' => self::TOOL,
         'session.tool.progress' => self::TOOL,
         'session.tool.success' => self::TOOL,
-        'session.tool.failed' => self::TOOL + self::ERROR,
+        'session.tool.failed' => self::TOOL + NativeFields::ERROR,
 
         'session.compaction.started' => ['reason' => ['reason', 'name']],
         'session.compaction.ended' => ['reason' => ['reason', 'name']],
-        'session.compaction.failed' => self::ERROR,
+        'session.compaction.failed' => NativeFields::ERROR,
 
         'experimental.job.updated' => [
             'job' => ['info.id', 'id'],
@@ -204,45 +176,31 @@ final readonly class NativeEvent
         $payload = is_array($event['data'] ?? null) ? $event['data'] : [];
         $withheld = [];
 
-        $keep = function (string $name, array $from, string $path, string $shape) use ($secrets, &$withheld) {
-            $value = data_get($from, $path);
-
-            if ($value === null) {
-                return null;
-            }
-
-            if (self::hasShape($value, $shape) && ! self::carriesSecret($value, $secrets)) {
-                return $value;
-            }
-
-            $withheld[] = $name;
-
-            return null;
+        $keep = function (array $from, array $fields) use ($secrets, &$withheld): array {
+            return NativeFields::keep($from, $fields, $secrets, $withheld);
         };
 
         $session = null;
 
         foreach (self::SESSION_PATHS as $path) {
-            $session ??= $keep('session', $payload, $path, 'session');
+            $session ??= $keep($payload, ['session' => [$path, 'session']])['session'] ?? null;
         }
 
-        $fields = [];
+        $fields = $keep($payload, self::FIELDS[$type] ?? []);
+        $envelope = $keep($event, [
+            'aggregate' => ['durable.aggregateID', 'id'],
+            'sequence' => ['durable.seq', 'count'],
+            'id' => ['id', 'id'],
+            'created' => ['created', 'count'],
+        ]);
 
-        foreach (self::FIELDS[$type] ?? [] as $name => [$path, $shape]) {
-            $value = $keep($name, $payload, $path, $shape);
-
-            if ($value !== null) {
-                $fields[$name] = $value;
-            }
-        }
-
-        $aggregate = $keep('aggregate', $event, 'durable.aggregateID', 'id');
-        $sequence = $keep('sequence', $event, 'durable.seq', 'count');
+        $aggregate = $envelope['aggregate'] ?? null;
+        $sequence = $envelope['sequence'] ?? null;
 
         return new self(
-            id: $keep('id', $event, 'id', 'id'),
+            id: $envelope['id'] ?? null,
             type: $type,
-            createdAt: $keep('created', $event, 'created', 'count'),
+            createdAt: $envelope['created'] ?? null,
             // Half a durable position is not one.
             aggregateId: $sequence === null ? null : $aggregate,
             sequence: $aggregate === null ? null : $sequence,
@@ -278,33 +236,5 @@ final readonly class NativeEvent
             'fields' => $this->fields === [] ? null : $this->fields,
             'withheld' => $this->withheld === [] ? null : $this->withheld,
         ], fn (mixed $value) => $value !== null);
-    }
-
-    private static function hasShape(mixed $value, string $shape): bool
-    {
-        return match ($shape) {
-            'session' => is_string($value) && preg_match('/^ses_[A-Za-z0-9]{1,96}$/D', $value) === 1,
-            'id' => is_string($value) && preg_match('/^[A-Za-z0-9][A-Za-z0-9._:|-]{0,127}$/D', $value) === 1,
-            'name' => is_string($value) && preg_match('#^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$#D', $value) === 1,
-            'integer' => is_int($value),
-            'count' => is_int($value) && $value >= 0,
-            'amount' => is_int($value) || (is_float($value) && is_finite($value)),
-            'flag' => is_bool($value),
-            default => false,
-        };
-    }
-
-    /** @param  array<int, string>  $secrets */
-    private static function carriesSecret(mixed $value, array $secrets): bool
-    {
-        if (is_string($value)) {
-            foreach ($secrets as $secret) {
-                if ($secret !== '' && str_contains($value, $secret)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
     }
 }

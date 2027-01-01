@@ -1113,6 +1113,30 @@ class OpenCodeException extends RuntimeException
         ));
     }
 
+    public static function nativeHistoryUnreadable(string $path): self
+    {
+        return self::because('native_history_unreadable', sprintf(
+            'The execution state the runtime persisted could not be read from "%s". Evidence reconciliation is '
+                .'incomplete, and the engineering work is unaffected.',
+            $path,
+        ));
+    }
+
+    public static function reconciliationDeadlineReached(): self
+    {
+        return self::because('deadline_reached', 'Reading the execution state the runtime persisted reached its '
+            .'deadline. What was read is kept and the rest is recorded as unread.');
+    }
+
+    public static function evidenceRecordUnusable(string $because): self
+    {
+        return self::because('evidence_record_unusable', sprintf(
+            'The reconciled evidence record of this invocation cannot be written: %s. The event journal and the '
+                .'engineering work are unaffected.',
+            $because,
+        ));
+    }
+
     public static function eventJournalUnusable(string $because): self
     {
         return self::because('event_journal_unusable', sprintf(

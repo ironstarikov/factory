@@ -1009,6 +1009,13 @@ supply every metric the milestone lists except the two noted in §17 (retry cons
 in-flight calls), and **a plugin would not fix those** because OpenCode never learns the token counts of
 a failed request. A plugin is therefore **not** recommended.
 
+> **Corrected by milestone 5.1.5b.** `session/stats` covers a time range over the whole data directory and
+> cannot be scoped to an invocation, so it is not used for reconciliation; per-step records are, bounded by the
+> submitted message's position in the session. Session `metadata` identifies the *workspace's* sessions, not the
+> invocation's: a continued session can delegate again to a descendant an earlier invocation created, which then
+> belongs to both. And a retried step's record keeps only the last attempt: that there were retries is known from
+> events alone.
+
 **Recommendation.** Treat the event stream as a **live progress feed** and the persisted session data as
 the **system of record**. At the end of every invocation — and after any disconnect — reconcile from
 `session/stats` plus per-session rows filtered by `metadata.factory_request_id`, storing deltas.

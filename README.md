@@ -30,6 +30,7 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 engineering interruption and timeouts | **Implemented** |
 | OpenCode 2 durable engineering invocation | **Implemented** |
 | OpenCode 2 native event collection | **Implemented** |
+| OpenCode 2 execution evidence reconciliation | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -6713,6 +6714,154 @@ retained at all (`App\Workspaces\StreamedProcess`).
   commands**, taken from the same deadline.
 - **Journals are never deleted.** Each is bounded (256 MB, after which events are
   counted and not recorded) and their number is not.
+
+## Execution evidence reconciliation — OpenCode 2
+
+**Implemented.** After execution ends and before the server is stopped, the
+Factory reads what the runtime *persisted* about the invocation, combines it
+with the event journal, and writes one credential-free record saying which model
+steps and tool calls were this invocation's and how it knows. It adds nothing up:
+totals, prices and billing belong to later work.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\EvidenceRecovery` | Reads persisted state from the running server, bounded, and attributes it. Never raises. |
+| `App\OpenCode\NativeHistory` | Pages of native sessions and messages, over the existing transport. |
+| `App\OpenCode\NativeRecord` | Which fields of those may be kept. Shares its rules with `NativeEvent` through `NativeFields`. |
+| `App\OpenCode\InvocationScope` | Which sessions, from which point, are this invocation's, and on what basis. |
+| `App\OpenCode\ObservedEvidence` | The event journal, read and folded to steps and tool calls. |
+| `App\OpenCode\EvidenceReconciliation` | Merges the two sources and writes the outcome. Never raises. |
+| `App\OpenCode\EvidenceRecord` | The file. |
+
+### Where it happens
+
+1. Execution ends: completed, failed, interrupted, or lost sight of.
+2. The invocation is marked `reconciling`, and persisted state is read with GET
+   requests only, for at most `FACTORY_OPENCODE_RECONCILIATION_DEADLINE` (60 s)
+   altogether. The event stream is still drained between them.
+3. The server is stopped and the journal closed.
+4. The two are merged and the record written.
+
+It runs whenever a prompt was accepted or may have been. If interruption had to
+terminate the server, or the server is gone, there is nothing to ask: the events
+are kept, attributed as far as they can be on their own, and the outcome is
+`unavailable`. **No server is started and no work resumed to recover evidence.**
+
+### Attribution
+
+The invocation begins at **its own submitted message**, found by the identifier
+the Factory chose before sending it, at its position in the runtime's own record
+order. A continued session is read backwards from its end to that message, so its
+history is not even fetched.
+
+| `attributed_by` | Rule |
+| --- | --- |
+| `submitted_message` | The root session, after the submitted message and before any later one. |
+| `created_for_submission` | Persisted state unavailable and the submission's event missed, but the session was created for this prompt. |
+| `delegated` | A tool call of an attributed step names the session, which is newer than the submission. All of it. |
+| `resumed` | The same, for a session that already existed. Only from that delegation on. |
+| `descended` | No tool call names it, but its parent is attributed and it was created within the parent's part of the invocation. |
+
+The rules are applied recursively, and need no event: every session updated since
+the submission is listed, and every delegation is followed. Anything else that was
+active is named under `unattributed` with a reason and **without its numbers**,
+because a number beside an invocation is a number somebody will add. If the
+submitted message is not in the session, nothing is attributed at all, not even
+what the events describe.
+
+### The record
+
+`storage/factory/evidence/<invocation id>.json` (`FACTORY_OPENCODE_EVIDENCE`),
+mode 0600, written whole, once. Its SHA-256, state, reasons and counts are on the
+invocation (`reconciliation_state`, `reconciliation`). The journal is only read.
+
+```json
+{"id":"msg_…","session":"ses_…","source":"corroborated",
+ "agent":"factory-primary","model":"primary","provider":"sim","variant":"default",
+ "finish":"tool-calls","tokens_input":1000,"tokens_output":100,"cost":0.0012,
+ "recovered":["tokens_input","tokens_output","cost","finish"],
+ "events":["started"],
+ "persisted_times":{"created":1798759625000,"completed":1798759625790}}
+```
+
+A step is keyed by session and message, a tool call by session, message and call,
+in both sources, so each is **one entry** however often it was seen.
+
+| `source` | Meaning |
+| --- | --- |
+| `corroborated` | Both sources have it. `recovered` then lists fields only the persisted state supplied. |
+| `recovered` | Only the persisted state has it. No event was seen. |
+| `observed` | Only the events have it. |
+
+- **A recovered step is not a recovered event.** `events` lists what was received,
+  `persisted_times` is the runtime's account, and the collection's own outcome is
+  copied in unimproved. An invocation can be `reconciled` with an `incomplete`
+  collection, and both are true.
+- **A disagreement is under `conflicts` with both values, and the field is absent
+  from the entry.** Timings are not compared: a retried step's persisted beginning
+  is that of its last attempt.
+- **Endings of executions are counted, not paired**, because the two sources share
+  no identifier for them.
+- **`session_totals`** is the runtime's running total for that session alone, and
+  says whether it covers `this_invocation` or `the_whole_session`.
+  `usage_outside_steps` is what no step explains; generating a title is an
+  ordinary model call that leaves no step.
+
+| State | Meaning |
+| --- | --- |
+| `reconciling` | Not finished. Reported as `never finished` if the Factory process is gone. |
+| `reconciled` | Submission found, every session read in full, no disagreement, nothing without an owner, usage reported for every step. |
+| `incomplete` | Anything else, with every reason. |
+| `unavailable` | The runtime answered nothing. |
+
+Reconciliation is a fifth outcome beside submission, execution, interruption and
+cleanup, and none of them consults it.
+
+Fields are extracted by the same allowlist and shape rules as events: no prompt,
+answer, reasoning, tool input or output, title, path or error text is ever kept.
+OpenCode's database is not opened.
+
+### What the containers actually did
+
+Against the pinned 2.7.0 runtime on `linux/arm64-musl` with the simulated
+provider and no paid model call:
+
+| Demonstrated | Result |
+| --- | --- |
+| One agent | `reconciled`; 2 steps and 1 tool call, each corroborated |
+| Parallel and nested descendants | `reconciled`; 4 sessions, 12 steps and 6 tool calls seen by both sources and counted once. The provider's own log held 12 step requests and one title |
+| Subscription killed during execution | collection `incomplete`; 9 steps corroborated and 3 recovered |
+| Subscription killed before the prompt | 1 event collected; all 12 steps, 6 tool calls and the 3 descendants nobody had heard of were recovered |
+| A second prompt in the same session | 4 steps, none of them among the first invocation's 12, including those of an old descendant it delegated to again |
+| A provider refusing a key | execution `failed`, `incomplete (usage_not_reported)`; the step is there with `provider.auth` and 401 |
+| Interrupted at a deadline | execution `timeout`, both steps `aborted` and one without usage, so `incomplete` |
+| Somebody else's prompts on the same server | one in a new session and one in the invocation's own: its 12 steps attributed and every other one named as `unattributed` |
+| Server killed during execution | `unavailable`; 9 steps attributed from events alone |
+| Events lost **and** server killed, in a continued session | `unavailable (boundary_not_established)`, nothing attributed |
+| Cost | 4 to 7 requests and 0.8 to 1.8 s before the server is stopped |
+| No disclosure | no record contained the prompt, content, error text, key or file name canaries |
+
+One run met an unrelated limit of the server lifecycle: Docker stalled past the
+command timeout while a server was being launched, and the launch happened after
+the Factory had given up on it. The next invocation was refused because of the
+stray server, as intended, and `factory:opencode:server --stop` ended it.
+
+### Remaining limitations
+
+- **`reconciled` is about steps, not money.** A provider may bill for an attempt
+  that failed, was retried or was cut off, and the runtime records no usage for
+  any of them. Those make the evidence `incomplete`; they cannot be filled in.
+- **Retries are known from events alone.** If the stream was lost, a retried step
+  is indistinguishable from an ordinary one, and nothing says so.
+- **A server that dies takes the rest with it.** Its database is still in the
+  container, and reading it later would need a server this does not start.
+- **`resumed` and `descended` compare the runtime's own timestamps**, to the
+  millisecond. The root's boundary does not.
+- **Completion detection does not wait for a resumed descendant as such.** It
+  recognises descendants by creation time. In the measured case the parent was
+  itself waiting for the answer; a historical descendant resumed in the background
+  could outlast what supervision considers finished.
+- **Records are never deleted**, like journals, and there is one per invocation.
 
 ## Developing the Factory itself
 

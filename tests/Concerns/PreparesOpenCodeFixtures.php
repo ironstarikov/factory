@@ -86,6 +86,7 @@ trait PreparesOpenCodeFixtures
         // Outside the cache, whose contents tests assert about.
         $this->eventJournals ??= $this->openCodeTemporaryDirectory();
         config()->set('factory.opencode.collection.path', $this->eventJournals);
+        config()->set('factory.opencode.reconciliation.path', $this->eventJournals.'/evidence');
         config()->set('factory.opencode.version', $version);
 
         $releases = [];

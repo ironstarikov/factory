@@ -72,6 +72,11 @@ final readonly class InvocationOutcome
          * below reads it except to report it.
          */
         public ?CollectionOutcome $collection = null,
+        /**
+         * How far that was reconciled with what the runtime persisted, when a
+         * prompt may have reached it. About the evidence too.
+         */
+        public ?ReconciliationOutcome $reconciliation = null,
         /** The named failure that ended the invocation early, when one did. */
         public ?string $failure = null,
         /** One sentence about it, written by the Factory. */
@@ -204,6 +209,7 @@ final readonly class InvocationOutcome
             'server_started' => $this->serverStarted,
             'server_stopped' => $this->cleanlyStopped(),
             'event_collection' => $this->collection?->summary() ?? 'not begun',
+            'evidence_reconciliation' => $this->reconciliation?->summary() ?? 'not begun',
             'workspace_held' => $this->requiresAdministrativeResolution(),
             'durably_recorded' => $this->recorded,
             'failure' => $this->failure,

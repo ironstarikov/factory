@@ -7,6 +7,7 @@ use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\WorkspaceException;
 use Illuminate\Contracts\Process\InvokedProcess;
+use Throwable;
 
 /**
  * The Factory's OpenCode 2 configuration and credential management.
@@ -286,6 +287,29 @@ class OpenCodeConfiguration
         $configuration ??= $this->approved();
 
         return EngineeringCredentials::resolve($configuration, $this->credentialMappings(), $agent, $providers);
+    }
+
+    /**
+     * Every value delivered to one running server that must never be recorded.
+     *
+     * A field allowlist is what keeps credentials out of evidence. This is the
+     * second lock, for a runtime or a model that puts one where an identifier
+     * belongs.
+     *
+     * @return array<int, string>
+     */
+    public function deliveredSecrets(ServerConnection $connection): array
+    {
+        $secrets = [$connection->password()];
+
+        try {
+            $secrets = [...$secrets, ...array_values($this->credentialsFor()->variables())];
+        } catch (Throwable) {
+            // A configuration that names a credential nobody mapped was
+            // refused long before a server existed.
+        }
+
+        return array_values(array_filter($secrets, fn (string $secret) => $secret !== ''));
     }
 
     /**

@@ -3,7 +3,6 @@
 namespace App\OpenCode;
 
 use App\Workspaces\PreparedWorkspace;
-use Throwable;
 
 /**
  * Begins collecting the native events of one engineering invocation.
@@ -38,35 +37,12 @@ class EventAcquisition
         $collection = new EventCollection(
             invocationId: $invocationId,
             subscribe: fn (): OpenCodeStream => $this->transport->stream($prepared, $running->connection, self::PATH),
-            secrets: $this->secrets($running),
+            secrets: $this->configuration->deliveredSecrets($running->connection),
             continued: $continued,
         );
 
         $collection->begin();
 
         return $collection;
-    }
-
-    /**
-     * Every value this invocation delivered that must never be recorded.
-     *
-     * The field allowlist is what keeps credentials out of the journal. This
-     * is the second lock, for a runtime or a model that puts one where an
-     * identifier belongs.
-     *
-     * @return array<int, string>
-     */
-    private function secrets(RunningServer $running): array
-    {
-        $secrets = [$running->connection->password()];
-
-        try {
-            $secrets = [...$secrets, ...array_values($this->configuration->credentialsFor()->variables())];
-        } catch (Throwable) {
-            // A configuration that names a credential nobody mapped was
-            // refused long before a server existed.
-        }
-
-        return array_values(array_filter($secrets, fn (string $secret) => $secret !== ''));
     }
 }

@@ -7,6 +7,7 @@ use App\OpenCode\CollectionOutcome;
 use App\OpenCode\EngineeringSelection;
 use App\OpenCode\InvocationSnapshot;
 use App\OpenCode\PromptSubmission;
+use App\OpenCode\ReconciliationOutcome;
 use App\OpenCode\RunningServer;
 use App\OpenCode\RuntimeConfiguration;
 use App\OpenCode\ServerReadiness;
@@ -92,6 +93,7 @@ class EngineeringInvocation extends Model
             'shutdown_confirmed' => 'boolean',
             'held' => 'boolean',
             'collection' => 'array',
+            'reconciliation' => 'array',
             'notes' => 'array',
             'prepared_at' => 'datetime',
             'server_started_at' => 'datetime',
@@ -368,6 +370,43 @@ class EngineeringInvocation extends Model
         ))->summary();
     }
 
+    /** That persisted state is being read, before there is an account of it. */
+    public function beginReconciliation(): bool
+    {
+        return $this->write(['reconciliation_state' => ReconciliationOutcome::RECONCILING]);
+    }
+
+    /** How far the evidence was reconciled. Never read as an outcome of the work. */
+    public function recordReconciliation(ReconciliationOutcome $reconciliation): bool
+    {
+        return $this->write([
+            'reconciliation_state' => $reconciliation->state,
+            'reconciliation' => $this->encodeJson($reconciliation->describe()),
+        ]);
+    }
+
+    /**
+     * How far this invocation's evidence was reconciled.
+     *
+     * An interrupted Factory process never finished, and nothing finishes it
+     * later: the events it had collected are still in the journal, and the
+     * server it would have asked is not started again to be asked.
+     */
+    public function evidenceReconciliation(): string
+    {
+        return match (true) {
+            $this->reconciliation_state === null => 'none',
+            $this->reconciliation === null => $this->isResolved() || $this->ownerAlive() === false
+                ? 'never finished'
+                : (string) $this->reconciliation_state,
+            default => (new ReconciliationOutcome(
+                state: (string) $this->reconciliation_state,
+                reasons: (array) ($this->reconciliation['reasons'] ?? []),
+                counts: (array) ($this->reconciliation['counts'] ?? []),
+            ))->summary(),
+        };
+    }
+
     /** One sentence the Factory wrote about something it could not establish. */
     public function note(string $note): bool
     {
@@ -574,6 +613,7 @@ class EngineeringInvocation extends Model
             'interruption_state' => $this->interruption_state ?? 'none',
             'shutdown_confirmed' => $this->shutdown_confirmed,
             'event_collection' => $this->eventCollection(),
+            'evidence_reconciliation' => $this->evidenceReconciliation(),
             'held' => (bool) $this->held,
             'failure' => $this->failure ?? 'none',
             'resolved_at' => $this->resolved_at?->toIso8601String() ?? 'not resolved',
