@@ -18,6 +18,11 @@ namespace App\OpenCode;
  * | `resumed` | It existed before, and this invocation's own work delegated to it again. Only from that call onwards. |
  * | `descended` | Created during this invocation by a session already admitted, and no surviving record of the call. |
  *
+ * The last three are decided here, by {@see self::childrenOf()} and
+ * {@see self::admitChild()}, for everything that asks the runtime: detecting
+ * completion, interrupting, and reading evidence afterwards. What one of them
+ * waits for is therefore what another stops and what the third attributes.
+ *
  * Boundaries inside a session are the runtime's clock, or a position in the
  * event journal, and never the Factory's own time.
  */
@@ -53,6 +58,72 @@ final class InvocationScope
         ?int $before = null,
     ): void {
         $this->sessions[$sessionId] ??= compact('basis', 'from', 'until', 'after', 'before');
+    }
+
+    /**
+     * Every session that persisted model steps delegated to, and when first.
+     *
+     * @param  iterable<NativeRecord>  $records  Of one session, and only this invocation's.
+     * @return array<string, int|null>
+     */
+    public static function delegationsIn(iterable $records): array
+    {
+        $delegations = [];
+
+        foreach ($records as $record) {
+            foreach ($record->tools as $tool) {
+                if (isset($tool['child_session'])) {
+                    $delegations[$tool['child_session']] ??= $tool['created'] ?? $record->createdAt;
+                }
+            }
+        }
+
+        return $delegations;
+    }
+
+    /**
+     * Every session an admitted session gave work to during the invocation.
+     *
+     * @param  int  $boundary  The runtime's clock as of the submitted message.
+     * @param  array<string, int|null>  $delegations  What the parent's own work is known to have delegated, and when.
+     * @param  array<string, array{parent: string|null, created: int|null}>  $sessions  Every session the runtime lists.
+     * @return array<string, int|null> The session, and when it was delegated to if a delegation names it.
+     */
+    public function childrenOf(string $parent, int $boundary, array $delegations, array $sessions): array
+    {
+        foreach ($sessions as $id => $session) {
+            if ($session['parent'] === $parent
+                && $session['created'] !== null
+                && $session['created'] >= ($this->from($parent) ?? $boundary)) {
+                $delegations[$id] ??= null;
+            }
+        }
+
+        return $delegations;
+    }
+
+    /**
+     * Admit one of those, or say why it cannot be.
+     *
+     * One created since the boundary is the invocation's altogether. One that
+     * is older is the invocation's from the delegation on, and without a
+     * delegation to date it from it is not admitted at all.
+     */
+    public function admitChild(string $child, int $boundary, ?int $createdAt, ?int $delegatedAt): ?string
+    {
+        if ($createdAt === null) {
+            return 'creation_time_unknown';
+        }
+
+        if ($createdAt >= $boundary) {
+            $this->admit($child, $delegatedAt === null ? self::DESCENDED : self::DELEGATED);
+        } elseif ($delegatedAt !== null) {
+            $this->admit($child, self::RESUMED, from: $delegatedAt);
+        } else {
+            return 'delegation_time_unknown';
+        }
+
+        return null;
     }
 
     public function has(string $sessionId): bool

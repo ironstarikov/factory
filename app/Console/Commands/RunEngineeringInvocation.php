@@ -196,6 +196,17 @@ class RunEngineeringInvocation extends Command
             );
         }
 
+        if ($outcome->serverUnresolved) {
+            $this->components->error(
+                'This workspace still claims an OpenCode server that was NOT confirmed stopped, and one may yet appear '
+                    .'in its container. No instruction was submitted, and nothing will start there until it is '
+                    .'resolved: stop it with "factory:opencode:server <request> --stop", and then, if the workspace '
+                    .'is held, release it with "factory:opencode:hold <request> --release".'
+            );
+
+            return;
+        }
+
         if ($outcome->requiresAdministrativeResolution()) {
             $this->components->error(sprintf(
                 'This workspace is now HELD against further engineering execution: %s Inspect that container — what '

@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\OpenCode;
 
+use App\OpenCode\ExecutionHolds;
 use App\OpenCode\OpenCodeConfiguration;
 use App\OpenCode\OpenCodeException;
 use App\OpenCode\OpenCodeInstallation;
@@ -11,6 +12,8 @@ use App\OpenCode\ServerStatus;
 use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
+use App\Workspaces\WorkspaceException;
+use Closure;
 use Tests\Concerns\PreparesDevContainerFixtures;
 use Tests\Concerns\PreparesOpenCodeFixtures;
 use Tests\TestCase;
@@ -862,6 +865,108 @@ class ServerLifecycleTest extends TestCase
 
     /*
     |--------------------------------------------------------------------------
+    | A launch nobody saw finish
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_a_stalled_launch_is_revoked_so_that_it_can_never_start_a_server(): void
+    {
+        $this->fakeContainer(['launch' => 'stalls']);
+
+        $this->assertSame('operation_timed_out', $this->failedStart()->type);
+
+        // It is over because it was revoked, and not because nothing was there.
+        $this->assertNull($this->ownershipRecord());
+
+        $this->performStalledLaunch();
+
+        $this->assertSame([], $this->containerProcesses());
+        $this->server()->start($this->prepared);
+    }
+
+    public function test_a_stalled_launch_that_did_start_a_server_has_it_terminated(): void
+    {
+        $this->fakeContainer(['launch' => 'stalls']);
+        $this->beforeConcludingTheLaunch(fn () => $this->performStalledLaunch());
+
+        $this->assertSame('operation_timed_out', $this->failedStart()->type);
+
+        $this->assertNotNull($this->invocationContaining('outcome=already_gone'));
+        $this->assertSame([], $this->containerProcesses());
+        $this->assertNull($this->ownershipRecord());
+    }
+
+    public function test_a_launch_still_being_performed_stays_unresolved_and_bars_the_workspace(): void
+    {
+        $this->fakeContainer(['launch' => 'stalls', 'launching' => '1399']);
+        $this->beforeConcludingTheLaunch(function (): void {
+            // It has claimed its launch and has not started anything yet.
+            $this->fakeContainer(['claims' => [$this->ownershipRecord()['launch_claim']]]);
+        });
+
+        $failure = $this->failedStart();
+
+        $this->assertSame('server_cleanup_unconfirmed', $failure->type);
+        $this->assertStringContainsString('1399', $failure->getMessage());
+        $this->assertSame(ServerOwnership::STARTING, $this->ownershipRecord()['state']);
+        $this->assertSame('execution_held', $this->failedStart()->type);
+
+        // Stopping it is no more entitled to call it over.
+        try {
+            $this->server()->stop($this->prepared);
+            $this->fail('A launch still being performed was confirmed stopped.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('server_termination_unconfirmed', $e->type);
+        }
+
+        $this->assertNotNull($this->ownershipRecord());
+
+        // Once it is over it can be stopped, and the hold is still a human's.
+        $this->fakeContainer(['launching' => '']);
+        $this->server()->stop($this->prepared);
+
+        $this->assertNull($this->ownershipRecord());
+        $this->assertSame('execution_held', $this->failedStart()->type);
+    }
+
+    public function test_a_container_that_stopped_answering_leaves_the_launch_unresolved(): void
+    {
+        $this->fakeContainer(['launch' => 'stalls']);
+        $this->beforeConcludingTheLaunch(fn () => $this->fakeContainer(['failures' => ['exec']]));
+
+        $this->assertSame('server_cleanup_unconfirmed', $this->failedStart()->type);
+        $this->assertNotNull($this->ownershipRecord());
+        $this->assertTrue(app(ExecutionHolds::class)->held($this->prepared));
+    }
+
+    public function test_stopping_an_interrupted_launch_also_revokes_it(): void
+    {
+        $this->writeInterruptedLaunch();
+
+        $shutdown = $this->server()->stop($this->prepared);
+
+        $this->assertStringContainsString('can no longer begin', implode(' ', $shutdown->verified));
+        $this->assertNull($this->ownershipRecord());
+    }
+
+    public function test_a_launch_recorded_without_a_claim_is_never_confirmed_over(): void
+    {
+        $this->writeRecordWith([
+            'state' => ServerOwnership::STARTING, 'pid' => null, 'start_ticks' => null, 'launch_claim' => null,
+        ]);
+
+        try {
+            $this->server()->stop($this->prepared);
+            $this->fail('A launch that could not be revoked was confirmed stopped.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('server_termination_unconfirmed', $e->type);
+        }
+
+        $this->assertNotNull($this->ownershipRecord());
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Coordination
     |--------------------------------------------------------------------------
     */
@@ -1002,6 +1107,32 @@ class ServerLifecycleTest extends TestCase
     |--------------------------------------------------------------------------
     */
 
+    private function failedStart(): OpenCodeException|WorkspaceException
+    {
+        try {
+            $this->server()->start($this->prepared);
+        } catch (OpenCodeException|WorkspaceException $e) {
+            return $e;
+        }
+
+        $this->fail('The server was started.');
+    }
+
+    /** Something that happens in the container after the Factory gives up on a launch and before it looks. */
+    private function beforeConcludingTheLaunch(Closure $happens): void
+    {
+        $this->fakeDevContainerTooling($this->workspace, [
+            'docker' => function (array $arguments) use (&$happens) {
+                if ($happens !== null && str_contains(implode(' ', $arguments), 'claim=revoked')) {
+                    [$now, $happens] = [$happens, null];
+                    $now();
+                }
+
+                return $this->answerContainer($arguments);
+            },
+        ]);
+    }
+
     /** A record left behind by a Factory killed between launching and recording. */
     private function writeInterruptedLaunch(string $marker = 'f1e2d3c4b5a697887766554433221100'): string
     {
@@ -1038,6 +1169,7 @@ class ServerLifecycleTest extends TestCase
             'start_ticks' => '910000',
             'version' => '2.7.0',
             'configuration_sha256' => null,
+            'launch_claim' => '/opt/factory/state/factory-launch-f1e2d3c4b5a697887766554433221100',
         ], $overrides);
 
         is_dir(dirname($path)) || mkdir(dirname($path), 0o700, true);

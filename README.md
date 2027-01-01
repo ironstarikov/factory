@@ -4500,6 +4500,27 @@ An interrupted launch is resolved by stopping it, which is not reclaiming it:
 nothing is adopted, continued or restarted, and a process is only ever
 signalled after satisfying the same identity requirements a recorded one does.
 
+**A launch that did not answer has not failed.** Giving up on `docker exec`
+ends the host's client and nothing else: Docker was measured performing a
+launch after the client had timed out and the container had been swept clear. So
+every launch first has to create a directory named after its marker, beside the
+server's log, and the ownership record names it (`launch_claim`). Creating a
+directory is atomic, which leaves three cases when a launch was not seen to
+finish:
+
+| The claim | Meaning | Outcome |
+| --- | --- | --- |
+| The Factory creates it | The launch had not begun. Whenever it arrives it finds the claim taken and does nothing. | Resolved, after a sweep |
+| The launch has it, and no process is performing the launch | It is over, and whatever it started is there to be found. | Resolved, after a sweep that terminates what it finds |
+| Anything else | It is still being performed, the container could not answer, or the record predates claims. | **Unresolved** |
+
+Unresolved, the ownership record stays and the workspace is held, so nothing
+else starts there; an invocation reports its server as not confirmed stopped.
+No launcher is ever killed and nothing looks again by itself. An operator runs
+`factory:opencode:server <request> --stop`, which has to establish the same two
+things, and then `factory:opencode:hold <request> --release`. Revoked claims are
+left in the container on purpose: removing one would un-revoke it.
+
 ### Authentication, and where the password is not
 
 The server authenticates with HTTP Basic, username `opencode`, password from
@@ -5857,8 +5878,12 @@ earlier failures. None of it is this prompt's execution, and none of it is
 allowed to establish this prompt's completion.
 
 The anchor does all of that work. A descendant is admitted to the tree when it
-was created at or after the anchor — or when it is demonstrably part of the
-work happening *now*, which covers a child the runtime is continuing. A
+was created at or after the anchor, or when this prompt's own work delegated to
+it again, and then only from that delegation on. Those are the rules evidence is
+attributed by, and the same code applies them. That an older child is running is
+not enough: an earlier prompt's background work runs on in the same tree. Which
+of the two it is, only the delegating session's own messages say, and they are
+read only when the runtime has touched a session nothing else explains. A
 failure is attributed only when the session carrying it was updated at or after
 the anchor. And the evidence rule above is what refuses to read an older
 assistant message as proof that the latest instruction ran. There is no
@@ -6464,7 +6489,8 @@ the workspace until a human looks at the container.
   it. Nothing is ever resubmitted to find out, idempotent route or not.
 - **Interruption is scoped to the invocation's anchor.** It now receives the
   same boundary completion used, so a continued session's historical
-  descendants are not adopted into this invocation and stopped on its behalf.
+  descendants are not adopted into this invocation and stopped on its behalf,
+  while one that this invocation delegated to again is.
 - **An interrupted Factory is told apart from a finished invocation.** A row in
   a non-terminal state whose owning host process is gone is an interrupted
   Factory, and the refusal says which of three situations it is: a live process
@@ -6843,8 +6869,8 @@ provider and no paid model call:
 
 One run met an unrelated limit of the server lifecycle: Docker stalled past the
 command timeout while a server was being launched, and the launch happened after
-the Factory had given up on it. The next invocation was refused because of the
-stray server, as intended, and `factory:opencode:server --stop` ended it.
+the Factory had given up on it. Such a launch is now revoked, or stays
+[unresolved](#the-interruption-window-and-the-marker-that-closes-it).
 
 ### Remaining limitations
 
@@ -6857,10 +6883,8 @@ stray server, as intended, and `factory:opencode:server --stop` ended it.
   container, and reading it later would need a server this does not start.
 - **`resumed` and `descended` compare the runtime's own timestamps**, to the
   millisecond. The root's boundary does not.
-- **Completion detection does not wait for a resumed descendant as such.** It
-  recognises descendants by creation time. In the measured case the parent was
-  itself waiting for the answer; a historical descendant resumed in the background
-  could outlast what supervision considers finished.
+- **An earlier prompt's background work is neither waited for nor interrupted.**
+  It ends with the server, which is stopped when the invocation is over.
 - **Records are never deleted**, like journals, and there is one per invocation.
 
 ## Developing the Factory itself

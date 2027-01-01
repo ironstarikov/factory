@@ -254,6 +254,7 @@ class EngineeringOperation
     ): InvocationOutcome {
         $notes = [];
         $running = null;
+        $unresolved = false;
         $verified = null;
         $submission = null;
         $supervised = null;
@@ -342,6 +343,10 @@ class EngineeringOperation
         } catch (OpenCodeException|WorkspaceException $e) {
             $failure = $e instanceof OpenCodeException ? ($e->type ?? 'opencode_failure') : 'workspace_unavailable';
             $reason = $e->getMessage();
+            // No handle came back, and the workspace still claims a server:
+            // that is a server nobody can account for and not one that was
+            // never started.
+            $unresolved = $running === null && $this->server->claimed($prepared);
         } finally {
             // 10. The persisted state, while there is a server to ask. An
             //     interruption that terminated it has already closed that
@@ -371,6 +376,12 @@ class EngineeringOperation
                 }
 
                 $record->recordShutdown($shutdown, $note);
+            } elseif ($unresolved) {
+                $notes[] = $note = 'the private server was NOT confirmed stopped: its launch was never resolved. Its '
+                    .'ownership record was deliberately retained, which refuses the next start in this workspace '
+                    .'until an operator resolves it.';
+
+                $record->recordShutdown(null, $note, held: $this->holds->held($prepared));
             }
 
             // The stream ends with the server, so what is left of it is read
@@ -420,6 +431,7 @@ class EngineeringOperation
             supervised: $supervised,
             shutdown: $shutdown,
             serverStarted: $running !== null,
+            serverUnresolved: $unresolved,
             collection: $collected,
             reconciliation: $reconciled,
             failure: $failure,

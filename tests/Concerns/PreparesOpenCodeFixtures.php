@@ -3,8 +3,12 @@
 namespace Tests\Concerns;
 
 use Illuminate\Http\Client\Factory as HttpFactory;
+use Illuminate\Process\Exceptions\ProcessTimedOutException;
+use Illuminate\Process\FakeProcessResult;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
+use Symfony\Component\Process\Exception\ProcessTimedOutException as SymfonyTimeoutException;
+use Symfony\Component\Process\Process as SymfonyProcess;
 
 /**
  * Deterministic OpenCode release archives, and a fake container to install
@@ -321,6 +325,11 @@ trait PreparesOpenCodeFixtures
             // an endpoint that rejects the password, a process that survives
             // SIGKILL, and a process table that cannot be read.
             'launch' => 'ok',
+            // The launch claims the container holds, a launch Docker accepted
+            // and has not performed yet, and whether one is being performed.
+            'claims' => [],
+            'stalledLaunch' => null,
+            'launching' => '',
             'http' => 'ok',
             // Scripted API answers, as "METHOD /path" or "/path" => status
             // and body, for the transport's own tests.
@@ -452,6 +461,7 @@ trait PreparesOpenCodeFixtures
             // probe's own marker.
             str_contains($script, 'logdir=yes') => $this->answerPreflight($command),
             str_contains($script, 'launch=no_directory') => $this->answerLaunch($command),
+            str_contains($script, 'claim=revoked') => $this->answerLaunchConclusion($command),
             str_contains($script, 'alive=recycled') => $this->answerIdentity($command),
             str_contains($script, 'pids=%s') => $this->answerSweep($command),
             str_contains($script, 'orphans=%s') => $this->answerResidue($command),
@@ -892,9 +902,26 @@ trait PreparesOpenCodeFixtures
     /** Start a server: a new process in the table, carrying the launch marker. */
     private function answerLaunch(array $command): mixed
     {
-        [$bin, , , $port] = array_pad($this->scriptArguments($command), 4, '');
+        [$bin, , , $port, , $claim] = array_pad($this->scriptArguments($command), 6, '');
 
         $outcome = (string) $this->fakeContainer['launch'];
+
+        // The host's client reaches its deadline and is gone. What it asked
+        // for is still Docker's to perform, whenever it gets round to it.
+        if ($outcome === 'stalls') {
+            $this->fakeContainer['stalledLaunch'] = [$command, $this->lastExec];
+
+            throw new ProcessTimedOutException(
+                new SymfonyTimeoutException(new SymfonyProcess(['docker', 'exec']), SymfonyTimeoutException::TYPE_GENERAL),
+                new FakeProcessResult(exitCode: 143),
+            );
+        }
+
+        if (in_array($claim, $this->fakeContainer['claims'], true)) {
+            return Process::result("launch=revoked\n");
+        }
+
+        $this->fakeContainer['claims'][] = $claim;
 
         if ($outcome !== 'ok') {
             return Process::result('launch='.$outcome."\npid=".$this->fakeContainer['nextPid']."\n");
@@ -916,6 +943,34 @@ trait PreparesOpenCodeFixtures
         ];
 
         return Process::result(sprintf("launch=ok\npid=%d\nticks=%s\n", $pid, $ticks));
+    }
+
+    /** Docker finally performs the launch nobody is waiting for any more. */
+    protected function performStalledLaunch(): void
+    {
+        [$command, $exec] = $this->fakeContainer['stalledLaunch'];
+
+        $this->fakeContainer(['launch' => 'ok', 'stalledLaunch' => null]);
+        $this->lastExec = $exec;
+        $this->answerLaunch($command);
+    }
+
+    /** Take the claim a launch would need, or say that the launch has it. */
+    private function answerLaunchConclusion(array $command): mixed
+    {
+        [$claim] = $this->scriptArguments($command);
+
+        if (! in_array($claim, $this->fakeContainer['claims'], true)) {
+            $this->fakeContainer['claims'][] = $claim;
+
+            return Process::result("claim=revoked\n");
+        }
+
+        return Process::result(sprintf(
+            "claim=taken\nself=yes\nunreadable=%d\nlaunching=%s\n",
+            $this->fakeContainer['unreadable'],
+            $this->fakeContainer['launching'],
+        ));
     }
 
     /** Whether the process a record names is the process that was launched. */

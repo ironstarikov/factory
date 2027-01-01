@@ -32,9 +32,11 @@ namespace App\OpenCode;
  * ## The clock is the runtime's
  *
  * A continued session already has descendants from earlier prompts and they
- * are not this operation's. A child is admitted when it was created at or
- * after the operation's anchor, or when it is demonstrably part of the work
- * happening now — running, or carrying an outstanding job. Every timestamp
+ * are not this operation's. A child is admitted by the same rules evidence is
+ * attributed by, which are {@see InvocationScope}'s: it was created by this
+ * operation's own work, or this operation's own work delegated to it again.
+ * That it is running is not enough, because an earlier prompt's background
+ * work runs on in the same tree and wakes the same root. Every timestamp
  * compared here is one the runtime reported, because mixing two clocks to
  * decide what is historical is how last week's subagent becomes this
  * invocation's.
@@ -47,82 +49,147 @@ final readonly class SessionTree
      */
     public function __construct(
         public array $ids,
-        public array $parents = [],
+        public array $parents,
+        /** Which of them, from when, and on what basis. Never changed once it is here. */
+        private InvocationScope $scope,
     ) {}
 
     /** One root session and nothing discovered under it yet. */
     public static function rootedAt(string $sessionId): self
     {
-        return new self([$sessionId]);
+        $scope = new InvocationScope;
+        $scope->admit($sessionId, InvocationScope::SUBMITTED);
+
+        return new self([$sessionId], [], $scope);
     }
 
     /**
      * Grow a tree from what the runtime now reports.
      *
-     * Recursive by `parentID`, repeated until it stops growing, so a nested
-     * descendant is reached in the same pass as its parent. Jobs contribute
-     * too, and frequently first: a subagent job names its parent in
-     * `sessionID` and its child in `childSessionID`, and the job route is
-     * where a brand-new descendant usually appears before the session list has
-     * caught up with it.
+     * Recursive, repeated until it stops growing, so a nested descendant is
+     * reached in the same pass as its parent. Jobs contribute too, and
+     * frequently first: a subagent job names its parent in `sessionID` and its
+     * child in `childSessionID`, says when the work was given, and is where a
+     * brand-new descendant usually appears before the session list has caught
+     * up with it.
      *
      * @param  array<string, NativeSession>  $sessions  The runtime's session list, by id.
      * @param  array<int, NativeJob>  $jobs  Every background job the runtime is carrying.
-     * @param  array<int, string>  $active  The sessions the runtime reports running.
      * @param  int  $since  The runtime's own clock, as of the operation's anchor.
+     * @param  array<string, array<string, int|null>>  $delegations  By delegating session, what its work delegated to.
      */
-    public function expand(array $sessions, array $jobs, array $active, int $since): self
+    public function expand(array $sessions, array $jobs, int $since, array $delegations = []): self
     {
-        $current = array_fill_keys($this->ids, true);
+        $scope = clone $this->scope;
         $parents = $this->parents;
+        $listed = array_map(
+            fn (NativeSession $session): array => ['parent' => $session->parentID, 'created' => $session->createdAt],
+            $sessions,
+        );
 
         do {
-            $added = false;
+            $before = count($scope->sessions());
 
-            foreach ($sessions as $id => $session) {
-                if (isset($current[$id]) || $session->parentID === null || ! isset($current[$session->parentID])) {
-                    continue;
+            foreach ($scope->sessions() as $parent) {
+                $given = $delegations[$parent] ?? [];
+
+                foreach ($jobs as $job) {
+                    $child = $job->worksOn();
+
+                    if ($child !== null && $job->sessionId === $parent && $job->outstanding()
+                        && self::startedWithin($job, $scope->from($parent) ?? $since)) {
+                        $given[$child] ??= $job->startedAt;
+                    }
                 }
 
-                $working = in_array($id, $active, true) || self::hasOutstandingJob($id, $jobs);
+                foreach ($scope->childrenOf($parent, $since, $given, $listed) as $child => $at) {
+                    if ($scope->has($child)) {
+                        continue;
+                    }
 
-                if ($working || $session->createdAt === null || $session->createdAt >= $since) {
-                    $current[$id] = true;
-                    $parents[$id] = $session->parentID;
-                    $added = true;
+                    if (($listed[$child]['created'] ?? null) === null) {
+                        // Work that is known to be there and is not described
+                        // yet is waited for. Evidence, which is read when
+                        // nothing more will be learned, leaves it out.
+                        $scope->admit($child, InvocationScope::DELEGATED, from: $at);
+                    } elseif ($scope->admitChild($child, $since, $listed[$child]['created'], $at) !== null) {
+                        continue;
+                    }
+
+                    $parents[$child] = $parent;
                 }
             }
 
-            foreach ($jobs as $job) {
-                $child = $job->worksOn();
-
-                if ($child === null || isset($current[$child]) || $job->sessionId === null) {
-                    continue;
-                }
-
-                // A job whose parent is in the tree names a descendant, which
-                // the session list may not have caught up with yet.
-                if (isset($current[$job->sessionId]) && $job->outstanding()) {
-                    $current[$child] = true;
-                    $parents[$child] = $job->sessionId;
-                    $added = true;
+            foreach ($listed as $id => $session) {
+                if ($session['created'] === null && $session['parent'] !== null
+                    && $scope->has($session['parent']) && ! $scope->has($id)) {
+                    $scope->admit($id, InvocationScope::DESCENDED);
+                    $parents[$id] = $session['parent'];
                 }
             }
-        } while ($added);
+        } while (count($scope->sessions()) > $before);
 
-        return new self(array_keys($current), $parents);
+        return new self($scope->sessions(), $parents, $scope);
     }
 
-    /** Whether any outstanding job names this session. @param  array<int, NativeJob>  $jobs */
-    public static function hasOutstandingJob(string $sessionId, array $jobs): bool
+    /**
+     * Whether the runtime has touched a session, since the anchor, that this
+     * tree does not explain.
+     *
+     * It may be an older descendant that was just delegated to again, which
+     * only the delegating session's own records can say. It may as well be an
+     * earlier invocation's work still running, or somebody else's entirely.
+     *
+     * @param  array<string, NativeSession>  $sessions
+     * @param  array<int, NativeJob>  $jobs
+     * @param  array<int, string>  $active
+     */
+    public function leavesUnexplained(array $sessions, array $jobs, array $active, int $since): bool
     {
+        $busy = $active;
+
         foreach ($jobs as $job) {
-            if ($job->outstanding() && in_array($sessionId, $job->sessions(), true)) {
-                return true;
+            if ($job->outstanding() && $job->worksOn() !== null) {
+                $busy[] = $job->worksOn();
             }
         }
 
-        return false;
+        foreach ($sessions as $id => $session) {
+            if (($session->updatedAt ?? $since) >= $since) {
+                $busy[] = $id;
+            }
+        }
+
+        return array_diff($busy, $this->ids) !== [];
+    }
+
+    /**
+     * Whether a background job is this operation's.
+     *
+     * A job names the session that started it, and a root carries on being
+     * the parent of whatever an earlier prompt left running in it. So the
+     * session a job works on decides, and for a job that works on none, or on
+     * one not yet known, when it was started.
+     */
+    public function owns(NativeJob $job, int $since): bool
+    {
+        $child = $job->worksOn();
+
+        return ($child !== null && $this->has($child))
+            || ($job->sessionId !== null && $this->has($job->sessionId)
+                && self::startedWithin($job, $this->from($job->sessionId) ?? $since));
+    }
+
+    /** The runtime's clock as of which a session's work is this operation's, or null for all of it. */
+    public function from(string $sessionId): ?int
+    {
+        return $this->scope->from($sessionId);
+    }
+
+    /** One the runtime does not date cannot be called somebody else's. */
+    private static function startedWithin(NativeJob $job, int $from): bool
+    {
+        return $job->startedAt === null || $job->startedAt >= $from;
     }
 
     /**

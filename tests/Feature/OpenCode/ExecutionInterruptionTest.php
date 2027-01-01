@@ -295,6 +295,39 @@ class ExecutionInterruptionTest extends TestCase
         $this->assertContains(self::BETA, $outcome->acceptedSessions());
     }
 
+    public function test_an_old_descendant_delegated_to_again_is_interrupted_and_unrelated_history_is_not(): void
+    {
+        $historical = fn (string $id): array => $this->descendant($id, overrides: [
+            'time' => ['created' => 1759000000, 'updated' => self::PROMPTED_AT + 5],
+        ]);
+
+        $outcome = $this->interrupt([
+            '/api/session' => $this->answer([
+                $this->sessionObject(), $historical(self::ALPHA), $historical(self::BETA),
+            ]),
+            // Beta is still doing what an earlier prompt asked of it, and goes
+            // on doing it.
+            '/api/session/active' => [$this->answer([self::ALPHA, self::BETA]), $this->answer([self::BETA])],
+            '/api/session/'.self::SESSION.'/message' => $this->answer([[
+                'id' => 'msg_0002',
+                'type' => 'assistant',
+                'content' => [[
+                    'type' => 'tool', 'id' => 'call_1', 'name' => 'subagent',
+                    'state' => ['status' => 'completed', 'metadata' => ['sessionID' => self::ALPHA]],
+                    'time' => ['created' => self::PROMPTED_AT + 4],
+                ]],
+                'time' => ['created' => self::PROMPTED_AT + 4],
+            ], $this->userMessage()]),
+            '/api/session/'.self::ALPHA.'/message' => $this->answer([]),
+            '/api/session/'.self::ALPHA.'/form' => $this->answer([]),
+            'POST /api/session/'.self::ALPHA.'/interrupt' => $this->answer(['interrupted' => true]),
+        ], since: self::PROMPTED_AT);
+
+        $this->assertSame(InterruptionOutcome::INTERRUPTED, $outcome->state, $outcome->summary());
+        $this->assertSame([self::ALPHA, self::SESSION], $this->interruptedSessions());
+        $this->assertNotContains(self::BETA, $outcome->sessionIds);
+    }
+
     /*
     |--------------------------------------------------------------------------
     | Blocked sessions
@@ -657,9 +690,13 @@ class ExecutionInterruptionTest extends TestCase
      *
      * @param  array<string, mixed>  $observation
      * @param  (callable(string): void)|null  $whileInterrupting  Something that happens to the container mid-operation.
+     * @param  int|null  $since  The operation's anchor, when it had one.
      */
-    private function interrupt(array $observation = [], ?callable $whileInterrupting = null): InterruptionOutcome
-    {
+    private function interrupt(
+        array $observation = [],
+        ?callable $whileInterrupting = null,
+        ?int $since = null,
+    ): InterruptionOutcome {
         $running = $this->started($this->runtime());
 
         $submission = app(EngineeringInvocation::class)->submit(
@@ -685,6 +722,7 @@ class ExecutionInterruptionTest extends TestCase
             $this->prepared,
             $running,
             (string) $submission->sessionId,
+            $since,
         );
     }
 

@@ -25,7 +25,7 @@ use App\Workspaces\WorkspaceException;
  * Factory's only one, so the startup probe and every later API call are the
  * same code path rather than two HTTP implementations that can drift.
  *
- * Six rules shape the implementation, and each of them is a thing the
+ * Seven rules shape the implementation, and each of them is a thing the
  * feasibility study got wrong before it got right:
  *
  * - **A started server is not a ready server.** `/api/info` answered 200 at
@@ -46,6 +46,11 @@ use App\Workspaces\WorkspaceException;
  * - **Absence is established, never inferred.** A probe that failed is not a
  *   server that is gone. Every uncertain answer here is its own reported
  *   failure, and every uncertain answer refuses the next start.
+ * - **A launch that did not answer has not failed.** Docker was measured
+ *   performing one after the client that asked for it had been given up on and
+ *   the container had been swept clear. So a launch has to claim a directory
+ *   before it does anything, and one that was not seen to finish is over only
+ *   once that claim has been taken from it, or nothing is performing it.
  * - **Nothing is reclaimed.** An orphan is reported for a human decision. The
  *   study showed that killing the host-side Docker client does not stop the
  *   in-container process, so an orphan may be a server with live engineering
@@ -85,6 +90,9 @@ class OpenCodeServer
 
     /** The server's own output, inside the container, under the Factory's state root. */
     private const LOG = 'factory-server.log';
+
+    /** What a launch has to create before it may launch anything, beside the log and named after its marker. */
+    private const CLAIM = 'factory-launch-';
 
     /** How many ports are offered to the container's free-port check at once. */
     private const PORT_CANDIDATES = 8;
@@ -201,7 +209,13 @@ class OpenCodeServer
                     // sessions under one project.
                     $this->installation->confirmNoRuntimeRunning($prepared);
 
-                    return $this->launch($prepared, $runtime, $configured, $environment);
+                    try {
+                        return $this->launch($prepared, $runtime, $configured, $environment);
+                    } catch (OpenCodeException|WorkspaceException $e) {
+                        $this->holdWhatIsStillClaimed($prepared, $e);
+
+                        throw $e;
+                    }
                 },
             );
         } catch (OpenCodeException $e) {
@@ -247,6 +261,7 @@ class OpenCodeServer
             bootId: $preflight['boot'],
             version: $runtime->version,
             configurationDigest: $configured->configurationDigest,
+            launchClaim: dirname($logPath).'/'.self::CLAIM.$marker,
         );
 
         // Written before the launch, and this is the whole reason the marker
@@ -259,29 +274,43 @@ class OpenCodeServer
 
         $startedAt = hrtime(true);
 
-        $launched = $this->execute($prepared, $launching, $marker, ['sh', '-c', <<<'SH'
-            bin=$1; dir=$2; host=$3; port=$4; log=$5
-            cd "$dir" 2>/dev/null || { printf 'launch=no_directory\n'; exit 0; }
-            : > "$log" 2>/dev/null || { printf 'launch=no_log\n'; exit 0; }
-            if command -v nohup >/dev/null 2>&1; then
-                nohup "$bin" serve --hostname "$host" --port "$port" >"$log" 2>&1 </dev/null &
-            else
-                "$bin" serve --hostname "$host" --port "$port" >"$log" 2>&1 </dev/null &
-            fi
-            pid=$!
-            # Long enough for an outright refusal — a bound port, a missing
-            # executable, an unreadable configuration — to have happened.
-            sleep 1
-            if [ ! -d "/proc/$pid" ]; then printf 'launch=died\npid=%s\n' "$pid"; exit 0; fi
-            line=$(cat "/proc/$pid/stat" 2>/dev/null) || { printf 'launch=unreadable\npid=%s\n' "$pid"; exit 0; }
-            rest=${line##*') '}
-            state=$(printf '%s' "$rest" | cut -d' ' -f1)
-            if [ "$state" = Z ]; then printf 'launch=died\npid=%s\n' "$pid"; exit 0; fi
-            printf 'launch=ok\npid=%s\nticks=%s\n' "$pid" "$(printf '%s' "$rest" | cut -d' ' -f20)"
-            SH, 'sh', $runtime->path, $prepared->containerWorkspaceFolder, $this->hostname(), (string) $preflight['port'], $logPath]);
+        try {
+            $launched = $this->execute($prepared, $launching, $marker, ['sh', '-c', <<<'SH'
+                bin=$1; dir=$2; host=$3; port=$4; log=$5; claim=$6
+                # Before anything else. This may be running long after the Factory
+                # gave up on it, and then the claim is already taken.
+                if ! mkdir "$claim" 2>/dev/null; then
+                    if [ -d "$claim" ]; then printf 'launch=revoked\n'; else printf 'launch=no_claim\n'; fi
+                    exit 0
+                fi
+                cd "$dir" 2>/dev/null || { printf 'launch=no_directory\n'; exit 0; }
+                : > "$log" 2>/dev/null || { printf 'launch=no_log\n'; exit 0; }
+                if command -v nohup >/dev/null 2>&1; then
+                    nohup "$bin" serve --hostname "$host" --port "$port" >"$log" 2>&1 </dev/null &
+                else
+                    "$bin" serve --hostname "$host" --port "$port" >"$log" 2>&1 </dev/null &
+                fi
+                pid=$!
+                # Long enough for an outright refusal — a bound port, a missing
+                # executable, an unreadable configuration — to have happened.
+                sleep 1
+                if [ ! -d "/proc/$pid" ]; then printf 'launch=died\npid=%s\n' "$pid"; exit 0; fi
+                line=$(cat "/proc/$pid/stat" 2>/dev/null) || { printf 'launch=unreadable\npid=%s\n' "$pid"; exit 0; }
+                rest=${line##*') '}
+                state=$(printf '%s' "$rest" | cut -d' ' -f1)
+                if [ "$state" = Z ]; then printf 'launch=died\npid=%s\n' "$pid"; exit 0; fi
+                printf 'launch=ok\npid=%s\nticks=%s\n' "$pid" "$(printf '%s' "$rest" | cut -d' ' -f20)"
+                SH, 'sh', $runtime->path, $prepared->containerWorkspaceFolder, $this->hostname(), (string) $preflight['port'], $logPath, (string) $ownership->launchClaim]);
+        } catch (WorkspaceException $e) {
+            // Usually a deadline, which ended the host's client and nothing
+            // else. Whether the launch happened, or still will, is unknown.
+            $this->cleanUpAfterFailedStart($prepared, $ownership, launchAnswered: false);
+
+            throw $e;
+        }
 
         if ($launched->failed()) {
-            $this->cleanUpAfterFailedStart($prepared, $ownership);
+            $this->cleanUpAfterFailedStart($prepared, $ownership, launchAnswered: false);
 
             throw OpenCodeException::serverStartFailed('the launch command did not complete inside the container');
         }
@@ -290,10 +319,11 @@ class OpenCodeServer
         $outcome = (string) ($facts['launch'] ?? '');
 
         if ($outcome !== 'ok') {
-            $this->cleanUpAfterFailedStart($prepared, $ownership);
+            $this->cleanUpAfterFailedStart($prepared, $ownership, launchAnswered: $outcome !== '');
 
             throw OpenCodeException::serverStartFailed(match ($outcome) {
                 'no_directory' => sprintf('the repository checkout [%s] is not a directory it could enter', $prepared->containerWorkspaceFolder),
+                'no_claim' => sprintf('[%s] could not be created, and a launch that cannot be revoked is not made', $ownership->launchClaim),
                 'no_log' => sprintf('its log [%s] could not be created, so its own output would be unreadable', $logPath),
                 'died' => sprintf(
                     'the process exited immediately. Its output is at [%s] inside the container; it is not quoted '
@@ -666,6 +696,8 @@ class OpenCodeServer
                     $ownership->port,
                 ),
                 $sweep['because'],
+                'looking does not establish that this launch is over: one that stalled may still be performed, and '
+                    .'stopping it is what rules that out',
             ],
             markedProcesses: $sweep['pids'],
         );
@@ -824,12 +856,21 @@ class OpenCodeServer
      * marker. It is the only way out of an interrupted lifecycle short of
      * releasing the environment, and an operator has to ask for it.
      *
+     * The launch itself is concluded first. Until it is, an empty container is
+     * one the server has not appeared in yet.
+     *
      * @throws OpenCodeException
      * @throws WorkspaceException
      */
     private function stopInterruptedLaunch(PreparedWorkspace $prepared, ServerOwnership $ownership): ServerShutdown
     {
         $startedAt = hrtime(true);
+        $launch = $this->concludeLaunch($prepared, $ownership);
+
+        if ($launch['state'] !== 'concluded') {
+            throw OpenCodeException::serverTerminationUnconfirmed($prepared->workspaceId(), $launch['because']);
+        }
+
         $sweep = $this->sweep($prepared, $ownership);
 
         if ($sweep['state'] !== 'swept') {
@@ -881,6 +922,7 @@ class OpenCodeServer
             elapsedMs: (int) round((hrtime(true) - $startedAt) / 1_000_000),
             verified: [
                 sprintf('the interrupted launch on port %d was resolved from its own marker', $ownership->port),
+                $launch['because'],
                 ...($verified === [] ? ['no process in the container carried it, so the launch produced nothing that survived'] : $verified),
                 'no process in the container carries this launch\'s marker any more',
                 'nothing was adopted, continued or restarted',
@@ -910,11 +952,24 @@ class OpenCodeServer
      * discarded in that case on purpose: the uncertain one is the one that
      * needs acting on.
      *
+     * @param  bool  $launchAnswered  Whether the launch command was seen to finish. One that was not may yet run.
+     *
      * @throws OpenCodeException
      */
-    private function cleanUpAfterFailedStart(PreparedWorkspace $prepared, ServerOwnership $ownership): void
-    {
+    private function cleanUpAfterFailedStart(
+        PreparedWorkspace $prepared,
+        ServerOwnership $ownership,
+        bool $launchAnswered = true,
+    ): void {
         try {
+            if (! $launchAnswered) {
+                $launch = $this->concludeLaunch($prepared, $ownership);
+
+                if ($launch['state'] !== 'concluded') {
+                    throw OpenCodeException::serverCleanupUnconfirmed($prepared->workspaceId(), $launch['because']);
+                }
+            }
+
             if ($ownership->identifiesProcess()) {
                 $outcome = $this->terminate($prepared, $ownership, (int) $ownership->pid);
 
@@ -948,6 +1003,34 @@ class OpenCodeServer
         }
 
         $this->removeRecord($prepared);
+    }
+
+    /**
+     * Hold a workspace whose failed start left its claim behind.
+     *
+     * The ownership record already refuses the next server. The hold refuses
+     * the next invocation before it does anything at all, and is released by
+     * a human rather than by whatever clears the record.
+     */
+    private function holdWhatIsStillClaimed(PreparedWorkspace $prepared, OpenCodeException|WorkspaceException $because): void
+    {
+        if (! $this->claimed($prepared)) {
+            return;
+        }
+
+        try {
+            $this->holds->place($prepared, new ExecutionHold(
+                workspaceId: $prepared->workspaceId(),
+                containerId: $prepared->containerId,
+                reason: 'an OpenCode server was launched and it is not established that none is running or still to '
+                    .'appear: '.$because->getMessage(),
+                state: InterruptionOutcome::UNCERTAIN,
+                placedAt: time(),
+            ));
+        } catch (OpenCodeException) {
+            // The ownership record is still there and still refuses, and the
+            // failure being reported is the one that matters.
+        }
     }
 
     /*
@@ -1074,6 +1157,24 @@ class OpenCodeServer
     }
 
     /**
+     * Establish that a launch nobody saw finish can no longer create a server.
+     *
+     * @return array{state: string, because: string}
+     *
+     * @throws WorkspaceException
+     */
+    private function concludeLaunch(PreparedWorkspace $prepared, ServerOwnership $ownership): array
+    {
+        return $this->processes->concludeLaunch(
+            $prepared,
+            $ownership->launchClaim,
+            self::MARKER,
+            $ownership->marker,
+            $this->timeout(),
+        );
+    }
+
+    /**
      * Every process in the container carrying one launch marker.
      *
      * @return array{state: string, because: string, pids: array<int, int>}
@@ -1127,6 +1228,12 @@ class OpenCodeServer
     public function recordPath(PreparedWorkspace $prepared): string
     {
         return $prepared->workspace->path.DIRECTORY_SEPARATOR.self::DIRECTORY.DIRECTORY_SEPARATOR.self::RECORD;
+    }
+
+    /** Whether this workspace still claims a server, in whatever state. Nothing confirmed stopped leaves a claim. */
+    public function claimed(PreparedWorkspace $prepared): bool
+    {
+        return is_file($this->recordPath($prepared));
     }
 
     /**

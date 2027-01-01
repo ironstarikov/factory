@@ -45,7 +45,9 @@ use Closure;
  *    timestamps rather than with a Factory-side record.
  * 2. **Observe.** One composite look: discover descendants, intersect the
  *    active map with the tree, collect outstanding jobs, collect pending
- *    permissions and forms.
+ *    permissions and forms. A descendant is this operation's because its own
+ *    work created it or delegated to it again, which is decided by the rules
+ *    evidence is attributed by and not by when the session was created.
  * 3. **Waiting for a human is not working.** A pending permission or form ends
  *    the observation immediately as *blocked*. Nothing is approved and nothing
  *    is answered; the study measured a session with an unsatisfied permission
@@ -189,7 +191,9 @@ class ExecutionCompletion
             $rows = $look['sessions'];
 
             foreach ($look['jobs'] as $job) {
-                $seenJobs[$job->id] = $job;
+                if ($tree->owns($job, $anchor)) {
+                    $seenJobs[$job->id] = $job;
+                }
             }
 
             foreach ($observation->formsUnobserved as $sessionId) {
@@ -531,7 +535,7 @@ class ExecutionCompletion
         }
 
         foreach ($seenJobs as $job) {
-            if ($job->unsuccessful() && array_intersect($job->sessions(), $tree) !== []) {
+            if ($job->unsuccessful()) {
                 $failures[] = sprintf(
                     'background job %s (%s) ended with status "%s"',
                     $job->id,

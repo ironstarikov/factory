@@ -505,6 +505,138 @@ class ExecutionCompletionTest extends TestCase
         $this->assertSame([], $outcome->failures);
     }
 
+    public function test_an_old_descendant_delegated_to_again_is_waited_for(): void
+    {
+        $working = [$this->answer([self::ALPHA]), $this->answer([self::ALPHA]), $this->answer([])];
+
+        $outcome = $this->await([
+            '/api/session' => $this->answer([$this->sessionObject(), $this->resumed(self::ALPHA)]),
+            // The root is at rest throughout. Only the old descendant works,
+            // in a run it was already in when it was delegated to again.
+            '/api/session/active' => $working,
+            '/api/session/'.self::SESSION.'/message' => $this->answer([
+                $this->delegating(self::ALPHA), $this->userMessage(),
+            ]),
+            '/api/session/'.self::ALPHA.'/form' => $this->answer([]),
+        ], sessionId: self::SESSION);
+
+        $this->assertSame(ExecutionOutcome::COMPLETED, $outcome->state, $outcome->summary());
+        $this->assertSame([self::ALPHA], $outcome->descendants);
+        $this->assertSame([self::ALPHA], $outcome->observations[0]->running);
+        $this->assertSame([self::ALPHA], $outcome->observations[1]->running);
+    }
+
+    public function test_a_resumed_descendant_named_only_by_its_new_job_is_waited_for(): void
+    {
+        $outcome = $this->await([
+            '/api/session' => $this->answer([$this->sessionObject(), $this->resumed(self::ALPHA)]),
+            '/api/experimental/job' => [$this->answer([$this->job(self::ALPHA)]), $this->answer([])],
+            '/api/session/'.self::ALPHA.'/form' => $this->answer([]),
+        ], sessionId: self::SESSION);
+
+        $this->assertSame(ExecutionOutcome::COMPLETED, $outcome->state, $outcome->summary());
+        $this->assertSame([self::ALPHA], $outcome->descendants);
+        $this->assertCount(1, $outcome->observations[0]->jobs);
+    }
+
+    public function test_work_a_resumed_descendant_delegated_prevents_a_premature_completion(): void
+    {
+        // Alpha was resumed, delegated in its turn and came to rest before
+        // anybody looked, so nothing busy is anywhere in the known tree.
+        // And the runtime was measured naming no job for a session at work.
+        $working = $this->answer([self::NESTED]);
+
+        $outcome = $this->await([
+            '/api/session' => $this->answer([
+                $this->sessionObject(),
+                $this->resumed(self::ALPHA),
+                $this->descendant(self::NESTED, self::ALPHA, ['time' => [
+                    'created' => self::PROMPTED_AT + 9, 'updated' => self::PROMPTED_AT + 9,
+                ]]),
+            ]),
+            '/api/session/active' => [$working, $working, $working, $this->answer([])],
+            '/api/session/'.self::SESSION.'/message' => $this->answer([
+                $this->delegating(self::ALPHA), $this->userMessage(),
+            ]),
+            '/api/session/'.self::ALPHA.'/message' => $this->answer([]),
+            '/api/session/'.self::ALPHA.'/form' => $this->answer([]),
+            '/api/session/'.self::NESTED.'/form' => $this->answer([]),
+        ], sessionId: self::SESSION);
+
+        $this->assertSame(ExecutionOutcome::COMPLETED, $outcome->state, $outcome->summary());
+        $this->assertSame([self::ALPHA, self::NESTED], $outcome->descendants);
+        $this->assertSame([self::NESTED], $outcome->observations[2]->running);
+    }
+
+    public function test_a_resumed_descendants_new_child_is_this_prompts_and_its_old_one_is_not(): void
+    {
+        $outcome = $this->await([
+            '/api/session' => $this->answer([
+                $this->sessionObject(),
+                $this->resumed(self::ALPHA),
+                // Created after the prompt and before alpha was delegated to:
+                // the end of what alpha was doing for an earlier one.
+                $this->descendant(self::BETA, self::ALPHA, ['time' => [
+                    'created' => self::PROMPTED_AT + 1, 'updated' => self::PROMPTED_AT + 1,
+                ]]),
+                $this->descendant(self::NESTED, self::ALPHA, ['time' => [
+                    'created' => self::PROMPTED_AT + 9, 'updated' => self::PROMPTED_AT + 9,
+                ]]),
+            ]),
+            '/api/session/'.self::SESSION.'/message' => $this->answer([
+                $this->delegating(self::ALPHA), $this->userMessage(),
+            ]),
+            '/api/session/'.self::ALPHA.'/message' => $this->answer([]),
+            '/api/session/'.self::NESTED.'/message' => $this->answer([]),
+            '/api/session/'.self::ALPHA.'/form' => $this->answer([]),
+            '/api/session/'.self::NESTED.'/form' => $this->answer([]),
+        ], sessionId: self::SESSION);
+
+        $this->assertSame(ExecutionOutcome::COMPLETED, $outcome->state, $outcome->summary());
+        $this->assertSame([self::ALPHA, self::NESTED], $outcome->descendants);
+    }
+
+    public function test_an_earlier_prompts_work_still_running_is_not_waited_for(): void
+    {
+        $outcome = $this->await([
+            '/api/session' => $this->answer([
+                $this->sessionObject([
+                    'outcome' => 'succeeded',
+                    'time' => ['created' => 1760000000, 'updated' => self::PROMPTED_AT + 1],
+                ]),
+                $this->resumed(self::ALPHA, ['outcome' => 'failed']),
+            ]),
+            // For ever, as far as this prompt is concerned, and named by a job
+            // whose parent is this prompt's own root.
+            '/api/session/active' => $this->answer([self::ALPHA]),
+            '/api/experimental/job' => $this->answer([array_replace(
+                $this->job(self::ALPHA), ['time' => ['started' => self::PROMPTED_AT - 5]],
+            )]),
+            // Delegated to by the prompt before this one.
+            '/api/session/'.self::SESSION.'/message' => $this->answer([
+                $this->userMessage(),
+                $this->delegating(self::ALPHA, self::PROMPTED_AT - 5),
+            ]),
+        ], sessionId: self::SESSION);
+
+        $this->assertSame(ExecutionOutcome::COMPLETED, $outcome->state, $outcome->summary());
+        $this->assertSame([self::SESSION], $outcome->sessionIds);
+        $this->assertSame([], $outcome->failures);
+    }
+
+    public function test_delegations_that_cannot_be_read_are_not_an_absence_of_them(): void
+    {
+        $outcome = $this->await([
+            '/api/session' => $this->answer([$this->sessionObject(), $this->resumed(self::ALPHA)]),
+            '/api/session/'.self::SESSION.'/message' => [
+                $this->answer([$this->userMessage()]), ['status' => 500, 'body' => 'no'],
+            ],
+        ], sessionId: self::SESSION);
+
+        $this->assertSame(ExecutionOutcome::UNCERTAIN, $outcome->state);
+        $this->assertSame('native_history_unreadable', $outcome->failure);
+    }
+
     public function test_historical_activity_alone_does_not_establish_this_prompt_executed(): void
     {
         config()->set('factory.opencode.completion.timeout', 1);
@@ -858,6 +990,40 @@ class ExecutionCompletionTest extends TestCase
     }
 
     /**
+     * A descendant an earlier prompt created, which the runtime has touched
+     * since this one.
+     *
+     * @param  array<string, mixed>  $overrides
+     * @return array<string, mixed>
+     */
+    private function resumed(string $id, array $overrides = []): array
+    {
+        return $this->descendant($id, overrides: $overrides + [
+            'time' => ['created' => 1759000000, 'updated' => self::PROMPTED_AT + 5],
+        ]);
+    }
+
+    /**
+     * A step that delegated, as the runtime persists one: measured, the
+     * session it went to is on the finished tool call.
+     *
+     * @return array<string, mixed>
+     */
+    private function delegating(string $child, int $at = self::PROMPTED_AT + 5): array
+    {
+        return [
+            'id' => 'msg_delegating'.$at,
+            'type' => 'assistant',
+            'content' => [[
+                'type' => 'tool', 'id' => 'call_1', 'name' => 'subagent',
+                'state' => ['status' => 'completed', 'metadata' => ['sessionID' => $child, 'status' => 'running']],
+                'time' => ['created' => $at],
+            ]],
+            'time' => ['created' => $at],
+        ];
+    }
+
+    /**
      * One background job, in the shape the runtime reports subagent jobs.
      *
      * The job's own id is the child session and its `sessionID` is the parent,
@@ -874,7 +1040,7 @@ class ExecutionCompletionTest extends TestCase
             'childSessionID' => $child,
             'status' => $status,
             'title' => 'delegated half',
-            'time' => ['started' => self::PROMPTED_AT + 3],
+            'time' => ['started' => self::PROMPTED_AT + 9],
         ];
     }
 

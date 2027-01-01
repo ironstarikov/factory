@@ -269,6 +269,74 @@ class ContainerProcesses
 
     /*
     |--------------------------------------------------------------------------
+    | Concluding a launch
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Establish that one launch can no longer create a process.
+     *
+     * A sweep that finds nothing says nothing about a launch that has not
+     * happened yet, and that was measured: Docker held a launch request past
+     * the host client's death and performed it after the container had been
+     * swept clear. So the launch and this operation compete for one directory,
+     * whose creation is atomic. If this creates it, the launch will find it
+     * there whenever it arrives and do nothing. If the launch got there first,
+     * then it is over once no process is performing it.
+     *
+     * It answers for the launch and not for what the launch created, so a
+     * caller sweeps for a server **after** this and never before.
+     *
+     * @return array{state: string, because: string} "concluded", or "unknown".
+     *
+     * @throws WorkspaceException
+     */
+    public function concludeLaunch(
+        PreparedWorkspace $prepared,
+        ?string $claim,
+        string $variable,
+        string $marker,
+        ?int $timeout = null,
+    ): array {
+        $unknown = static fn (string $because): array => ['state' => 'unknown', 'because' => $because];
+
+        if ($claim === null) {
+            return $unknown(
+                'the launch was recorded without a claim it could be refused by, so nothing rules out its still '
+                    .'being performed'
+            );
+        }
+
+        $result = $this->run($prepared, ['sh', '-c', self::LAUNCH_CONCLUSION, 'sh', $claim, $marker, $variable], $timeout);
+
+        if ($result->failed()) {
+            return $unknown('whether the launch can still be performed could not be asked inside the container');
+        }
+
+        $facts = self::parse($result->output);
+
+        return match (true) {
+            ($facts['claim'] ?? '') === 'revoked' => [
+                'state' => 'concluded',
+                'because' => 'the launch had not begun and was revoked, so it can no longer begin',
+            ],
+            ($facts['claim'] ?? '') !== 'taken' => $unknown('the launch could be neither revoked nor found to have begun'),
+            ($facts['self'] ?? '') !== 'yes' || ($facts['unreadable'] ?? '') !== '0' => $unknown(
+                'the launch had begun and the process table could not be read well enough to say that it is over'
+            ),
+            ($facts['launching'] ?? '') !== '' => $unknown(sprintf(
+                'the launch is still being performed by process(es) %s',
+                $facts['launching'],
+            )),
+            default => [
+                'state' => 'concluded',
+                'because' => 'the launch had begun and no process is performing it any more',
+            ],
+        };
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Residue
     |--------------------------------------------------------------------------
     */
@@ -613,6 +681,34 @@ class ContainerProcesses
         done
         printf 'probe=ok\nhidden=%s\nseen=%s\nunreadable=%s\nself=%s\npids=%s\n' \
             "$hidden" "$seen" "$unreadable" "$self" "${pids#,}"
+        SH;
+
+    /**
+     * The launch is performed by the shell that was given the claim's path,
+     * and for an instant by the "nohup" it starts the server through. A tool
+     * the server itself started inherits the marker and is neither.
+     */
+    private const LAUNCH_CONCLUSION = <<<'SH'
+        claim=$1; marker=$2; var=$3
+        if mkdir "$claim" 2>/dev/null; then printf 'claim=revoked\n'; exit 0; fi
+        [ -d "$claim" ] || { printf 'claim=unavailable\n'; exit 0; }
+        me=$(id -u)
+        unreadable=0
+        self=no
+        launching=
+        for d in /proc/[0-9]*; do
+            [ -d "$d" ] || continue
+            [ "$d" = "/proc/$$" ] && { self=yes; continue; }
+            argv0=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | head -n 1)
+            [ "$argv0" = nohup ] || tr '\0' '\n' < "$d/cmdline" 2>/dev/null | grep -qxF -- "$claim" || continue
+            uid=$(grep '^Uid:' "$d/status" 2>/dev/null | head -n 1 | tr -s '\011 ' ' ' | cut -d' ' -f2)
+            [ "$uid" = "$me" ] || continue
+            if [ ! -r "$d/environ" ]; then [ -d "$d" ] && unreadable=$((unreadable + 1)); continue; fi
+            if tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qxF -- "$var=$marker"; then
+                launching="$launching,${d#/proc/}"
+            fi
+        done
+        printf 'claim=taken\nself=%s\nunreadable=%s\nlaunching=%s\n' "$self" "$unreadable" "${launching#,}"
         SH;
 
     private const RESIDUE_PROBE = <<<'SH'

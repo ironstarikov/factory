@@ -88,6 +88,12 @@ final readonly class ServerOwnership
         public ?string $version = null,
         /** The digest of the configuration installed when it was started. */
         public ?string $configurationDigest = null,
+        /**
+         * The path inside the container that whoever gets there first creates:
+         * the launch, in order to proceed, or the Factory, in order to make
+         * sure it never does. Null on a record written before launches had one.
+         */
+        public ?string $launchClaim = null,
     ) {}
 
     public function isStarting(): bool
@@ -155,6 +161,7 @@ final readonly class ServerOwnership
             'start_ticks' => $this->startTicks,
             'version' => $this->version,
             'configuration_sha256' => $this->configurationDigest,
+            'launch_claim' => $this->launchClaim,
         ];
     }
 
@@ -183,6 +190,7 @@ final readonly class ServerOwnership
             startTicks: $startTicks,
             version: $this->version,
             configurationDigest: $this->configurationDigest,
+            launchClaim: $this->launchClaim,
         );
     }
 
@@ -268,6 +276,9 @@ final readonly class ServerOwnership
             version: is_string($record['version'] ?? null) ? (string) $record['version'] : null,
             configurationDigest: is_string($record['configuration_sha256'] ?? null)
                 ? (string) $record['configuration_sha256']
+                : null,
+            launchClaim: is_string($record['launch_claim'] ?? null) && str_starts_with($record['launch_claim'], '/')
+                ? $record['launch_claim']
                 : null,
         );
     }

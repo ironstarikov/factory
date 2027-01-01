@@ -66,6 +66,14 @@ final readonly class InvocationOutcome
          */
         public bool $serverStarted = false,
         /**
+         * Whether the workspace was left claiming a server that never came
+         * back as a running one.
+         *
+         * A launch that was not seen to finish is not the same as no launch,
+         * and the absence of a handle on it is not its shutdown.
+         */
+        public bool $serverUnresolved = false,
+        /**
          * How much of the native event stream was collected, when any was.
          *
          * About the evidence and not about the work, which is why nothing
@@ -121,6 +129,10 @@ final readonly class InvocationOutcome
      */
     public function cleanlyStopped(): bool
     {
+        if ($this->serverUnresolved) {
+            return false;
+        }
+
         if (! $this->serverStarted) {
             return true;
         }
@@ -142,7 +154,7 @@ final readonly class InvocationOutcome
     /** Whether a human has to look at the container before anything else runs in it. */
     public function requiresAdministrativeResolution(): bool
     {
-        return $this->supervised?->requiresAdministrativeResolution() === true;
+        return $this->serverUnresolved || $this->supervised?->requiresAdministrativeResolution() === true;
     }
 
     /** The hold this invocation left on the workspace, when it left one. */

@@ -102,6 +102,57 @@ class NativeHistory
     }
 
     /**
+     * Every session that one session's own work delegated to since a moment.
+     *
+     * Read from the newest record back. The submitted message itself ends the
+     * reading wherever it stands in the order, and a later submission in the
+     * same session ends the invocation: what follows that is not its work.
+     *
+     * @param  int  $from  The runtime's clock: the submitted message of a root, or the delegation to a descendant.
+     * @param  bool  $submitted  Whether that moment is a submission to this session, as it is for a root.
+     * @return array<string, int|null> The session, and when it was first delegated to.
+     *
+     * @throws OpenCodeException
+     * @throws WorkspaceException
+     */
+    public function delegations(
+        PreparedWorkspace $prepared,
+        RunningServer $running,
+        string $sessionId,
+        int $from,
+        bool $submitted,
+        int $timeout,
+    ): array {
+        $records = [];
+        $cursor = null;
+
+        do {
+            // Nothing read here is kept beyond session identifiers and times,
+            // so there is no value a secret could be withheld from.
+            $page = $this->messages($prepared, $running, $sessionId, true, $cursor, [], $timeout);
+            $cursor = $page['next'];
+
+            foreach ($page['records'] as $record) {
+                $submission = $submitted && $record->kind === NativeRecord::SUBMISSION;
+
+                if ($submission && $record->createdAt !== null && $record->createdAt <= $from) {
+                    break 2;
+                }
+
+                if ($submission) {
+                    $records = [];
+                } elseif (! $submitted && ($record->createdAt ?? $from) < $from) {
+                    break 2;
+                } else {
+                    $records[] = $record;
+                }
+            }
+        } while ($cursor !== null);
+
+        return InvocationScope::delegationsIn(array_reverse($records));
+    }
+
+    /**
      * @param  array<string, string>  $first  What only the first page is asked.
      * @return array<string, string>
      */

@@ -282,6 +282,42 @@ class DurableEngineeringInvocationTest extends TestCase
         $this->assertNull($record->shutdown_at);
     }
 
+    public function test_a_launch_that_was_never_resolved_is_not_reported_as_a_stopped_server(): void
+    {
+        $this->fakeContainer([
+            'responses' => $this->runtime(), 'launch' => 'stalls', 'launching' => '1399',
+        ]);
+        $this->fakeDevContainerTooling($this->workspace, [
+            'docker' => function (array $arguments) {
+                if (str_contains(implode(' ', $arguments), 'claim=revoked')) {
+                    // It had begun by the time the Factory asked.
+                    $this->fakeContainer(['claims' => [$arguments[array_key_last($arguments) - 2]]]);
+                }
+
+                return $this->answerContainer($arguments);
+            },
+        ]);
+
+        $outcome = app(EngineeringOperation::class)->invoke($this->request, 'factory-primary', self::PROMPT);
+        $record = $this->recorded($outcome);
+
+        $this->assertSame('server_cleanup_unconfirmed', $outcome->failure);
+        $this->assertFalse($outcome->cleanlyStopped());
+        $this->assertTrue($outcome->mayStillBeRunning());
+        $this->assertFalse($record->shutdown_confirmed);
+        $this->assertTrue($record->held);
+
+        // And the next one does not get as far as having a record.
+        try {
+            app(EngineeringOperation::class)->invoke($this->request, 'factory-primary', self::PROMPT);
+            $this->fail('Engineering work was begun over an unresolved launch.');
+        } catch (OpenCodeException $e) {
+            $this->assertSame('execution_held', $e->type);
+        }
+
+        $this->assertCount(1, $this->request->engineeringInvocations()->get());
+    }
+
     /*
     |--------------------------------------------------------------------------
     | Several invocations, one request

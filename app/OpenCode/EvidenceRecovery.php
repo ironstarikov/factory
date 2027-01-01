@@ -28,8 +28,8 @@ use Throwable;
  * Every session the runtime updated since the boundary is listed, and every
  * delegation this invocation's own steps made names the session it went to.
  * The second is what finds a session that existed before: a parent can
- * delegate to an old descendant again, and completion detection, which goes by
- * creation time, was measured not to notice.
+ * delegate to an old descendant again. {@see InvocationScope} decides which of
+ * them are admitted, here and for completion detection alike.
  *
  * ## It cannot affect the work
  *
@@ -262,45 +262,28 @@ class EvidenceRecovery
      */
     private function childrenOf(PersistedEvidence $evidence, string $parent): array
     {
-        $children = [];
-
-        foreach ($evidence->records[$parent] ?? [] as $step) {
-            foreach ($step->tools as $tool) {
-                if (isset($tool['child_session'])) {
-                    $children[$tool['child_session']] ??= $tool['created'] ?? $step->createdAt;
-                }
-            }
-        }
-
-        foreach ($evidence->sessions as $id => $row) {
-            if (($row->fields['parent_session'] ?? null) === $parent
-                && $row->createdAt !== null
-                && $row->createdAt >= ($evidence->scope->from($parent) ?? $evidence->boundary)) {
-                $children[$id] ??= null;
-            }
-        }
-
-        return $children;
+        return $evidence->scope->childrenOf(
+            $parent,
+            (int) $evidence->boundary,
+            InvocationScope::delegationsIn($evidence->records[$parent] ?? []),
+            array_map(fn (NativeRecord $row): array => [
+                'parent' => $row->fields['parent_session'] ?? null,
+                'created' => $row->createdAt,
+            ], $evidence->sessions),
+        );
     }
 
     private function admit(PersistedEvidence $evidence, string $parent, string $child, ?int $delegatedAt): bool
     {
         $row = $evidence->sessions[$child] ?? null;
-        $because = null;
 
         if ($row === null) {
             unset($evidence->sessions[$child]);
             $because = 'session_not_persisted';
-        } elseif ($row->createdAt === null) {
-            $because = 'creation_time_unknown';
-        } elseif ($row->createdAt >= $evidence->boundary) {
-            $evidence->scope->admit(
-                $child, $delegatedAt === null ? InvocationScope::DESCENDED : InvocationScope::DELEGATED,
-            );
-        } elseif ($delegatedAt !== null) {
-            $evidence->scope->admit($child, InvocationScope::RESUMED, from: $delegatedAt);
         } else {
-            $because = 'delegation_time_unknown';
+            $because = $evidence->scope->admitChild(
+                $child, (int) $evidence->boundary, $row->createdAt, $delegatedAt,
+            );
         }
 
         if ($because !== null) {

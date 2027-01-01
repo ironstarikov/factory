@@ -10,7 +10,8 @@ use Closure;
  * One composite look at what a runtime is doing for one engineering
  * operation, scoped to one session tree.
  *
- * Four native reads and one derivation: every session the runtime holds, every
+ * Four native reads and one derivation, and a fifth read only when the runtime
+ * has touched a session those four do not explain: every session the runtime holds, every
  * outstanding background job, which sessions it reports running, what it is
  * waiting for a human to answer, and — from those — which descendants the
  * operation has turned out to have. It waits for nothing, decides nothing and
@@ -40,6 +41,7 @@ class ExecutionObserver
     public function __construct(
         private readonly NativeSessions $sessions,
         private readonly NativeActivity $activity,
+        private readonly NativeHistory $history,
     ) {}
 
     /**
@@ -78,13 +80,13 @@ class ExecutionObserver
         $between();
 
         $before = $tree;
-        $tree = $tree->expand($sessions, $jobs, $active, $since);
+        $tree = $this->grow($prepared, $running, $tree, $sessions, $jobs, $active, $since, $between);
         $discovered = $tree->beyond($before);
 
         $outstanding = [];
 
         foreach ($jobs as $job) {
-            if ($job->outstanding() && array_intersect($job->sessions(), $tree->ids) !== []) {
+            if ($job->outstanding() && $tree->owns($job, $since)) {
                 $outstanding[] = $job;
             }
         }
@@ -131,5 +133,53 @@ class ExecutionObserver
             'sessions' => $sessions,
             'jobs' => $jobs,
         ];
+    }
+
+    /**
+     * Every session the operation now consists of.
+     *
+     * The lists say which sessions are new and which are busy. They do not say
+     * that an old one is busy because this operation delegated to it again:
+     * the delegating session's own records do, and those are read only when
+     * something is left that they could explain. An operation with no anchor
+     * takes in every descendant there is, and has nothing to ask.
+     *
+     * @param  array<string, NativeSession>  $sessions
+     * @param  array<int, NativeJob>  $jobs
+     * @param  array<int, string>  $active
+     * @param  Closure(): void  $between
+     *
+     * @throws OpenCodeException
+     * @throws WorkspaceException
+     */
+    private function grow(
+        PreparedWorkspace $prepared,
+        RunningServer $running,
+        SessionTree $tree,
+        array $sessions,
+        array $jobs,
+        array $active,
+        int $since,
+        Closure $between,
+    ): SessionTree {
+        $root = $tree->ids[0];
+        $tree = $tree->expand($sessions, $jobs, $since);
+        $delegations = [];
+
+        while ($since > 0
+            && $tree->leavesUnexplained($sessions, $jobs, $active, $since)
+            && ($unread = array_diff($tree->ids, array_keys($delegations))) !== []) {
+            foreach ($unread as $sessionId) {
+                $delegations[$sessionId] = $this->history->delegations(
+                    $prepared, $running, $sessionId, $tree->from($sessionId) ?? $since, $sessionId === $root,
+                    max(1, (int) config('factory.opencode.invocation.request_timeout')),
+                );
+                $between();
+            }
+
+            $tree = $tree->expand($sessions, $jobs, $since, $delegations);
+        }
+
+        return $tree;
     }
 }

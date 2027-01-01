@@ -317,14 +317,17 @@ class EngineeringInvocation extends Model
      * that did the engineering work and could not confirm that its own server
      * died is not a clean one, and reading only the execution column would say
      * it was.
+     *
+     * @param  bool  $held  Whether the workspace was held because of it.
      */
-    public function recordShutdown(?ServerShutdown $shutdown, ?string $because = null): bool
+    public function recordShutdown(?ServerShutdown $shutdown, ?string $because = null, bool $held = false): bool
     {
         return $this->write(array_filter([
             'shutdown' => $shutdown === null ? null : $this->encodeJson($shutdown->describe()),
             'shutdown_confirmed' => $shutdown !== null
                 && ($shutdown->terminatedGracefully || $shutdown->forced || $shutdown->alreadyStopped),
             'shutdown_at' => now(),
+            'held' => $held ? true : null,
             'notes' => $because === null ? null : $this->encodeJson([...($this->notes ?? []), $because]),
         ], fn ($value) => $value !== null));
     }
