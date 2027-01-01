@@ -2,6 +2,7 @@
 
 namespace App\OpenCode;
 
+use Brick\Math\BigDecimal;
 use JsonSerializable;
 
 /**
@@ -35,16 +36,16 @@ final readonly class Metric implements JsonSerializable
     public const CONTESTED = false;
 
     /**
-     * @param  int|array<string, int>|null  $value
-     * @param  int|array<string, int>|null  $atLeast
+     * @param  int|string|array<string, int>|null  $value  A string is an amount of money, in decimal.
+     * @param  int|string|array<string, int>|null  $atLeast
      * @param  array<int, string>  $because
      * @param  array<string, int>  $sources
      * @param  array<string, mixed>  $about
      */
     private function __construct(
         public string $state,
-        public int|array|null $value = null,
-        public int|array|null $atLeast = null,
+        public int|string|array|null $value = null,
+        public int|string|array|null $atLeast = null,
         /** Why it is not known, as stable slugs. */
         public array $because = [],
         /** How many readings came from where. */
@@ -98,10 +99,24 @@ final readonly class Metric implements JsonSerializable
         return self::gather($readings, $whole, $missing, array_count_values(...));
     }
 
+    /**
+     * Add up money, exactly, across things that each have an amount, do not, or contest it.
+     *
+     * @param  array<int, array{0: string|false|null, 1: string, 2?: string}>  $readings  Each one's amount, where it
+     *                                                                                    came from, and why there is none.
+     * @param  array<int, string>  $because  What else may be missing that no reading stands for.
+     */
+    public static function amount(array $readings, bool $whole, array $because = []): self
+    {
+        return self::gather($readings, $whole, 'not_reported', fn (array $amounts): string => (string) array_reduce(
+            $amounts, fn (BigDecimal $sum, string $amount): BigDecimal => $sum->plus($amount), BigDecimal::zero(),
+        )->strippedOfTrailingZeros(), $because);
+    }
+
     /** @return array<string, mixed> */
     public function jsonSerialize(): array
     {
-        $shown = fn (int|array|null $value): int|object|null => is_array($value) ? (object) $value : $value;
+        $shown = fn (int|string|array|null $value): int|string|object|null => is_array($value) ? (object) $value : $value;
 
         return ['state' => $this->state, 'value' => $shown($this->value)] + array_filter([
             'at_least' => $shown($this->atLeast),
@@ -115,7 +130,7 @@ final readonly class Metric implements JsonSerializable
     /** One short phrase for an operator. */
     public function summary(string $unit = ''): string
     {
-        $shown = fn (int|array $value): string => is_int($value) ? $value.$unit : ($value === []
+        $shown = fn (int|string|array $value): string => ! is_array($value) ? $value.$unit : ($value === []
             ? 'none'
             : implode(', ', array_map(fn ($label, $count) => $count.' '.$label, array_keys($value), $value)));
         $why = $this->because === [] ? '' : ' ('.implode(', ', $this->because).')';
@@ -129,8 +144,11 @@ final readonly class Metric implements JsonSerializable
         };
     }
 
-    /** @param  array<int, array{0: int|string|false|null, 1: string}>  $readings */
-    private static function gather(array $readings, bool $whole, string $missing, callable $combine): self
+    /**
+     * @param  array<int, array{0: int|string|false|null, 1: string, 2?: string}>  $readings  The third is why that one is missing.
+     * @param  array<int, string>  $also
+     */
+    private static function gather(array $readings, bool $whole, string $missing, callable $combine, array $also = []): self
     {
         $values = array_column($readings, 0);
         $known = array_filter($readings, fn (array $reading) => $reading[0] !== null && $reading[0] !== self::CONTESTED);
@@ -138,10 +156,14 @@ final readonly class Metric implements JsonSerializable
         $absent = count(array_keys($values, null, true));
         $combined = $combine(array_column($known, 0));
 
-        $because = array_keys(array_filter([
-            'conflicting_evidence' => $contested > 0,
-            $missing => $absent > 0,
-            'evidence_incomplete' => ! $whole,
+        $because = array_values(array_unique([
+            ...($contested > 0 ? ['conflicting_evidence'] : []),
+            ...array_map(
+                fn (array $reading): string => $reading[2] ?? $missing,
+                array_values(array_filter($readings, fn (array $reading): bool => $reading[0] === null)),
+            ),
+            ...$also,
+            ...($whole ? [] : ['evidence_incomplete']),
         ]));
 
         return new self(

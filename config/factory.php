@@ -537,14 +537,14 @@ return [
             | Named by an administrator, and meaningful to exactly two callers:
             | the administrative prompt command and the administrative
             | invocation command, both of which refuse to submit engineering
-            | work against anything else. What a run did and the usage it
-            | reported are recoverable from its record — but not what it cost,
-            | and an administrative command is not where unrestricted paid
-            | engineering execution belongs in any case.
+            | work against anything else. What a run cost can be estimated from
+            | its record afterwards, but nothing limits it, and an
+            | administrative command is not where unrestricted paid engineering
+            | execution belongs in any case.
             |
             | It restricts the commands and not the components: the Factory's
-            | own execution will call engineering invocation with a paid
-            | provider once it can account for what that cost.
+            | own execution is what will call engineering invocation with a paid
+            | provider.
             */
             'simulated_providers' => array_values(array_filter(array_map(
                 'trim',

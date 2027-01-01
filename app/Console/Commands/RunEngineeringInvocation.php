@@ -24,9 +24,9 @@ use Illuminate\Console\Command;
  *
  * **It still refuses to spend money.** A selection whose provider is not one
  * of the administrator's declared simulated providers is refused before
- * anything is installed or started. What a paid run did, and the usage it
- * reported, would be recoverable — but not what it cost, and an administrative
- * command is not where unrestricted paid engineering execution belongs.
+ * anything is installed or started. What a paid run cost could be estimated
+ * afterwards, but nothing would have limited it, and an administrative command
+ * is not where unrestricted paid engineering execution belongs.
  *
  * The prompt is read from a file the operator names, because a prompt on a
  * command line is a prompt in the host process table. The agent, model and

@@ -18,6 +18,8 @@ namespace App\OpenCode;
  *   comparable at all.
  * - An `idle` message is the end of one execution of the session, with how it
  *   ended. It shares no identifier with the event that announced the same thing.
+ * - A `compaction` message is the runtime summarising a session, with what that
+ *   used and on which model. Its summary is never looked at.
  * - A `user` message is a submission: the Factory's in a root session, and a
  *   parent's delegation in a descendant.
  */
@@ -31,7 +33,10 @@ final readonly class NativeRecord
 
     public const EXECUTION = 'execution';
 
-    /** Kept as a type and a time: compactions, background results and whatever is added next. */
+    /** A model call that is no step, with the usage of every attempt it took. */
+    public const COMPACTION = 'compaction';
+
+    /** Kept as a type and a time: background results and whatever is added next. */
     public const OTHER = 'other';
 
     private const TIMES = ['created' => ['time.created', 'count']];
@@ -50,6 +55,12 @@ final readonly class NativeRecord
             'completed' => ['time.completed', 'count'],
         ],
         self::EXECUTION => NativeFields::ERROR + ['outcome' => ['outcome', 'name']],
+        self::COMPACTION => NativeFields::USAGE + NativeFields::ERROR + [
+            'status' => ['status', 'name'],
+            'model' => ['model.id', 'name'],
+            'provider' => ['model.providerID', 'name'],
+            'variant' => ['model.variant', 'name'],
+        ],
         self::SUBMISSION => [],
         self::OTHER => [],
     ];
@@ -106,6 +117,7 @@ final readonly class NativeRecord
             'assistant' => self::STEP,
             'user' => self::SUBMISSION,
             'idle' => self::EXECUTION,
+            'compaction' => self::COMPACTION,
             default => self::OTHER,
         }, 'id', $payload, $secrets);
     }

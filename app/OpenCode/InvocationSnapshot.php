@@ -40,6 +40,9 @@ namespace App\OpenCode;
  *   administrator's document at the time of the invocation and change when it
  *   is edited; reconciling a six-week-old invocation against today's price
  *   list would be reconciling it against a number nobody charged.
+ * - **Every declared model's price**, in {@see RecordedPricing}, because a
+ *   subagent, a title or a compaction runs on a model the selection does not
+ *   name, and what those cost is most of what an invocation costs.
  * - **The providers and agents that were reachable**, and the endpoint the
  *   selected provider was pointed at. A run against a simulated endpoint and a
  *   run against a paid one are not comparable, and the endpoint is what says
@@ -52,6 +55,7 @@ final readonly class InvocationSnapshot
      * @param  array<string, mixed>  $model  The selected model's declared prices, limits and variants.
      * @param  array<int, string>  $providers  Every provider the approved configuration declares.
      * @param  array<string, string>  $agents  Every declared agent, by id, with its mode.
+     * @param  array<string, mixed>  $pricing  Every declared model's price, and the models the runtime's own operations use.
      */
     private function __construct(
         public string $version,
@@ -65,6 +69,7 @@ final readonly class InvocationSnapshot
         public string $defaultModel,
         public string $smallModel,
         public ?string $endpoint,
+        public array $pricing,
     ) {}
 
     /**
@@ -98,6 +103,7 @@ final readonly class InvocationSnapshot
             defaultModel: $approved->defaultModel(),
             smallModel: $approved->smallModel(),
             endpoint: $approved->endpointFor($selection->provider),
+            pricing: RecordedPricing::declaredIn($approved),
         );
     }
 
@@ -168,6 +174,7 @@ final readonly class InvocationSnapshot
             'default_model' => $this->defaultModel,
             'small_model' => $this->smallModel,
             'endpoint' => $this->endpoint,
+            'pricing' => $this->pricing,
         ];
     }
 

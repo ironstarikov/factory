@@ -505,6 +505,14 @@ class EvidenceReconciliation
                       'cover' => $whole ? 'this_invocation' : 'the_whole_session',
                   ] + $totals,
                   'usage_outside_steps' => $whole ? $this->usageOutsideSteps($id, $totals, $persisted) : null,
+                  // Model calls of the runtime's own, and part of what is outside.
+                  'compactions' => array_values(array_map(
+                      fn (NativeRecord $record): array => $record->toArray(),
+                      array_filter(
+                          $persisted->records[$id] ?? [],
+                          fn (NativeRecord $record): bool => $record->kind === NativeRecord::COMPACTION,
+                      ),
+                  )),
                   'persisted_times' => array_filter([
                       'created' => $row?->createdAt, 'updated' => $row->fields['updated'] ?? null,
                   ]),
@@ -573,6 +581,10 @@ class EvidenceReconciliation
         unset($totals['cost']);
 
         foreach ($persisted->records[$session] ?? [] as $record) {
+            if ($record->kind !== NativeRecord::STEP) {
+                continue;
+            }
+
             foreach ($totals as $name => $total) {
                 $totals[$name] = $total - ($record->fields[$name] ?? 0);
             }

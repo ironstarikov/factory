@@ -42,7 +42,7 @@ final class InvocationMetrics
         'usage_not_reported', 'retries_without_usage', 'conflicting_evidence', 'observed_and_not_persisted',
     ];
 
-    private const TOKENS = [
+    public const TOKENS = [
         'input' => 'tokens_input',
         'output' => 'tokens_output',
         'reasoning' => 'tokens_reasoning',
@@ -160,6 +160,7 @@ final class InvocationMetrics
             'work' => $this->work($this->steps, $this->tools, $this->whole),
             'usage_outside_steps' => $this->usageOutsideSteps(),
             'usage_accounting' => $this->usageAccounting(),
+            'expenditure' => $this->expenditure(),
             'executions' => $this->executions(),
             'interactions' => $this->interactions(),
             'interruption' => $this->interruption(),
@@ -231,7 +232,7 @@ final class InvocationMetrics
      * @param  array<string, mixed>  $entry
      * @return array{0: mixed, 1: string}
      */
-    private static function reading(array $entry, string $field): array
+    public static function reading(array $entry, string $field): array
     {
         return [
             isset($entry['conflicts'][$field]) ? Metric::CONTESTED : $entry[$field] ?? null,
@@ -322,7 +323,7 @@ final class InvocationMetrics
      * @param  array<string, mixed>  $step
      * @return array{0: string|false|null, 1: string}
      */
-    private static function stepOutcome(array $step): array
+    public static function stepOutcome(array $step): array
     {
         [$error, $source] = self::reading($step, 'error');
         [$finish, $finishSource] = self::reading($step, 'finish');
@@ -496,13 +497,22 @@ final class InvocationMetrics
             ] + $this->work(
                 array_filter($this->steps, fn (array $step): bool => $step['session'] === $session['id']),
                 array_values(array_filter($this->tools, fn (array $tool): bool => $tool['session'] === $session['id'])),
-                // One session can be known in full when another is not.
-                $this->whole || ($this->basis === 'record'
-                    && ($session['persisted_records'] ?? null) === PersistedEvidence::COMPLETE
-                    && ! in_array('unreadable_record', $this->evidence['reasons'], true)
-                    && ! in_array('execution_not_established_stopped', $this->evidence['reasons'], true)),
+                $this->sessionIsWhole($session),
             ), $this->sessions)),
         ];
+    }
+
+    /**
+     * One session can be known in full when another is not.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private function sessionIsWhole(array $session): bool
+    {
+        return $this->whole || ($this->basis === 'record'
+            && ($session['persisted_records'] ?? null) === PersistedEvidence::COMPLETE
+            && ! in_array('unreadable_record', $this->evidence['reasons'], true)
+            && ! in_array('execution_not_established_stopped', $this->evidence['reasons'], true));
     }
 
     /** Who a session answers to: its parent, or failing that whoever delegated to it. */
@@ -610,6 +620,26 @@ final class InvocationMetrics
             },
             'because' => [...$missing, ...$unknown],
         ];
+    }
+
+    /**
+     * What that usage is estimated to have cost, at the prices recorded when
+     * the invocation began. Today's configuration is not consulted.
+     *
+     * @return array<string, mixed>
+     */
+    private function expenditure(): array
+    {
+        return (new InvocationExpenditure(
+            snapshot: $this->record->configuration_snapshot,
+            steps: array_values($this->steps),
+            sessions: $this->sessions,
+            complete: array_map($this->sessionIsWhole(...), $this->sessions),
+            whole: $this->whole,
+            heardAll: $this->heardAll,
+            unattributed: ($this->evidence['unattributed'] ?? []) !== [],
+            absent: $this->absent,
+        ))->report();
     }
 
     /*

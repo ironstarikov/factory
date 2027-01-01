@@ -6424,7 +6424,8 @@ a future key that *is* one would be copied through by a redaction nobody
 updated. So nothing is copied. Every field is named individually, which means a
 new native configuration key cannot reach the snapshot by default. What it
 keeps is the runtime's identity, the resolved selection, the **selected model's
-declared prices, limits and variants as the administrator wrote them**, the
+declared prices, limits and variants as the administrator wrote them**, [every
+other declared model's price](#economic-accounting--opencode-2), the
 providers and agents that were reachable, and the endpoint the selected
 provider pointed at. No token count, no cost, no total.
 
@@ -6517,10 +6518,9 @@ php artisan factory:opencode:invocations <request> --abandon=<invocation> --beca
 record: that one holds nothing, which makes it the right tool for exercising
 the native boundary by hand and the wrong one for work the Factory has to
 account for. Both still refuse any provider the administrator has not declared
-simulated — the record says what a run did and [what usage it
-reported](#structured-instrumentation--opencode-2), but not what it cost, and an
-administrative command is not where unrestricted paid engineering execution
-belongs.
+simulated — what a run [cost is estimated](#economic-accounting--opencode-2), but
+nothing limits it, and an administrative command is not where unrestricted paid
+engineering execution belongs.
 
 ### What the containers actually did
 
@@ -6584,11 +6584,8 @@ failed to name its message look exactly like one that did.
 - **The instruction is stored verbatim.** It is administratively bounded and
   not a payload channel, but a Factory Request whose text should not be at rest
   in this database is a question this chapter does not answer.
-- **No economics.** The snapshot carries the prices that were in force and
-  nothing else: no token counts, no reconciliation against the runtime's own
-  stats routes, no cost. The study measured a root session's row reporting
-  about a fiftieth of what an invocation actually spent, so the accounting that
-  closes that gap is its own milestone.
+- **The record has no cost in it.** It carries the prices that were in force, and
+  [what they amount to](#economic-accounting--opencode-2) is derived when asked.
 - **The outcomes come from polled routes, not from events.** The native stream
   is collected as evidence beside them — see [the next
   chapter](#native-event-collection--opencode-2) — and decides none of them.
@@ -6948,7 +6945,7 @@ alone is attributed by the same rules, in memory, and everything is `partial`.
 | `model_steps`, `step_outcomes` | One per evidence entry: `completed`, `failed`, or `interrupted` when the runtime says `aborted`. |
 | `retries_scheduled` | Further attempts the runtime announced, whether or not it got to make them. Known only if the event collection is complete. |
 | `tokens` | `input`, `output`, `reasoning`, `cache_read`, `cache_write`, summed over steps, each exactly as the runtime reports it. |
-| `usage_outside_steps` | What the runtime counted for a session and no step explains, such as a title. It belongs to no agent or model. |
+| `usage_outside_steps` | What the runtime counted for a session and no step explains, such as a title. It belongs to no agent. |
 | `usage_accounting` | Whether that is all the usage there was: `complete`, `incomplete` or `not_established`, with reasons. |
 | `tools` | Calls, the runtime's own outcome for each, and time from running to returning. |
 | `executions` | How native executions ended. A parent is run again for each background result. |
@@ -7014,7 +7011,8 @@ for them. Nothing was optimised.
 
 - **Usage is what the runtime reported**, which for a failed, retried or cut-off
   attempt is usually nothing. What a provider billed is not established by any of
-  this, and there is no money in it.
+  this. [What it is estimated to have cost](#economic-accounting--opencode-2) is the
+  next chapter's.
 - **Retries and permissions are known from events alone**, and a lost stream loses
   them.
 - **A retried step's time is that of its last attempt** where the runtime kept it.
@@ -7026,6 +7024,115 @@ for them. Nothing was optimised.
 - **Waiting for a request is not divided** between Docker, the client and the server.
 - **A form or question is known only if it was blocking when observation ended.**
 - **Measurements are written once, at the end.** An interrupted Factory leaves none.
+- **One invocation at a time.** Nothing aggregates across them.
+
+## Economic accounting — OpenCode 2
+
+**Implemented.** The metrics of an invocation now include what it is estimated to
+have cost: under `expenditure` in the JSON document, and as its own sections when
+read. Like every other metric it is derived when asked for, from the
+[evidence](#execution-evidence-reconciliation--opencode-2) and the configuration
+snapshot. Nothing is stored, started or contacted, and today's configuration is
+not read.
+
+**Neither figure here is what a provider billed.** One is the Factory's estimate,
+the other is the runtime's own, and they are kept apart.
+
+| Component | Responsibility |
+| --- | --- |
+| `App\OpenCode\RecordedPricing` | Puts every declared model's price in the snapshot before the prompt is sent, and reads it back. |
+| `App\OpenCode\InvocationExpenditure` | Prices each model call and adds them up. |
+| `factory:opencode:metrics` | The same command, readable or `--json`. |
+
+### How a model call is priced
+
+Prices are US dollars per million tokens. The arithmetic is the runtime's own,
+read out of the pinned 2.7.0:
+
+| Tokens | Charged at |
+| --- | --- |
+| `input` | `input`. Cached tokens have already been taken out of it. |
+| `output` | `output`. Reasoning has already been taken out of it. |
+| `reasoning` | `output`. The runtime has no rate for reasoning. |
+| `cache_read`, `cache_write` | `cache.read`, `cache.write` |
+
+- **A context price** applies when input, cache reads and cache writes together
+  are *more* than its `size`. The largest that applies replaces the flat price for
+  the whole request.
+- **A variant has no price of its own** in the runtime. One declared anyway, or a
+  rate or condition the runtime ignores, is `pricing_not_supported`.
+- **Amounts are exact decimals**, as strings in JSON so that no reader rounds them.
+
+The runtime turns whatever it does not know into zero. Here it is an amount that
+is not known, and says why:
+
+| `because` | Meaning |
+| --- | --- |
+| `pricing_not_declared` | The model had no price. An explicit `0` is a price, and costs nothing. |
+| `rate_not_declared` | It had one, without the cache rate this needed. |
+| `pricing_not_recorded` | The snapshot does not have this model. Invocations from before this chapter recorded only the selected one. |
+| `usage_not_reported` | No usage, or all zeros, which is how the runtime writes down a provider that reported none. |
+| `failed_or_interrupted_attempts`, `retried_attempts` | The provider may have charged for more than was reported. |
+| `retries_not_observable` | The event stream missed something, and only it reports retries. |
+| `usage_outside_steps_unknown` | A session whose own total could not be used, so a title may be missing. |
+| `unattributed_usage`, `operation_not_identified`, `model_not_established`, `context_size_not_known` | Usage that cannot be given an owner, or a price. |
+
+### What is reported
+
+| Key | Content |
+| --- | --- |
+| `estimated` | `total`, `model_steps`, `internal_operations` and `by_category`, each a metric with the states above |
+| `native_reported` | The same, as the runtime costed it |
+| `comparison` | `agree`, `disagree` or `not_comparable`, call by call, naming every discrepancy. Neither figure is corrected from the other. |
+| `unknown` | Every model call whose cost is not known or may not be all of it, with the reasons and the unpriced tokens |
+| `by_agent`, `by_provider`, `by_model`, `by_session` | The estimate and the native figure of each. A session's is its own and never its descendants'. |
+| `pricing` | The rates applied |
+
+`value` is there only when all of it is known, and `at_least` is the known part
+otherwise. `missing` and `sources` count charges: one token category of one call.
+Whether the work succeeded is not consulted.
+
+### Internal operations
+
+A title or a compaction is a model call that is no step.
+
+- **A compaction** has a persisted record with its usage and model, which
+  reconciliation now keeps, without its summary.
+- **A title** has none, and the event that names it is never published. What a
+  session's total holds beyond its steps and compactions is called a title only if
+  the runtime's own cost for it equals the title model's recorded price.
+  Otherwise it is `not_identified` and has no price. Having been recognised by its
+  cost, a title is not counted in `comparison`.
+
+### What the containers actually did
+
+Pinned 2.7.0 on `linux/arm64-musl`, two simulated providers, no paid model call.
+Expected amounts were worked out separately, from the provider's request log and
+the price list alone:
+
+| Demonstrated | Result |
+| --- | --- |
+| Four sessions to depth 2, three models on two providers, a context price, caching and reasoning | 0.05328157, equal in total and per model; 12 of 12 steps agree with the runtime |
+| A compaction on its own model | 0.0027864 for it, 0.00000017 for the title, 0.04542157 in all; equal to the runtime |
+| An unpriced model, a provider failing with 500, retries, a deadline | At least 0.01238407, equal to the priced part; the other three calls listed with their reasons |
+| The Factory killed while it worked | At least what its journal had; internal operations `unavailable` |
+| Every price changed afterwards, the container stopped | The same document, byte for byte |
+
+### Remaining limitations
+
+- **The usage is the runtime's.** What a provider charged for an attempt that
+  failed, was retried or was cut off is unknown, and so is a failed title's.
+- **A continued session's title is not accounted for**, because its total covers
+  earlier invocations. The estimate is then `partial`.
+- **A discarded background compaction is `not_identified`.** So is a title that
+  ran on another model than the one configured for it.
+- **A context price is not applied to an internal operation above its size**,
+  because its usage may be several requests added together.
+- **Prices that depend on a service tier, a date or a request are not modelled.**
+  The native document cannot express them. The runtime also prefers a cost the
+  provider returned, where one did; that shows as a discrepancy.
+- **A price the configuration omits is `pricing_not_declared`** even where the
+  runtime's built-in catalogue has one.
 - **One invocation at a time.** Nothing aggregates across them.
 
 ## Developing the Factory itself

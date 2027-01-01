@@ -10,7 +10,7 @@ use Illuminate\Console\Command;
 use Symfony\Component\Console\Output\OutputInterface;
 
 /**
- * Show what one engineering invocation did, in numbers.
+ * Show what one engineering invocation did and is estimated to have cost.
  *
  * Everything is derived, now, from what the invocation already left behind:
  * its record, its evidence and its event journal. No server is started,
@@ -25,7 +25,7 @@ class ShowInvocationMetrics extends Command
         {invocation : The engineering invocation identifier}
         {--json : Print every metric as one JSON document}';
 
-    protected $description = 'Show the operational metrics of one engineering invocation';
+    protected $description = 'Show the operational metrics and estimated expenditure of one engineering invocation';
 
     public function handle(EvidenceReconciliation $reconciliation): int
     {
@@ -104,6 +104,8 @@ class ShowInvocationMetrics extends Command
             ), $this->work($group));
         }
 
+        $this->expenditure($metrics['expenditure']);
+
         foreach ($metrics['by_tool'] as $group) {
             $this->section('Tool '.($group['tool'] ?? 'not established'), [
                 'Calls' => $group['calls'], 'Outcomes' => $group['outcomes'],
@@ -114,8 +116,43 @@ class ShowInvocationMetrics extends Command
         $this->newLine();
         $this->components->info(
             'Cumulative time adds up work that may have overlapped and is not time that passed. None of this says '
-                .'whether the engineering objective was achieved. Use --json for every session, source and reason.'
+                .'whether the engineering objective was achieved, and no cost here is what a provider billed. Use --json for every session, source and reason.'
         );
+    }
+
+    /** @param  array<string, mixed>  $expenditure */
+    private function expenditure(array $expenditure): void
+    {
+        $unit = ' '.$expenditure['currency'];
+        $comparison = $expenditure['comparison'];
+
+        $this->section('Estimated expenditure', [
+            'Total' => $expenditure['estimated']['total'],
+            'Model steps' => $expenditure['estimated']['model_steps'],
+            'Internal operations' => $expenditure['estimated']['internal_operations'],
+            'Reported by the runtime' => $expenditure['native_reported']['total'],
+            'Runtime comparison' => sprintf(
+                '%s (%d compared, %d not comparable, %d discrepancies, difference %s%s)',
+                str_replace('_', ' ', $comparison['state']), $comparison['compared'], $comparison['not_comparable'],
+                count($comparison['discrepancies']), $comparison['difference'], $unit,
+            ),
+            'Model calls with unknown cost' => count($expenditure['unknown']),
+            'Prices' => str_replace('_', ' ', $expenditure['pricing']['recorded']),
+        ], $unit);
+
+        foreach ([
+            'agent' => fn (array $group): string => $group['operation'] === null
+                ? 'Agent '.($group['agent'] ?? 'not established')
+                : 'Internal '.str_replace('_', ' ', $group['operation']),
+            'provider' => fn (array $group): string => 'Provider '.($group['provider'] ?? 'not established'),
+            'model' => fn (array $group): string => sprintf(
+                'Model %s/%s#%s', $group['provider'] ?? '?', $group['model'] ?? '?', $group['variant'] ?? 'none',
+            ),
+        ] as $by => $name) {
+            $this->section('Estimated expenditure by '.$by, array_combine(
+                array_map($name, $expenditure['by_'.$by]), array_column($expenditure['by_'.$by], 'estimated'),
+            ), $unit);
+        }
     }
 
     /**
@@ -149,7 +186,8 @@ class ShowInvocationMetrics extends Command
 
         foreach ($rows as $label => $value) {
             $this->components->twoColumnDetail(
-                ucfirst(str_replace('_', ' ', $label)),
+                // A key of the document is made readable. A name is left alone.
+                preg_match('/^[a-z_]+$/D', $label) === 1 ? ucfirst(str_replace('_', ' ', $label)) : $label,
                 $value instanceof Metric ? $value->summary($unit) : (string) $value,
             );
         }
