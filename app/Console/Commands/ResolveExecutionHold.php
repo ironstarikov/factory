@@ -25,6 +25,10 @@ use Illuminate\Console\Command;
  * that container and dealt with what was in it", and this command is where
  * they say it.
  *
+ * One is also placed when a publishing invocation's repository credential was
+ * found in the container, or could not be established absent from the places
+ * searched. Releasing that one says the credential has been replaced.
+ *
  * It releases a hold and nothing else. It does not inspect the container, kill
  * anything, remove anything or decide whether releasing is a good idea — an
  * operator who wants the container gone uses the existing workspace release,
@@ -88,7 +92,7 @@ class ResolveExecutionHold extends Command
         }
 
         foreach ($hold->notes as $note) {
-            $this->components->twoColumnDetail('Not established', $note);
+            $this->components->twoColumnDetail('Also recorded', $note);
         }
 
         $this->newLine();
@@ -97,8 +101,12 @@ class ResolveExecutionHold extends Command
             $this->components->warn(
                 'This workspace is barred from starting a server or submitting a prompt. Nothing has been removed: '
                     .'the container, the checkout and the native session state are exactly as they were, because they '
-                    .'are the evidence of what was running. Establish what is in that container before releasing '
-                    .'this with --release; to end the container itself, release the workspace.'
+                    .'are the evidence. '.($hold->concernsCredential()
+                        ? 'Replace the repository credential with "factory:repository:credentials" and revoke the old '
+                            .'one on GitHub before releasing this with --release. What was left in the container stays '
+                            .'there until the workspace itself is released.'
+                        : 'Establish what is in that container before releasing this with --release; to end the '
+                            .'container itself, release the workspace.')
             );
 
             return self::FAILURE;

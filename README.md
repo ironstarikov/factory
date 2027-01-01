@@ -6177,8 +6177,9 @@ started, and nothing here claims otherwise.
 
 ### Holding a workspace nobody can describe
 
-Where execution cannot be established stopped, or survived processes are
-unaccounted for, the workspace is **held**: a small record beside the server
+Where execution cannot be established stopped, survived processes are
+unaccounted for, or a [publishing credential](#how-the-credential-travels) was or
+may have been left behind, the workspace is **held**: a small record beside the server
 ownership record that refuses every entry point into engineering execution —
 starting a private server, and submitting a prompt. An unreadable hold refuses
 too, because an unreadable hold is not an absent one.
@@ -7192,10 +7193,27 @@ answers for `https://github.com` only and names the variable, not the value. Oth
 helpers are discarded and redirects are refused. The general forwarding
 restrictions are unchanged: `GH_TOKEN` still cannot be forwarded by anything.
 
-After the server stops, the container is searched for the token: native state, the
-server log, `.git` outside its objects, the checkout, temporary files and running
-processes. Finding it is recorded, and noted with advice to replace the
-credential. The ordinary configuration is then put back.
+After the server stops, the container is searched for the token, as the
+development user: native state, the server log, `.git` outside its objects, the
+checkout, `/tmp` and `/var/tmp`, and that user's running processes. The ordinary
+configuration is then put back.
+
+| `credential_residue` | Means | Workspace |
+| --- | --- | --- |
+| `found` | It is in the places named | **Held** |
+| `none_found` | Every place was read in full, and it was in none of them. Not proof that it is nowhere | Usable |
+| `not_established` | Something could not be read, or the search did not finish. `unsearched` names the places | **Held** |
+
+A hold here is the [ordinary execution hold](#holding-a-workspace-nobody-can-describe):
+no invocation starts in that workspace, publishing or not. Nothing is deleted,
+revoked or released automatically. To resolve one:
+
+1. issue a new PAT and store it with `factory:repository:credentials <repository>`;
+2. revoke the old one on GitHub;
+3. look at the container if what happened matters, because it is the evidence;
+4. `factory:opencode:hold <request> --release`, or release the workspace.
+
+Releasing the hold removes nothing that was left in the container.
 
 ### What the policies do, and what they do not
 
@@ -7239,8 +7257,9 @@ credential in the checkout afterwards, because the agent could have changed that
 checkout's Git configuration. Of the agent's commands only a flag is kept, never
 the text.
 
-None of it decides whether the invocation succeeded. Publishing nothing is an
-ordinary result.
+What was published does not decide whether the invocation succeeded: publishing
+nothing is an ordinary result. An unaccounted-for credential does. That invocation
+is not a clean one, whatever else it did.
 
 ### Settings
 
@@ -7263,6 +7282,8 @@ GitHub.
 | Authorised, `sh -c` push to `main` | **Passed the policies**; stopped by the server's branch protection |
 | The token afterwards | Not found in the container, the host's records or `docker inspect` |
 | An agent that printed the token and left a process running | Found in native state and in the process, and recorded |
+| An agent that wrote the token to a file and left a process running | Found in the checkout and in the process; workspace held; the next invocation refused |
+| A root-only file in `/tmp` | `not_established`, naming temporary files; workspace held; the next invocation refused |
 | Authorised, nothing published | `nothing_published`, and successful |
 | No `gh` in the container | `publishing_prerequisites_missing`; no token delivered |
 
@@ -7273,7 +7294,11 @@ GitHub.
 - **A printed token goes where output goes**: native state, and the model provider
   in the next request. The search reports the first and cannot see the second.
 - **The search is for the exact value**, as it is and as HTTP Basic sends it. Any
-  other encoding, compression, a Git object or a place not listed is missed.
+  other encoding, compression, a Git object or a place not listed is missed. The
+  development user's home directory is not searched, except for native state.
+- **One unreadable file holds the workspace.** A root-owned file in the checkout or
+  in `/tmp` is enough, and so is a checkout too large to read within
+  `FACTORY_OPENCODE_PUBLISHING_TIMEOUT`. That is deliberate.
 - **Stopping the server does not revoke the token.** Code that copied it keeps a
   working credential until it is replaced. A GitHub App would shorten that.
 - **An interrupted Factory looks for nothing.** The record then says
@@ -7282,6 +7307,29 @@ GitHub.
   have pushed between the two answers.
 - **Policies have no agent.** A subagent is held back by its own permissions alone.
 - **Only `github.com`, and only HTTPS.**
+
+## Before live OpenCode acceptance
+
+Reviewed on 2027-01-01, on the development host. Nothing below was changed: each
+needs an operator's decision.
+
+| Concern | Found | Needed |
+| --- | --- | --- |
+| Database migrations | Four pending on the development database: `2027_01_01_000001` to `000004`, all adding to `engineering_invocations` | Back it up, then `php artisan migrate`. Until then an invocation cannot be recorded |
+| Docker storage | 1.5 GB free of 58.4 GB inside Docker's VM (97% used). One installed runtime is 264 MB before any image | Free space or enlarge the disk. Choose what to remove by hand: the unused images and volumes include other projects' |
+| Composer advisories | Six, in `egulias/email-validator` (2 high), `league/commonmark`, `nesbot/carbon` (2) and `nette/utils` | Authorise an update. Fixed versions fit the current constraints: 4.0.7, 2.13.2, 3.17.0 and 4.1.7 |
+| Timeouts | In order for what runs on a queue today. Not for an engineering invocation inside the execution job | See below |
+
+**An engineering invocation does not fit in the execution job.** The job's 5400
+seconds cover source acquisition (600) and provisioning (1800). An execution
+deadline of 3600 takes that to 6000, before installation (600), startup (60),
+readiness (60), interruption (60) and its cleanup (120), evidence recovery (60) and
+publishing checks (120 each). Nothing is wrong today, because invocations are run
+by an administrative command and not by a queue. Whatever first puts one on a
+queue has to give it a job timeout above that sum, a `retry_after` above the job
+timeout and, on the same connection, a `FACTORY_QUALIFICATION_LEASE` above that. A
+job killed at its timeout would leave the server running with its credentials, and
+no search for what was left. `factory:doctor` does not check this.
 
 ## Developing the Factory itself
 

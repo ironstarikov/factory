@@ -219,6 +219,21 @@ class RunEngineeringInvocation extends Command
             return;
         }
 
+        if ($outcome->publication?->credentialUnaccountedFor() === true) {
+            $this->components->error(sprintf(
+                'The repository credential given to this invocation has to be replaced: %s. %s Issue a new one, store '
+                    .'it with "factory:repository:credentials", revoke the old one on GitHub, and only then release '
+                    .'the workspace with "factory:opencode:hold <request> --release". Nothing was deleted, revoked or '
+                    .'released for you.',
+                $outcome->publication->credentialSummary(),
+                $outcome->credentialHold === null
+                    ? 'The workspace could NOT be recorded as held, so nothing will refuse the next invocation in it.'
+                    : 'The workspace is HELD against further engineering execution.',
+            ));
+
+            return;
+        }
+
         if ($outcome->requiresAdministrativeResolution()) {
             $this->components->error(sprintf(
                 'This workspace is now HELD against further engineering execution: %s Inspect that container — what '

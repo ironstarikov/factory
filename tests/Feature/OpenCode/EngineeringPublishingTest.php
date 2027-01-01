@@ -9,6 +9,9 @@ use App\Models\EngineeringInvocation;
 use App\Models\FactoryRequest;
 use App\Models\Repository;
 use App\OpenCode\EngineeringOperation;
+use App\OpenCode\ExecutionHold;
+use App\OpenCode\ExecutionHolds;
+use App\OpenCode\InterruptionOutcome;
 use App\OpenCode\InvocationOutcome;
 use App\OpenCode\NativeSessions;
 use App\OpenCode\OpenCodeConfiguration;
@@ -21,6 +24,7 @@ use App\OpenCode\PublishingGrant;
 use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
+use App\Workspaces\WorkspaceException;
 use Closure;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -336,15 +340,120 @@ class EngineeringPublishingTest extends TestCase
         $this->assertTrue($outcome->successful());
     }
 
-    public function test_a_credential_left_behind_is_said_aloud(): void
+    /*
+    |--------------------------------------------------------------------------
+    | What was left of the credential
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_a_complete_search_that_finds_nothing_claims_no_more_than_that(): void
     {
-        $this->fakeContainer(['credentialResidue' => "residue_in=native_state\n"]);
+        $outcome = $this->invoke();
 
-        $record = $this->recorded($this->invoke());
+        $this->assertSame('none_found', $this->recorded($outcome)->publication['credential_residue']['state']);
+        $this->assertStringContainsString('not proof that there is none', $outcome->describe()['credential_residue']);
+        $this->assertFalse($this->recorded($outcome)->held);
+        $this->assertFalse(app(ExecutionHolds::class)->held($this->prepared));
+    }
 
+    public function test_a_credential_left_behind_bars_the_workspace_until_an_administrator_releases_it(): void
+    {
+        $this->fakeContainer(['credentialResidue' => ['native_state' => 'in', 'checkout' => 'unsearched']]);
+
+        $outcome = $this->invoke();
+
+        $record = $this->recorded($outcome);
         $this->assertSame('found', $record->publication['credential_residue']['state']);
         $this->assertSame(['native_state'], $record->publication['credential_residue']['found']);
-        $this->assertStringContainsString('FOUND in the container', implode(' ', (array) $record->notes));
+        $this->assertSame(['checkout'], $record->publication['credential_residue']['unsearched']);
+        $this->assertTrue($record->held);
+        $this->assertFalse($outcome->successful());
+
+        $notes = implode(' ', (array) $record->notes);
+        $this->assertStringContainsString('FOUND in the container', $notes);
+        $this->assertStringContainsString('factory:repository:credentials', $notes);
+
+        $this->assertSame(ExecutionHold::CREDENTIAL_FOUND, app(ExecutionHolds::class)->current($this->prepared)?->state);
+        $this->assertNothingFurtherRuns();
+
+        // Nothing was revoked on anybody's behalf, and the way out is a person.
+        $this->assertSame(self::TOKEN, $this->repository->fresh()->accessToken());
+        $this->artisan('factory:opencode:hold', ['request' => $this->request->id])
+            ->expectsOutputToContain('Replace the repository credential')
+            ->assertFailed();
+        $this->artisan('factory:opencode:hold', ['request' => $this->request->id, '--release' => true])
+            ->assertSuccessful();
+
+        $this->assertTrue($this->invoke(publish: false)->submitted());
+    }
+
+    /** @param  array<string, mixed>  $container */
+    #[DataProvider('incompleteSearches')]
+    public function test_a_search_that_was_not_completed_is_not_a_search_that_found_nothing(array $container): void
+    {
+        $this->fakeContainer($container);
+
+        $outcome = $this->invoke();
+
+        $record = $this->recorded($outcome);
+        $this->assertSame('not_established', $record->publication['credential_residue']['state']);
+        $this->assertSame([], $record->publication['credential_residue']['found']);
+        $this->assertNotNull($record->publication['credential_residue']['because']);
+        $this->assertTrue($record->held);
+        $this->assertTrue($outcome->requiresAdministrativeResolution());
+        $this->assertStringContainsString('factory:repository:credentials', implode(' ', (array) $record->notes));
+        $this->assertSame(ExecutionHold::CREDENTIAL_UNCERTAIN, app(ExecutionHolds::class)->current($this->prepared)?->state);
+        $this->assertNothingFurtherRuns();
+    }
+
+    /** @return array<string, array{0: array<string, mixed>}> */
+    public static function incompleteSearches(): array
+    {
+        $clear = "residue_clear=native_state\nresidue_clear=server_log\nresidue_clear=git_metadata\n"
+            ."residue_clear=checkout\nresidue_clear=temporary_files\nresidue_clear=running_process\n";
+
+        return [
+            'one place could not be read' => [['credentialResidue' => ['checkout' => 'unsearched']]],
+            'a place was never reported on' => [['credentialSearch' => fn () => Process::result(
+                str_replace("residue_clear=checkout\n", '', $clear)."residue=searched\n",
+            )]],
+            'it ended before its last line' => [['credentialSearch' => fn () => Process::result($clear)]],
+            'it exited unsuccessfully' => [['credentialSearch' => fn () => Process::result($clear."residue=searched\n", exitCode: 137)]],
+            'the container cannot search' => [['credentialSearch' => fn () => Process::result("residue=cannot_search\n")]],
+            'the container did not answer' => [['credentialSearch' => fn () => throw WorkspaceException::commandExecutionFailed('timed out')]],
+        ];
+    }
+
+    public function test_a_workspace_already_held_keeps_that_reason_and_gains_this_one(): void
+    {
+        $this->fakeContainer(['credentialResidue' => ['running_process' => 'in']]);
+
+        $this->invoke(during: fn () => app(ExecutionHolds::class)->place($this->prepared, new ExecutionHold(
+            workspaceId: $this->prepared->workspaceId(),
+            containerId: $this->prepared->containerId,
+            reason: 'the server could not be confirmed terminated',
+            state: InterruptionOutcome::UNCERTAIN,
+        )));
+
+        $hold = app(ExecutionHolds::class)->current($this->prepared);
+        $this->assertSame('the server could not be confirmed terminated', $hold?->reason);
+        $this->assertSame(InterruptionOutcome::UNCERTAIN, $hold->state);
+        $this->assertStringContainsString('FOUND in the container', implode(' ', $hold->notes));
+    }
+
+    public function test_a_hold_that_could_not_be_written_is_not_reported_as_one(): void
+    {
+        $this->fakeContainer(['credentialResidue' => ['checkout' => 'in']]);
+
+        // Something in the way of the file the record is staged in.
+        $outcome = $this->invoke(during: fn () => File::ensureDirectoryExists(
+            app(ExecutionHolds::class)->recordPath($this->prepared).'.incoming',
+        ));
+
+        $this->assertFalse($this->recorded($outcome)->held);
+        $this->assertNull($outcome->hold());
+        $this->assertTrue($outcome->requiresAdministrativeResolution());
+        $this->assertStringContainsString('could not be recorded', implode(' ', $outcome->notes));
     }
 
     /*
@@ -373,6 +482,24 @@ class EngineeringPublishingTest extends TestCase
         return app(EngineeringOperation::class)->invoke(
             $this->request, 'factory-primary', self::PROMPT, publish: $publish,
         );
+    }
+
+    /** Every further invocation is refused before it touches anything, publishing or not. */
+    private function assertNothingFurtherRuns(): void
+    {
+        $commands = count($this->containerCommands);
+
+        foreach ([false, true] as $publish) {
+            try {
+                $this->invoke(publish: $publish);
+                $this->fail('An invocation was begun in a held workspace.');
+            } catch (OpenCodeException $e) {
+                $this->assertSame('execution_held', $e->type);
+            }
+        }
+
+        $this->assertDatabaseCount('engineering_invocations', 1);
+        $this->assertCount($commands, $this->containerCommands);
     }
 
     private function recorded(InvocationOutcome $outcome): EngineeringInvocation

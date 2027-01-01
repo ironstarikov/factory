@@ -33,9 +33,18 @@ final readonly class Publication
     /** The evidence that would say was not read in full. */
     public const UNKNOWN = 'unknown';
 
+    /** The credential was found in the container after the server stopped. */
+    public const RESIDUE_FOUND = 'found';
+
+    /** Every place that is searched was read in full, and it was in none of them. Not proof that it is nowhere. */
+    public const RESIDUE_NONE_FOUND = 'none_found';
+
+    /** The search was incomplete or could not be made, so neither of the above is known. */
+    public const RESIDUE_UNKNOWN = 'not_established';
+
     /**
      * @param  array{push: string, pull_request: string}  $reported
-     * @param  array{state: string, found: array<int, string>, because: string|null}  $residue
+     * @param  array{state: string, found: array<int, string>, unsearched: array<int, string>, because: string|null}  $residue
      */
     public function __construct(
         public PublishingGrant $grant,
@@ -66,6 +75,26 @@ final readonly class Publication
     {
         return $this->after?->pullRequest !== null
             && $this->after->pullRequest->number !== $this->grant->before->pullRequest?->number;
+    }
+
+    /** Whether the credential was found, or may have been left where nobody looked. */
+    public function credentialUnaccountedFor(): bool
+    {
+        return $this->residue['state'] !== self::RESIDUE_NONE_FOUND;
+    }
+
+    /** What the search for the credential established, and no more than that. */
+    public function credentialSummary(): string
+    {
+        return match ($this->residue['state']) {
+            self::RESIDUE_FOUND => sprintf(
+                'FOUND in: %s%s',
+                str_replace('_', ' ', implode(', ', $this->residue['found'])),
+                $this->residue['because'] === null ? '' : ' ('.$this->residue['because'].')',
+            ),
+            self::RESIDUE_NONE_FOUND => 'none detected in the places searched, which is not proof that there is none',
+            default => sprintf('not established: %s', (string) $this->residue['because']),
+        };
     }
 
     public function summary(): string

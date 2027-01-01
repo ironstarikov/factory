@@ -59,6 +59,13 @@ trait InspectsTheDatabaseQueue
      * listening only on `default` would leave the execution handover committed
      * and unconsumed, which is precisely the quiet failure the README warns
      * operators about.
+     *
+     * These workers run inside the test process, and what a worker compares
+     * with its memory limit is the whole process: late in a full run the suite
+     * alone is past the 128 MB default, and the worker stops after one job with
+     * the rest still queued. The limit is switched off here, and PHP's own in
+     * phpunit.xml still applies. A worker that stops early for any other reason
+     * fails here rather than as a puzzling status later.
      */
     protected function workTheQueue(string $queues = 'default,execution'): void
     {
@@ -67,6 +74,7 @@ trait InspectsTheDatabaseQueue
             '--stop-when-empty' => true,
             '--sleep' => 0,
             '--tries' => 1,
-        ]);
+            '--memory' => 0,
+        ])->assertSuccessful()->run();
     }
 }

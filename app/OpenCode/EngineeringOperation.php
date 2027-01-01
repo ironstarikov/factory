@@ -274,6 +274,7 @@ class EngineeringOperation
         $persisted = null;
         $reconciled = null;
         $publication = null;
+        $credentialHold = null;
         $delivered = false;
         $failure = null;
         $reason = null;
@@ -446,11 +447,11 @@ class EngineeringOperation
             // 13. What GitHub says, once nothing of this invocation's is left
             //     to change it.
             if ($publishing !== null && $delivered) {
-                [$publication, $because] = $timings->measure(PhaseTimings::PUBLICATION, fn () => $this->concludePublishing(
+                [$publication, $credentialHold, $because] = $timings->measure(PhaseTimings::PUBLICATION, fn () => $this->concludePublishing(
                     $prepared, $publishing, $reconciled, (string) $record->getKey(),
                 ));
                 $notes = [...$notes, ...$because];
-                $record->recordPublication($publication);
+                $record->recordPublication($publication, held: $credentialHold !== null);
 
                 foreach ($because as $note) {
                     $record->note($note);
@@ -484,6 +485,7 @@ class EngineeringOperation
             collection: $collected,
             reconciliation: $reconciled,
             publication: $publication,
+            credentialHold: $credentialHold,
             failure: $failure,
             reason: $reason,
             notes: $notes,
@@ -497,12 +499,13 @@ class EngineeringOperation
      * was used for.
      *
      * The token went with the server's environment. What may be left of it is
-     * looked for, and the ordinary configuration is put back so that nothing
-     * started later in this workspace inherits policies granted to this
+     * looked for, and anything short of a complete search that did not find it
+     * holds the workspace. The ordinary configuration is then put back so that
+     * nothing started later in this workspace inherits policies granted to this
      * invocation. Neither failing changes what was published, and neither is
      * silent.
      *
-     * @return array{0: Publication, 1: array<int, string>}
+     * @return array{0: Publication, 1: ExecutionHold|null, 2: array<int, string>}
      */
     private function concludePublishing(
         PreparedWorkspace $prepared,
@@ -515,18 +518,9 @@ class EngineeringOperation
             $publishing, $prepared, $this->configuration->statePath(), $this->server->logPath(),
         );
 
-        if ($residue['state'] === 'found') {
-            $notes[] = sprintf(
-                'the repository credential was FOUND in the container after the invocation (%s). Replace it with '
-                    .'"factory:repository:credentials", and treat the old one as disclosed to anything that can read '
-                    .'that container',
-                str_replace('_', ' ', implode(', ', $residue['found'])),
-            );
-        } elseif ($residue['state'] !== 'none_found') {
-            $notes[] = sprintf(
-                'whether the repository credential was left in the container is not established: %s', (string) $residue['because'],
-            );
-        }
+        $hold = $residue['state'] === Publication::RESIDUE_NONE_FOUND
+            ? null
+            : $this->holdForCredential($prepared, $publishing, $residue, $invocationId, $notes);
 
         try {
             $this->configuration->configure($prepared);
@@ -546,7 +540,61 @@ class EngineeringOperation
             $publishing,
             $residue,
             ($evidence['persisted_state']['available'] ?? false) === true ? ($evidence['tools'] ?? []) : null,
-        ), $notes];
+        ), $hold, $notes];
+    }
+
+    /**
+     * Bar the workspace until somebody has dealt with the credential.
+     *
+     * The next agent here would be able to read whatever was left. Nothing is
+     * deleted and nothing is revoked: the one is evidence, and the other is the
+     * administrator's to do.
+     *
+     * @param  array{state: string, found: array<int, string>, unsearched: array<int, string>, because: string|null}  $residue
+     * @param  array<int, string>  $notes
+     */
+    private function holdForCredential(
+        PreparedWorkspace $prepared,
+        PublishingGrant $publishing,
+        array $residue,
+        string $invocationId,
+        array &$notes,
+    ): ?ExecutionHold {
+        $found = $residue['state'] === Publication::RESIDUE_FOUND;
+
+        $notes[] = $reason = ($found
+            ? sprintf(
+                'the repository credential for [%s] was FOUND in the container after invocation %s (%s). Treat it as '
+                    .'disclosed to anything that can read that container',
+                $publishing->repository,
+                $invocationId,
+                str_replace('_', ' ', implode(', ', $residue['found'])),
+            )
+            : sprintf(
+                'whether the repository credential for [%s] was left in the container by invocation %s is not '
+                    .'established: %s',
+                $publishing->repository,
+                $invocationId,
+                (string) $residue['because'],
+            )).'. Issue a new one, store it with "factory:repository:credentials" and revoke the old one on GitHub';
+
+        try {
+            return $this->holds->placeOrAnnotate($prepared, new ExecutionHold(
+                workspaceId: $prepared->workspaceId(),
+                containerId: $prepared->containerId,
+                reason: $reason,
+                state: $found ? ExecutionHold::CREDENTIAL_FOUND : ExecutionHold::CREDENTIAL_UNCERTAIN,
+                notes: $found && $residue['because'] !== null ? [$residue['because']] : [],
+                placedAt: time(),
+            ));
+        } catch (OpenCodeException $e) {
+            $notes[] = sprintf(
+                'the hold that should bar this workspace because of that credential could not be recorded: %s',
+                $e->getMessage(),
+            );
+
+            return null;
+        }
     }
 
     /**

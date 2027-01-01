@@ -89,10 +89,12 @@ final readonly class InvocationOutcome
          * What an invocation authorised to publish published.
          *
          * Null when it was not authorised, or never reached a server that
-         * could have. Nothing below reads it: publishing nothing is not a
-         * failure.
+         * could have. Publishing nothing is not a failure. Leaving the
+         * credential behind, or not knowing whether it was, needs a human.
          */
         public ?Publication $publication = null,
+        /** The hold placed because of that credential, when one was. */
+        public ?ExecutionHold $credentialHold = null,
         /** The named failure that ended the invocation early, when one did. */
         public ?string $failure = null,
         /** One sentence about it, written by the Factory. */
@@ -162,13 +164,15 @@ final readonly class InvocationOutcome
     /** Whether a human has to look at the container before anything else runs in it. */
     public function requiresAdministrativeResolution(): bool
     {
-        return $this->serverUnresolved || $this->supervised?->requiresAdministrativeResolution() === true;
+        return $this->serverUnresolved
+            || $this->supervised?->requiresAdministrativeResolution() === true
+            || $this->publication?->credentialUnaccountedFor() === true;
     }
 
     /** The hold this invocation left on the workspace, when it left one. */
     public function hold(): ?ExecutionHold
     {
-        return $this->supervised?->hold();
+        return $this->credentialHold ?? $this->supervised?->hold();
     }
 
     /** What this invocation amounts to, in one sentence an operator can act on. */
@@ -231,6 +235,7 @@ final readonly class InvocationOutcome
             'event_collection' => $this->collection?->summary() ?? 'not begun',
             'evidence_reconciliation' => $this->reconciliation?->summary() ?? 'not begun',
             'publication' => $this->publication?->summary() ?? 'none',
+            'credential_residue' => $this->publication?->credentialSummary() ?? 'not searched for',
             'workspace_held' => $this->requiresAdministrativeResolution(),
             'durably_recorded' => $this->recorded,
             'failure' => $this->failure,

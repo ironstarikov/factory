@@ -8,9 +8,9 @@ use App\Workspaces\PreparedWorkspace;
  * Where a workspace's execution hold lives, and who has to read it.
  *
  * One small JSON record beside the server ownership record, in the workspace's
- * own `opencode/` directory, written by the only thing entitled to write one —
- * an interruption that could not establish engineering execution had stopped —
- * and removed by the only thing entitled to remove one, which is an
+ * own `opencode/` directory, written by whatever could not establish that the
+ * container was safe to work in again — an interruption, a failed start, or a
+ * publishing invocation that could not account for its credential — and removed by the only thing entitled to remove one, which is an
  * administrator saying so out loud.
  *
  * It is a file rather than a database row deliberately, and for the same
@@ -113,6 +113,32 @@ class ExecutionHolds
             return $existing;
         }
 
+        return $this->write($prepared, $hold);
+    }
+
+    /**
+     * Place a hold, or add its reason to the one that is already there.
+     *
+     * For a second reason that is not another account of the first. The
+     * existing record keeps everything it said, and whoever releases it is
+     * told both. One that cannot be read is left alone: it still refuses.
+     *
+     * @throws OpenCodeException
+     */
+    public function placeOrAnnotate(PreparedWorkspace $prepared, ExecutionHold $hold): ExecutionHold
+    {
+        try {
+            $existing = $this->current($prepared);
+        } catch (OpenCodeException) {
+            return $this->place($prepared, $hold);
+        }
+
+        return $this->write($prepared, $existing?->withNote($hold->refusal()) ?? $hold);
+    }
+
+    /** @throws OpenCodeException */
+    private function write(PreparedWorkspace $prepared, ExecutionHold $hold): ExecutionHold
+    {
         $path = $this->recordPath($prepared);
         $directory = dirname($path);
 

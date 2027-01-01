@@ -27,6 +27,11 @@ use Illuminate\Contracts\Encryption\DecryptException;
  */
 class Publishing
 {
+    /** Everywhere the credential is looked for, as the search itself names them. */
+    private const SEARCHED = [
+        'native_state', 'server_log', 'git_metadata', 'checkout', 'temporary_files', 'running_process',
+    ];
+
     public function __construct(
         private readonly WorkspaceManager $workspaces,
         private readonly GitHub $github,
@@ -134,7 +139,7 @@ class Publishing
     /**
      * Say what was published, without ever raising.
      *
-     * @param  array{state: string, found: array<int, string>, because: string|null}  $residue
+     * @param  array{state: string, found: array<int, string>, unsearched: array<int, string>, because: string|null}  $residue
      * @param  array<int, array<string, mixed>>|null  $tools  Every tool call the evidence attributes to this invocation, or null when it was not read.
      */
     public function verify(PublishingGrant $grant, array $residue, ?array $tools): Publication
@@ -166,12 +171,17 @@ class Publishing
      * Asked after the server is stopped. The places are the ones a process
      * running as the development user ordinarily writes to, and the processes
      * still holding it. It is a search for one exact value: compressed, encoded
-     * or split across database pages, the same token is not found.
+     * or split across database pages, the same token is not found. Nothing it
+     * answers is proof that the token is nowhere.
+     *
+     * "none_found" takes every place having been read in full. Anything less is
+     * "not_established", and a place that was not read is named even when the
+     * token was found in another.
      *
      * The token arrives on standard input and is compared through a pipe, so it
      * is in no argument list, no environment and no file. Only labels come back.
      *
-     * @return array{state: string, found: array<int, string>, because: string|null}
+     * @return array{state: string, found: array<int, string>, unsearched: array<int, string>, because: string|null}
      */
     public function residue(PublishingGrant $grant, PreparedWorkspace $prepared, string $statePath, string $logPath): array
     {
@@ -182,36 +192,100 @@ class Publishing
                 first=; second=
                 IFS= read -r first; IFS= read -r second
                 [ -n "$first" ] && [ -n "$second" ] || { echo 'residue=no_pattern'; exit 0; }
-                # NUL becomes a line ending because a binary without one is a
-                # single line, and BusyBox takes minutes over a large one.
-                holds() { printf '%s\n%s\n' "$first" "$second" | { exec 3<&0; "$@" </dev/null | tr '\000' '\n' | grep -qaF -f /dev/fd/3; }; }
-                # A search that cannot find what is there finds nothing anywhere.
+                # "in", "clear" or "unsearched". Clear needs both halves: the whole of
+                # it was read, and the value was not in it. A pipeline's own status is
+                # the last command's, so what could not be read says so on descriptor 4.
+                # NUL becomes a line ending because a binary without one is a single
+                # line, and BusyBox takes minutes over a large one.
+                verdict() {
+                    ends=$({ {
+                        { printf '%s\n%s\n' "$first" "$second" | {
+                            exec 3<&0
+                            { "$@" </dev/null 3<&- || echo unread >&4; } | { tr '\000' '\n' || echo unread >&4; } | grep -qaF -f /dev/fd/3
+                            echo "grep=$?" >&4
+                        }; } >/dev/null
+                    } 4>&1; })
+                    case $ends in
+                        *grep=0*) echo in ;;
+                        grep=1) echo clear ;;
+                        *) echo unsearched ;;
+                    esac
+                }
+                files() {
+                    from=$1; shift
+                    [ -d "$from" ] && [ ! -L "$from" ] || return 1
+                    find "$from" "$@" -type f -exec sh -c 'cat "$@" || echo unread >&4' sh {} +
+                }
+                # Established absent, as opposed to somewhere this user may not look.
+                missing() { [ ! -e "$1" ] && [ ! -L "$1" ] && [ -x "${1%/*}/" ]; }
+                temporary() {
+                    for from in /tmp /var/tmp; do missing "$from" || files "$from" || echo unread >&4; done
+                }
+                server_log() { missing "$log" || cat "$log"; }
+                # The development user's own processes. One that ends while it is being
+                # read, or is waiting to be reaped, has no environment left to search.
+                environments() {
+                    self=; mine=$(id -u) && [ -n "$mine" ] || return 1
+                    for p in /proc/[0-9]*; do
+                        [ "$p" = "/proc/$$" ] && self=yes
+                        owner=; condition=
+                        while read -r name value rest; do
+                            case $name in State:) condition=$value ;; Uid:) owner=$value ;; esac
+                        done <"$p/status"
+                        if [ -z "$owner" ]; then [ ! -d "$p" ] || echo unread >&4; continue; fi
+                        [ "$owner" = "$mine" ] && [ "$condition" != Z ] || continue
+                        cat "$p/environ" || [ ! -d "$p" ] || echo unread >&4
+                    done
+                    [ -n "$self" ]
+                }
+                # A search that cannot tell the three answers apart gives none of them.
                 shown() { printf 'x%sx\n' "$first"; }
-                holds shown || { echo 'residue=cannot_search'; exit 0; }
-                holds find "$state" -type f -exec cat {} + && echo 'residue_in=native_state'
-                holds cat "$log" && echo 'residue_in=server_log'
-                holds find "$checkout/.git" -path '*/objects' -prune -o -type f -exec cat {} + && echo 'residue_in=git_metadata'
-                holds find "$checkout" -path "$checkout/.git" -prune -o -type f -exec cat {} + && echo 'residue_in=checkout'
-                holds find /tmp /var/tmp -type f -exec cat {} + && echo 'residue_in=temporary_files'
-                for p in /proc/[0-9]*; do
-                    if holds cat "$p/environ"; then echo 'residue_in=running_process'; break; fi
-                done
+                [ "$(verdict shown)" = in ] && [ "$(verdict true)" = clear ] && [ "$(verdict false)" = unsearched ] \
+                    || { echo 'residue=cannot_search'; exit 0; }
+                say() { where=$1; shift; echo "residue_$(verdict "$@")=$where"; }
+                say native_state files "$state"
+                say server_log server_log
+                say git_metadata files "$checkout/.git" -path '*/objects' -prune -o
+                say checkout files "$checkout" -path "$checkout/.git" -prune -o
+                say temporary_files temporary
+                say running_process environments
                 echo 'residue=searched'
                 SH, 'sh', $statePath, $logPath, $prepared->containerWorkspaceFolder],
                 timeout: $this->timeout(),
                 input: implode("\n", $grant->secrets())."\n",
             );
         } catch (WorkspaceException) {
-            return ['state' => 'not_established', 'found' => [], 'because' => 'the container could not be searched in time'];
+            return [
+                'state' => Publication::RESIDUE_UNKNOWN,
+                'found' => [],
+                'unsearched' => self::SEARCHED,
+                'because' => 'the container could not be searched in time',
+            ];
         }
 
-        preg_match_all('/^residue_in=([a-z_]+)$/m', $result->output, $found);
+        $answered = fn (string $verdict): array => array_values(array_filter(
+            self::SEARCHED,
+            fn (string $place): bool => preg_match('/^residue_'.$verdict.'='.$place.'$/m', $result->output) === 1,
+        ));
 
-        return match (true) {
-            $found[1] !== [] => ['state' => 'found', 'found' => $found[1], 'because' => null],
-            str_contains($result->output, "residue=searched\n") => ['state' => 'none_found', 'found' => [], 'because' => null],
-            default => ['state' => 'not_established', 'found' => [], 'because' => 'the search did not complete inside the container'],
-        };
+        $found = $answered('in');
+        $unsearched = array_values(array_diff(self::SEARCHED, $found, $answered('clear')));
+        $finished = ! $result->failed() && preg_match('/^residue=searched$/m', $result->output) === 1;
+
+        return [
+            'state' => match (true) {
+                $found !== [] => Publication::RESIDUE_FOUND,
+                $finished && $unsearched === [] => Publication::RESIDUE_NONE_FOUND,
+                default => Publication::RESIDUE_UNKNOWN,
+            },
+            'found' => $found,
+            'unsearched' => $unsearched,
+            'because' => match (true) {
+                ! $finished => 'the search did not complete inside the container',
+                $unsearched !== [] => 'not everything could be read in: '.str_replace('_', ' ', implode(', ', $unsearched)),
+                default => null,
+            },
+        ];
     }
 
     /** @throws GitHubException */

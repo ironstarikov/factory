@@ -4,7 +4,8 @@ namespace App\OpenCode;
 
 /**
  * One workspace barred from further engineering execution because nobody can
- * say what is running inside its container.
+ * say what is running inside its container, or because a repository credential
+ * was, or may have been, left in it.
  *
  * This is what the Factory does instead of guessing. An interruption that
  * could not establish that execution stopped leaves a container in a state
@@ -37,13 +38,19 @@ namespace App\OpenCode;
  */
 final readonly class ExecutionHold
 {
+    /** A repository credential was found in the container after publishing. */
+    public const CREDENTIAL_FOUND = 'credential_found';
+
+    /** Whether one was left there could not be established. */
+    public const CREDENTIAL_UNCERTAIN = 'credential_uncertain';
+
     public function __construct(
         public string $workspaceId,
         /** The container whose execution state is in question. */
         public string $containerId,
         /** Why this workspace is held, as one plain sentence. */
         public string $reason,
-        /** The interruption state that produced it: uncertain, or a confirmed stop with survivors. */
+        /** What produced it: an interruption state (uncertain, or a confirmed stop with survivors), or one of the above. */
         public string $state,
         /** The root session of the operation that could not be established stopped. */
         public ?string $rootSessionId = null,
@@ -106,9 +113,29 @@ final readonly class ExecutionHold
         return substr($this->containerId, 0, 12);
     }
 
+    /** Whether this is about a credential rather than about something still running. */
+    public function concernsCredential(): bool
+    {
+        return in_array($this->state, [self::CREDENTIAL_FOUND, self::CREDENTIAL_UNCERTAIN], true);
+    }
+
+    /** The same hold, with one more thing to know before releasing it. */
+    public function withNote(string $note): self
+    {
+        return new self(...[...get_object_vars($this), 'notes' => [...$this->notes, $note]]);
+    }
+
     /** What an operator is told when something is refused because of this. */
     public function refusal(): string
     {
+        if ($this->concernsCredential()) {
+            return sprintf(
+                '%s. Replace that credential before releasing this. Nothing has been removed or revoked: the '
+                    .'container, the checkout and the native session state are exactly as they were.',
+                rtrim($this->reason, '. '),
+            );
+        }
+
         return sprintf(
             '%s. It was placed because engineering execution could not be established stopped (%s)%s. Nothing has '
                 .'been removed: the container, the checkout and the native session state are exactly as they were.',

@@ -418,10 +418,18 @@ class EngineeringInvocation extends Model
         };
     }
 
-    /** What was published, and what anybody can say about it. Never read as an outcome of the work. */
-    public function recordPublication(Publication $publication): bool
+    /**
+     * What was published, and what anybody can say about it. Never read as an
+     * outcome of the work.
+     *
+     * @param  bool  $held  Whether the workspace was held because of the credential.
+     */
+    public function recordPublication(Publication $publication, bool $held = false): bool
     {
-        return $this->write(['publication' => $this->encodeJson($publication->toArray())]);
+        return $this->write(array_filter([
+            'publication' => $this->encodeJson($publication->toArray()),
+            'held' => $held ? true : null,
+        ], fn ($value) => $value !== null));
     }
 
     /** What this invocation published, in one phrase. */
@@ -436,6 +444,11 @@ class EngineeringInvocation extends Model
                 (string) $this->publication['state'],
                 isset($this->publication['commit']) ? $this->publication['branch'].' at '.substr((string) $this->publication['commit'], 0, 12) : null,
                 $this->publication['pull_request']['url'] ?? null,
+                match ($this->publication['credential_residue']['state'] ?? null) {
+                    Publication::RESIDUE_FOUND => 'credential FOUND in the container',
+                    Publication::RESIDUE_NONE_FOUND => null,
+                    default => 'credential residue not established',
+                },
             ])),
         };
     }

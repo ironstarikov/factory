@@ -348,9 +348,12 @@ trait PreparesOpenCodeFixtures
             'hidepid' => 'no',
             'unreadable' => 0,
             // What the container lacks for publishing ("git", "https",
-            // "branch", "gh"), and where the credential search finds it.
+            // "branch", "gh"). What the credential search says of each place
+            // it is not clear of ("in", "unsearched"), or something that
+            // answers the whole command instead.
             'publishingLacks' => [],
-            'credentialResidue' => '',
+            'credentialResidue' => [],
+            'credentialSearch' => null,
         ], $this->fakeContainer, $overrides);
     }
 
@@ -466,7 +469,7 @@ trait PreparesOpenCodeFixtures
                 ),
                 ['git', 'https', 'branch', 'gh'],
             ))),
-            str_contains($script, 'residue=searched') => Process::result($this->fakeContainer['credentialResidue']."residue=searched\n"),
+            str_contains($script, 'residue=searched') => $this->answerCredentialSearch($command),
             // The server lifecycle probes, most specific marker first: each of
             // them also prints "probe=unavailable", which is the stray-service
             // probe's own marker.
@@ -494,6 +497,24 @@ trait PreparesOpenCodeFixtures
             ($command[0] ?? '') === 'rm' => Process::result(''),
             default => Process::result(''),
         };
+    }
+
+    /** The search for what is left of a repository credential. */
+    private function answerCredentialSearch(array $command): mixed
+    {
+        if ($this->fakeContainer['credentialSearch'] !== null) {
+            return ($this->fakeContainer['credentialSearch'])($command, (string) $this->lastInput());
+        }
+
+        $places = array_replace(array_fill_keys([
+            'native_state', 'server_log', 'git_metadata', 'checkout', 'temporary_files', 'running_process',
+        ], 'clear'), $this->fakeContainer['credentialResidue']);
+
+        return Process::result(implode('', array_map(
+            fn (string $place, string $verdict): string => sprintf("residue_%s=%s\n", $verdict, $place),
+            array_keys($places),
+            $places,
+        ))."residue=searched\n");
     }
 
     private function answerPlatform(): mixed

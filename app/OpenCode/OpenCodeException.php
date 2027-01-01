@@ -1354,10 +1354,9 @@ class OpenCodeException extends RuntimeException
     public static function executionHeld(string $workspaceId, string $because): self
     {
         return self::because('execution_held', sprintf(
-            'Workspace [%s] is held against further engineering execution because its container\'s execution state '
-                .'could not be established: %s. Nothing was started and nothing was submitted. The container and the '
+            'Workspace [%s] is held against further engineering execution: %s. Nothing was started and nothing was submitted. The container and the '
                 .'workspace were deliberately left exactly as they are, and only an administrator may resolve this '
-                .'with "factory:opencode:hold <request> --release" after establishing what is running inside it.',
+                .'with "factory:opencode:hold <request> --release" after dealing with what it is held for.',
             $workspaceId,
             rtrim($because, '. '),
         ));
