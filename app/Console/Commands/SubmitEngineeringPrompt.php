@@ -49,9 +49,9 @@ use Throwable;
  *
  * **It refuses to spend money.** A selection whose provider is not one of the
  * administrator's declared simulated providers is refused before a server is
- * even started: nothing performed here is recorded, its cost least of all, and
- * an administrative command is not where unrestricted paid engineering
- * execution belongs in any case.
+ * even started, and one authorised for real work is no exception: nothing
+ * performed here is recorded, its cost least of all. Real work belongs to
+ * `factory:opencode:invoke`.
  *
  * The prompt is read from a file the operator names, because a prompt on a
  * command line is a prompt in the host process table. The agent, the model and

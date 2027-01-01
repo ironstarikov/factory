@@ -97,8 +97,14 @@ class InvocationCommandTest extends TestCase
     |--------------------------------------------------------------------------
     */
 
-    public function test_it_refuses_a_provider_the_administrator_has_not_declared_simulated(): void
+    public function test_it_refuses_a_real_provider_the_administrator_has_not_authorised(): void
     {
+        // Another provider's authorisation is not this one's, and neither is a
+        // key for it being there.
+        config()->set('factory.opencode.invocation.authorised_providers', ['anthropic']);
+        config()->set('factory.opencode.invocation.simulated_providers', ['sim']);
+        $this->provideEngineeringCredentials();
+
         $this->fakeContainer(['responses' => $this->runtime()]);
         $this->forgetTransportRecords();
 
@@ -107,12 +113,55 @@ class InvocationCommandTest extends TestCase
             '--agent' => 'factory-primary',
             '--file' => $this->promptFile('Write EXPERIMENT.txt.'),
         ])
-            ->expectsOutputToContain('is not one of this installation\'s simulated providers')
+            ->expectsOutputToContain('is not authorised for real engineering work')
             ->assertFailed();
 
         // Nothing was recorded, because nothing was begun.
         $this->assertSame(0, EngineeringInvocation::query()->count());
         $this->assertSame([], $this->transportRequests());
+    }
+
+    public function test_an_authorised_provider_still_reaches_only_the_approved_models(): void
+    {
+        $this->authoriseTheConfiguredProvider();
+
+        $this->artisan('factory:opencode:invoke', [
+            'request' => $this->request->id,
+            '--agent' => 'factory-primary',
+            '--model' => 'deepseek/deepseek-v4-pro',
+            '--file' => $this->promptFile('Write EXPERIMENT.txt.'),
+        ])
+            ->expectsOutputToContain('is not one this Factory authorises')
+            ->assertFailed();
+
+        $this->assertSame(0, EngineeringInvocation::query()->count());
+    }
+
+    public function test_a_real_provider_is_announced_as_one(): void
+    {
+        $this->authoriseTheConfiguredProvider();
+        $this->fakeContainer(['responses' => $this->runtime()]);
+
+        $this->artisan('factory:opencode:invoke', [
+            'request' => $this->request->id,
+            '--agent' => 'factory-primary',
+            '--file' => $this->promptFile('Write EXPERIMENT.txt.'),
+        ])->expectsOutputToContain('This invocation may cost money');
+    }
+
+    public function test_a_simulated_provider_needs_no_authorisation_and_is_not_called_real(): void
+    {
+        config()->set('factory.opencode.invocation.authorised_providers', []);
+        config()->set('factory.opencode.invocation.simulated_providers', ['deepseek']);
+        $this->fakeContainer(['responses' => $this->runtime()]);
+
+        $this->artisan('factory:opencode:invoke', [
+            'request' => $this->request->id,
+            '--agent' => 'factory-primary',
+            '--file' => $this->promptFile('Write EXPERIMENT.txt.'),
+        ])->doesntExpectOutputToContain('may cost money');
+
+        $this->assertSame(1, EngineeringInvocation::query()->count());
     }
 
     public function test_it_refuses_an_invocation_with_no_instruction_file(): void
@@ -129,7 +178,7 @@ class InvocationCommandTest extends TestCase
 
     public function test_it_performs_and_records_one_whole_invocation(): void
     {
-        $this->permitTheConfiguredProvider();
+        $this->authoriseTheConfiguredProvider();
         $this->fakeContainer(['responses' => $this->runtime()]);
 
         $this->artisan('factory:opencode:invoke', [
@@ -154,7 +203,7 @@ class InvocationCommandTest extends TestCase
 
     public function test_it_reports_an_unconfirmed_shutdown_even_when_the_engineering_half_succeeded(): void
     {
-        $this->permitTheConfiguredProvider();
+        $this->authoriseTheConfiguredProvider();
         $this->fakeContainer(['responses' => $this->runtime(), 'terminate' => 'alive']);
 
         $this->artisan('factory:opencode:invoke', [
@@ -180,7 +229,7 @@ class InvocationCommandTest extends TestCase
 
     public function test_it_lists_the_invocations_of_one_request(): void
     {
-        $this->permitTheConfiguredProvider();
+        $this->authoriseTheConfiguredProvider();
         $this->fakeContainer(['responses' => $this->runtime()]);
 
         $this->artisan('factory:opencode:invoke', [
@@ -271,9 +320,9 @@ class InvocationCommandTest extends TestCase
     |--------------------------------------------------------------------------
     */
 
-    private function permitTheConfiguredProvider(): void
+    private function authoriseTheConfiguredProvider(): void
     {
-        config()->set('factory.opencode.invocation.simulated_providers', ['sim', 'deepseek']);
+        config()->set('factory.opencode.invocation.authorised_providers', ['deepseek']);
     }
 
     /** One instruction, in a file, because a prompt on a command line is a prompt in the process table. */
@@ -383,7 +432,7 @@ class InvocationCommandTest extends TestCase
 
     public function test_it_authorises_publishing_only_when_told_to_and_reports_a_refusal(): void
     {
-        $this->permitTheConfiguredProvider();
+        $this->authoriseTheConfiguredProvider();
         $this->fakeContainer(['responses' => $this->runtime()]);
 
         // The request's repository is not the one this workspace came from, so

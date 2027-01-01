@@ -1392,14 +1392,36 @@ class OpenCodeException extends RuntimeException
     public static function engineeringNotSimulated(string $provider, array $simulated): self
     {
         return self::because('engineering_not_simulated', sprintf(
-            'The provider [%s] is not one of this installation\'s simulated providers (%s), and this administrative '
-                .'command submits engineering work only against a simulated one. A durable invocation record now '
-                .'exists and the usage a run reported can be read back — but what it cost cannot be established, and an '
-                .'administrative command is not where unrestricted paid engineering execution belongs. Nothing was '
+            'The provider [%s] is not one of this installation\'s simulated providers (%s), and this command records '
+                .'nothing durably, so work submitted here against a real provider could not be accounted for. Use '
+                .'"factory:opencode:invoke", which accepts a real provider the administrator has authorised. Nothing '
+                .'was submitted.',
+            $provider,
+            self::listed($simulated),
+        ));
+    }
+
+    /**
+     * @param  array<int, string>  $authorised
+     * @param  array<int, string>  $simulated
+     */
+    public static function engineeringProviderNotAuthorised(string $provider, array $authorised, array $simulated): self
+    {
+        return self::because('engineering_provider_not_authorised', sprintf(
+            'The provider [%s] is not authorised for real engineering work. Authorised real providers: %s. Simulated '
+                .'providers: %s. A real provider may cost money and nothing limits what one invocation spends, so the '
+                .'administrator names it in FACTORY_OPENCODE_AUTHORISED_PROVIDERS. Nothing was recorded, started or '
                 .'submitted.',
             $provider,
-            $simulated === [] ? 'none are configured' : '['.implode('], [', $simulated).']',
+            self::listed($authorised),
+            self::listed($simulated),
         ));
+    }
+
+    /** @param  array<int, string>  $providers */
+    private static function listed(array $providers): string
+    {
+        return $providers === [] ? 'none are configured' : '['.implode('], [', $providers).']';
     }
 
     public static function invalidMessageIdentifier(string $messageId): self

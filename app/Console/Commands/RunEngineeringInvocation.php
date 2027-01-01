@@ -22,11 +22,11 @@ use Illuminate\Console\Command;
  * that order, and records every outcome independently. An invocation performed
  * here can be accounted for afterwards; one performed there cannot.
  *
- * **It still refuses to spend money.** A selection whose provider is not one
- * of the administrator's declared simulated providers is refused before
- * anything is installed or started. What a paid run cost could be estimated
- * afterwards, but nothing would have limited it, and an administrative command
- * is not where unrestricted paid engineering execution belongs.
+ * **It spends money only where an administrator said it may.** A simulated
+ * provider is accepted as it is. A real one has to be named in
+ * "factory.opencode.invocation.authorised_providers", and is refused otherwise
+ * before anything is installed or started. Being authorised sets no limit: what
+ * a run cost is estimated afterwards, and nothing stops it while it runs.
  *
  * The prompt is read from a file the operator names, because a prompt on a
  * command line is a prompt in the host process table. The agent, model and
@@ -82,7 +82,7 @@ class RunEngineeringInvocation extends Command
         $prompt = (string) file_get_contents($file);
 
         try {
-            $this->refuseUnlessSimulated($invocation->authorise(
+            $this->requireAuthorisedProvider($invocation->authorise(
                 (string) $this->option('agent'),
                 $this->optional('model'),
                 $this->optional('variant'),
@@ -132,17 +132,33 @@ class RunEngineeringInvocation extends Command
     }
 
     /**
-     * Refuse any provider the administrator has not declared simulated.
+     * Refuse a provider that is neither simulated nor authorised for real work.
      *
      * @throws OpenCodeException
      */
-    private function refuseUnlessSimulated(EngineeringSelection $selection): void
+    private function requireAuthorisedProvider(EngineeringSelection $selection): void
     {
+        /** @var array<int, string> $authorised */
+        $authorised = (array) config('factory.opencode.invocation.authorised_providers');
         /** @var array<int, string> $simulated */
         $simulated = (array) config('factory.opencode.invocation.simulated_providers');
 
+        if ($selection->authorisedForRealWork($authorised)) {
+            $this->components->warn(sprintf(
+                'The provider [%s] is a real one that the administrator has authorised. This invocation may cost '
+                    .'money, and nothing limits how much.',
+                $selection->provider,
+            ));
+
+            return;
+        }
+
         if (! $selection->simulated($simulated)) {
-            throw OpenCodeException::engineeringNotSimulated($selection->provider, array_values($simulated));
+            throw OpenCodeException::engineeringProviderNotAuthorised(
+                $selection->provider,
+                array_values($authorised),
+                array_values($simulated),
+            );
         }
     }
 

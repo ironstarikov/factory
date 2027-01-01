@@ -553,19 +553,29 @@ return [
             'message_limit' => env('FACTORY_OPENCODE_MESSAGE_LIMIT', 200),
 
             /*
-            | Providers whose models cost nothing to invoke.
+            | Real providers an administrator has authorised for engineering
+            | work, which may cost money.
             |
-            | Named by an administrator, and meaningful to exactly two callers:
-            | the administrative prompt command and the administrative
-            | invocation command, both of which refuse to submit engineering
-            | work against anything else. What a run cost can be estimated from
-            | its record afterwards, but nothing limits it, and an
-            | administrative command is not where unrestricted paid engineering
-            | execution belongs in any case.
+            | None by default: having a provider in the approved document, and
+            | a key for it, is not permission to spend. Only the recorded
+            | invocation command reads this. It adds a provider to what may be
+            | used and lifts no other restriction, and it is an authorisation
+            | and not a budget: nothing limits what an invocation spends.
+            */
+            'authorised_providers' => array_values(array_filter(array_map(
+                'trim',
+                explode(',', (string) env('FACTORY_OPENCODE_AUTHORISED_PROVIDERS', '')),
+            ))),
+
+            /*
+            | Providers that are not real, and whose models cost nothing.
             |
-            | It restricts the commands and not the components: the Factory's
-            | own execution is what will call engineering invocation with a paid
-            | provider.
+            | A statement about the provider and never a way to permit a real
+            | one. The prompt command accepts only these, because it records
+            | nothing; the invocation command accepts these as well as the
+            | authorised providers above.
+            |
+            | Both lists restrict the commands and not the components.
             */
             'simulated_providers' => array_values(array_filter(array_map(
                 'trim',

@@ -3800,8 +3800,8 @@ against. Neither is loaded by anything:
                                   "apiKey": "{env:FACTORY_ENGINEERING_DEEPSEEK_API_KEY}" },
                     "models": { "deepseek-chat": { "name": "DeepSeek Chat",
                                 "capabilities": { "tools": true },
-                                "cost": { "input": 0.28, "output": 0.42 },
-                                "limit": { "context": 128000, "output": 8192 } } } },
+                                "cost": { "input": 0.3, "output": 1.2 },
+                                "limit": { "context": 1000000, "output": 65536 } } } },
     "openrouter": { "env": ["FACTORY_ENGINEERING_OPENROUTER_API_KEY"],
                     "settings": { "apiKey": "{env:FACTORY_ENGINEERING_OPENROUTER_API_KEY}" },
                     "models": { "anthropic/claude-sonnet-4.5": { … } } },
@@ -5594,15 +5594,16 @@ started:
 
 ```
 The provider [deepseek] is not one of this installation's simulated providers
-([sim]), and this administrative command submits engineering work only against
-a simulated one. Durable invocation recording does not exist yet, so a paid
-invocation started here would spend money the Factory could not afterwards
-account for, attribute or reconcile. Nothing was submitted.
+([sim]), and this command records nothing durably, so work submitted here
+against a real provider could not be accounted for. Use
+"factory:opencode:invoke", which accepts a real provider the administrator has
+authorised. Nothing was submitted.
 ```
 
-That boundary is on the **command**, not on the component: the Factory's own
-execution will call `EngineeringInvocation` with a paid provider once 5.1.4d
-gives it a record of what it did.
+That holds even for a provider [authorised for real
+work](#authorising-a-real-provider). The boundary is on the **command**, not on
+the component: `factory:opencode:invoke` reaches the same component and keeps a
+record of what it did.
 
 ### Configuration
 
@@ -6526,10 +6527,32 @@ php artisan factory:opencode:invocations <request> --abandon=<invocation> --beca
 `factory:opencode:prompt` remains, and the difference between the two is the
 record: that one holds nothing, which makes it the right tool for exercising
 the native boundary by hand and the wrong one for work the Factory has to
-account for. Both still refuse any provider the administrator has not declared
-simulated — what a run [cost is estimated](#economic-accounting--opencode-2), but
-nothing limits it, and an administrative command is not where unrestricted paid
-engineering execution belongs.
+account for. It accepts simulated providers only.
+
+### Authorising a real provider
+
+`factory:opencode:invoke` accepts a simulated provider as it is, and a real one
+only when the administrator has named it:
+
+```dotenv
+FACTORY_OPENCODE_AUTHORISED_PROVIDERS=deepseek
+```
+
+None is authorised by default. Declaring a provider, allowing it by policy and
+having a key for it are not permission to spend. The name comes from the host's
+configuration alone: no Factory Request, repository, prompt or command option can
+supply it.
+
+| Setting | States | Read by |
+| --- | --- | --- |
+| `FACTORY_OPENCODE_AUTHORISED_PROVIDERS` | This real provider may be used | `invoke` |
+| `FACTORY_OPENCODE_SIMULATED_PROVIDERS` | This provider is not real, and costs nothing | `invoke`, `prompt` |
+
+Authorisation adds to the other restrictions and lifts none: the approved
+document still decides the models, variants and policies, and a missing key still
+fails before any model runs. **It is not a budget.** What a run [cost is
+estimated](#economic-accounting--opencode-2) afterwards, and nothing stops it
+while it runs.
 
 ### What the containers actually did
 
@@ -6601,7 +6624,8 @@ failed to name its message look exactly like one that did.
 - **Nothing is executed by the Factory's own pipeline.** No queue integration,
   no strategy, no objective evaluation, and publishing only [when asked
   for](#publishing-capabilities--opencode-2). `factory:opencode:invoke`
-  is an administrative command, restricted to simulated providers.
+  is an administrative command, restricted to simulated providers and the real
+  ones [an administrator authorised](#authorising-a-real-provider).
 - **The execution deadline is still outside `FactoryDoctor`'s timeout chain**,
   for the same reason as the previous chapter: nothing in the pipeline runs
   engineering execution inside the execution job yet.

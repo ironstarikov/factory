@@ -77,8 +77,11 @@ class PromptCommandTest extends TestCase
 
     public function test_it_refuses_a_provider_the_administrator_has_not_declared_simulated(): void
     {
-        // The shipped configuration runs on a paid provider, and the shipped
-        // simulated list does not contain it. Nothing is started at all.
+        // The shipped configuration runs on a real provider. Authorising it
+        // admits it to the command that keeps a record, and not to this one.
+        config()->set('factory.opencode.invocation.authorised_providers', ['deepseek']);
+        config()->set('factory.opencode.invocation.simulated_providers', ['sim']);
+
         $request = $this->configuredRequest($this->runtime());
 
         $this->artisan('factory:opencode:prompt', [

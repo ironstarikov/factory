@@ -191,7 +191,7 @@ class EngineeringSelectionTest extends TestCase
 
     /*
     |--------------------------------------------------------------------------
-    | The simulated-provider boundary
+    | Simulated and real providers
     |--------------------------------------------------------------------------
     */
 
@@ -202,6 +202,15 @@ class EngineeringSelectionTest extends TestCase
         $this->assertFalse($selection->simulated(['sim']));
         $this->assertTrue($selection->simulated(['sim', 'deepseek']));
         $this->assertFalse($selection->simulated([]));
+    }
+
+    public function test_it_reports_whether_its_provider_is_authorised_for_real_work(): void
+    {
+        $selection = $this->authorise('factory-primary');
+
+        $this->assertTrue($selection->authorisedForRealWork(['deepseek']));
+        $this->assertFalse($selection->authorisedForRealWork(['anthropic']));
+        $this->assertFalse($selection->authorisedForRealWork([]));
     }
 
     public function test_it_never_carries_a_credential_an_endpoint_or_a_price(): void
