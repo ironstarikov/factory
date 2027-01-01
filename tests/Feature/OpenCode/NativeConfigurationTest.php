@@ -51,8 +51,8 @@ class NativeConfigurationTest extends TestCase
         $this->assertSame(['factory-primary', 'factory-explorer', 'factory-reviewer'], $configuration->agentIds());
         $this->assertSame(['factory-primary'], $configuration->agentIdsInMode('primary'));
         $this->assertSame(['factory-explorer', 'factory-reviewer'], $configuration->agentIdsInMode('subagent'));
-        $this->assertSame('deepseek/deepseek-chat', $configuration->defaultModel());
-        $this->assertSame('deepseek/deepseek-chat', $configuration->smallModel());
+        $this->assertSame('deepseek/deepseek-flash#non-thinking', $configuration->defaultModel());
+        $this->assertSame('deepseek/deepseek-flash#non-thinking', $configuration->smallModel());
     }
 
     public function test_the_documented_provider_examples_are_valid_and_need_no_service_change(): void
@@ -95,18 +95,18 @@ class NativeConfigurationTest extends TestCase
 
     public function test_model_variants_are_native_configuration(): void
     {
-        $document = $this->configurationWith('agent.factory-reviewer.model', 'deepseek/deepseek-reasoner#low');
+        $document = $this->configurationWith('agent.factory-reviewer.model', 'deepseek/deepseek-flash#low');
         $this->approveConfiguration($document);
 
         $this->assertSame(
-            'deepseek/deepseek-reasoner#low',
+            'deepseek/deepseek-flash#low',
             $this->configuration()->approved()->modelForAgent('factory-reviewer'),
         );
     }
 
     public function test_a_variant_a_model_does_not_declare_is_refused(): void
     {
-        $this->approveConfiguration($this->configurationWith('agent.factory-reviewer.model', 'deepseek/deepseek-reasoner#extreme'));
+        $this->approveConfiguration($this->configurationWith('agent.factory-reviewer.model', 'deepseek/deepseek-flash#extreme'));
 
         $this->assertFailsWith('unresolvable_model');
     }
@@ -189,12 +189,12 @@ class NativeConfigurationTest extends TestCase
 
     public function test_an_internal_small_model_may_differ_from_the_engineering_model(): void
     {
-        $this->approveConfiguration($this->configurationWith('small_model', 'deepseek/deepseek-reasoner'));
+        $this->approveConfiguration($this->configurationWith('small_model', 'deepseek/deepseek-flash#low'));
 
         $configuration = $this->configuration()->approved();
 
-        $this->assertSame('deepseek/deepseek-chat', $configuration->defaultModel());
-        $this->assertSame('deepseek/deepseek-reasoner', $configuration->smallModel());
+        $this->assertSame('deepseek/deepseek-flash#non-thinking', $configuration->defaultModel());
+        $this->assertSame('deepseek/deepseek-flash#low', $configuration->smallModel());
     }
 
     public function test_a_configuration_with_no_primary_agent_is_refused(): void
@@ -216,7 +216,7 @@ class NativeConfigurationTest extends TestCase
         // Established against the real runtime: a model carrying "reasoning"
         // makes the whole provider fail to resolve, with no error anywhere.
         $this->approveConfiguration($this->configurationWith(
-            'providers.deepseek.models.deepseek-chat.capabilities.reasoning',
+            'providers.deepseek.models.deepseek-flash.capabilities.reasoning',
             true,
         ));
 
@@ -659,14 +659,14 @@ class NativeConfigurationTest extends TestCase
         $baseline = $service->fingerprintOf($service->approved());
 
         $changes = [
-            'a model price' => ['providers.deepseek.models.deepseek-chat.cost.input', 9.99],
+            'a model price' => ['providers.deepseek.models.deepseek-flash.cost.input', 9.99],
             'a provider endpoint' => ['providers.deepseek.settings.baseURL', 'https://api.deepseek.com/v2'],
-            'the default model' => ['model', 'deepseek/deepseek-reasoner'],
-            'the small model' => ['small_model', 'deepseek/deepseek-reasoner'],
+            'the default model' => ['model', 'deepseek/deepseek-flash#high'],
+            'the small model' => ['small_model', 'deepseek/deepseek-flash#high'],
             'an agent instruction' => ['agent.factory-primary.prompt', 'Something else entirely.'],
-            'an agent model' => ['agent.factory-explorer.model', 'deepseek/deepseek-reasoner'],
+            'an agent model' => ['agent.factory-explorer.model', 'deepseek/deepseek-flash#high'],
             'an agent permission' => ['agent.factory-primary.permission.edit', ['*' => 'deny']],
-            'a model limit' => ['providers.deepseek.models.deepseek-chat.limit.context', 64000],
+            'a model limit' => ['providers.deepseek.models.deepseek-flash.limit.context', 64000],
         ];
 
         foreach ($changes as $what => [$key, $value]) {

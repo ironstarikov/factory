@@ -178,10 +178,10 @@ class PromptCommandTest extends TestCase
         $this->artisan('factory:opencode:prompt', [
             'request' => $request->id,
             '--agent' => 'factory-primary',
-            '--model' => 'deepseek/deepseek-reasoner#high',
+            '--model' => 'deepseek/deepseek-flash#high',
             '--file' => $this->promptFile('Write EXPERIMENT.txt in the repository root.'),
         ])
-            ->expectsOutputToContain('deepseek/deepseek-reasoner#high')
+            ->expectsOutputToContain('deepseek/deepseek-flash#high')
             ->expectsOutputToContain('Accepted')
             ->expectsOutputToContain('Acceptance is not completion')
             ->expectsOutputToContain('confirmed stopped')
@@ -190,7 +190,7 @@ class PromptCommandTest extends TestCase
         // The selection lives on the session: the pinned runtime's prompt
         // body carries neither an agent nor a model.
         $this->assertSame(
-            ['providerID' => 'deepseek', 'id' => 'deepseek-reasoner', 'variant' => 'high'],
+            ['providerID' => 'deepseek', 'id' => 'deepseek-flash', 'variant' => 'high'],
             $this->bodyOf('POST', '/api/session')['model'],
         );
     }
@@ -514,7 +514,7 @@ class PromptCommandTest extends TestCase
             'parentID' => null,
             'location' => ['directory' => '/workspaces/repository'],
             'agent' => 'factory-primary',
-            'model' => ['providerID' => 'deepseek', 'id' => 'deepseek-chat', 'variant' => 'default'],
+            'model' => ['providerID' => 'deepseek', 'id' => 'deepseek-flash', 'variant' => 'default'],
             'title' => 'Factory invocation',
             'metadata' => [],
             'time' => ['created' => 1760000000, 'updated' => 1760000001],

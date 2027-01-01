@@ -3796,9 +3796,9 @@ against. Neither is loaded by anything:
   "providers": {
     "deepseek":   { "name": "DeepSeek", "env": ["FACTORY_ENGINEERING_DEEPSEEK_API_KEY"],
                     "package": "@opencode/ai/providers/openai-compatible",
-                    "settings": { "baseURL": "https://api.deepseek.com/v1",
+                    "settings": { "baseURL": "https://api.deepseek.com",
                                   "apiKey": "{env:FACTORY_ENGINEERING_DEEPSEEK_API_KEY}" },
-                    "models": { "deepseek-chat": { "name": "DeepSeek Chat",
+                    "models": { "deepseek-flash": { "name": "DeepSeek Flash",
                                 "capabilities": { "tools": true },
                                 "cost": { "input": 0.3, "output": 1.2 },
                                 "limit": { "context": 1000000, "output": 65536 } } } },
@@ -3832,6 +3832,12 @@ list prices at the time it was written; the examples use zeros deliberately.
 Verify them against your own contract before relying on any cost figure, and
 expect to revisit them — nothing in the Factory updates a price.
 
+The baseline's are DeepSeek's **peak** rates, read from its
+[pricing page](https://api-docs.deepseek.com/quick_start/pricing) on 2027-01-01.
+Off-peak rates are half of them and one flat price cannot say both, so an
+estimate for off-peak work is about twice the charge. An invocation keeps the
+prices it ran with: changing these alters no earlier estimate.
+
 **No silent fallback.** Only administrator-approved providers and models are
 available: a provider nothing allows is refused at validation, and the default
 and small model must both resolve to an allowed provider.
@@ -3845,11 +3851,15 @@ Factory's eventual engineering strategy:
 
 ```jsonc
 "agent": {
-  "factory-primary":  { "mode": "primary",  "model": "deepseek/deepseek-chat", "prompt": "…", "permission": { … } },
-  "factory-explorer": { "mode": "subagent", "model": "deepseek/deepseek-chat", "prompt": "…", "permission": { … } },
-  "factory-reviewer": { "mode": "subagent", "model": "deepseek/deepseek-reasoner#high", "prompt": "…", "permission": { … } }
+  "factory-primary":  { "mode": "primary",  "model": "deepseek/deepseek-flash#non-thinking", "prompt": "…", "permission": { … } },
+  "factory-explorer": { "mode": "subagent", "model": "deepseek/deepseek-flash#non-thinking", "prompt": "…", "permission": { … } },
+  "factory-reviewer": { "mode": "subagent", "model": "deepseek/deepseek-flash#high", "prompt": "…", "permission": { … } }
 }
 ```
+
+`deepseek-flash` thinks unless told not to, so every reference names a variant:
+`non-thinking` for the primary agent, the explorer and title generation, `high`
+for the reviewer.
 
 `small_model` is **required**, explicitly, and that is a Factory restriction
 rather than an OpenCode one. OpenCode makes an automatic title-generation call
@@ -4101,8 +4111,8 @@ effective runtime configuration, which only a running server can report.
     "state": { "home": "/opt/factory/state/opencode/home", "…": "…" },
     "providers": ["deepseek"],
     "agents": { "factory-primary": "primary", "factory-explorer": "subagent", "factory-reviewer": "subagent" },
-    "default_model": "deepseek/deepseek-chat",
-    "small_model": "deepseek/deepseek-chat",
+    "default_model": "deepseek/deepseek-flash#non-thinking",
+    "small_model": "deepseek/deepseek-flash#non-thinking",
     "configured_at": "2026-12-31T…"
 }
 ```
@@ -7338,8 +7348,9 @@ GitHub.
 
 ## Before live OpenCode acceptance
 
-Reviewed on 2027-01-01, on the development host. Nothing below was changed: each
-needs an operator's decision.
+Reviewed on 2027-01-01, on the development host, before the live run. The first
+three were resolved that day; the timeouts are unchanged. What the run showed is in
+[`docs/research/opencode-live-acceptance.md`](docs/research/opencode-live-acceptance.md).
 
 | Concern | Found | Needed |
 | --- | --- | --- |

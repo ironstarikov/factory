@@ -157,7 +157,7 @@ class EngineeringCredentialsTest extends TestCase
         // primary agent and its subagents all run on deepseek, and openai is
         // only OpenCode's internal small model.
         $document = $this->multiProviderConfiguration();
-        $document['agent']['factory-reviewer']['model'] = 'deepseek/deepseek-chat';
+        $document['agent']['factory-reviewer']['model'] = 'deepseek/deepseek-flash';
 
         $this->approveConfiguration($document);
 
@@ -202,7 +202,7 @@ class EngineeringCredentialsTest extends TestCase
 
         // The primary agent and every subagent run on deepseek; only
         // OpenCode's own title generation needs openai.
-        $document['agent']['factory-reviewer']['model'] = 'deepseek/deepseek-chat';
+        $document['agent']['factory-reviewer']['model'] = 'deepseek/deepseek-flash';
 
         $this->approveConfiguration($document);
         $this->supply('FACTORY_ENGINEERING_DEEPSEEK_API_KEY', self::CANARY);

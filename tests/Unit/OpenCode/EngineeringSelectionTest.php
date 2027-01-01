@@ -16,9 +16,9 @@ use Tests\TestCase;
  * these tests establish is a negative: a model the *runtime* resolved from a
  * provider's own catalogue is not an authorised model. The readiness milestone
  * measured declaring `deepseek` and watching the runtime resolve
- * `deepseek-flash` and `deepseek-v4-pro` beside the two configured models, so
- * a selection validated against the runtime would let an invocation reach
- * anything the provider happens to sell.
+ * `deepseek-v4-pro` beside the configured model, so a selection validated
+ * against the runtime would let an invocation reach anything the provider
+ * happens to sell.
  */
 class EngineeringSelectionTest extends TestCase
 {
@@ -50,39 +50,40 @@ class EngineeringSelectionTest extends TestCase
 
         $this->assertSame('factory-primary', $selection->agent);
         $this->assertSame('deepseek', $selection->provider);
-        $this->assertSame('deepseek-chat', $selection->model);
-        $this->assertNull($selection->variant);
-        $this->assertSame('deepseek/deepseek-chat', $selection->qualified());
+        $this->assertSame('deepseek-flash', $selection->model);
+        $this->assertSame('non-thinking', $selection->variant);
+        $this->assertSame('deepseek/deepseek-flash#non-thinking', $selection->qualified());
         $this->assertFalse($selection->explicitModel);
     }
 
     public function test_it_authorises_an_explicitly_named_model(): void
     {
-        $selection = $this->authorise('factory-primary', 'deepseek/deepseek-reasoner');
+        $selection = $this->authorise('factory-primary', 'deepseek/deepseek-flash');
 
-        $this->assertSame('deepseek-reasoner', $selection->model);
+        $this->assertSame('deepseek-flash', $selection->model);
+        $this->assertNull($selection->variant);
         $this->assertTrue($selection->explicitModel);
     }
 
     public function test_it_authorises_a_declared_variant_named_separately(): void
     {
-        $selection = $this->authorise('factory-primary', 'deepseek/deepseek-reasoner', 'high');
+        $selection = $this->authorise('factory-primary', 'deepseek/deepseek-flash', 'high');
 
         $this->assertSame('high', $selection->variant);
-        $this->assertSame('deepseek/deepseek-reasoner#high', $selection->qualified());
-        $this->assertSame('deepseek/deepseek-reasoner', $selection->reference());
+        $this->assertSame('deepseek/deepseek-flash#high', $selection->qualified());
+        $this->assertSame('deepseek/deepseek-flash', $selection->reference());
     }
 
     public function test_it_authorises_a_declared_variant_written_into_the_reference(): void
     {
-        $selection = $this->authorise('factory-primary', 'deepseek/deepseek-reasoner#low');
+        $selection = $this->authorise('factory-primary', 'deepseek/deepseek-flash#low');
 
         $this->assertSame('low', $selection->variant);
     }
 
     public function test_it_accepts_the_same_variant_written_both_ways(): void
     {
-        $selection = $this->authorise('factory-primary', 'deepseek/deepseek-reasoner#high', 'high');
+        $selection = $this->authorise('factory-primary', 'deepseek/deepseek-flash#high', 'high');
 
         $this->assertSame('high', $selection->variant);
     }
@@ -92,13 +93,13 @@ class EngineeringSelectionTest extends TestCase
         // Model.Ref is {"id","providerID"} — never "modelID", despite modelID
         // appearing in the model objects the runtime hands back.
         $this->assertSame(
-            ['providerID' => 'deepseek', 'id' => 'deepseek-reasoner', 'variant' => 'high'],
-            $this->authorise('factory-primary', 'deepseek/deepseek-reasoner#high')->nativeModel(),
+            ['providerID' => 'deepseek', 'id' => 'deepseek-flash', 'variant' => 'high'],
+            $this->authorise('factory-primary', 'deepseek/deepseek-flash#high')->nativeModel(),
         );
 
         $this->assertSame(
-            ['providerID' => 'deepseek', 'id' => 'deepseek-chat'],
-            $this->authorise('factory-primary')->nativeModel(),
+            ['providerID' => 'deepseek', 'id' => 'deepseek-flash'],
+            $this->authorise('factory-primary', 'deepseek/deepseek-flash')->nativeModel(),
         );
     }
 
@@ -164,15 +165,17 @@ class EngineeringSelectionTest extends TestCase
     {
         $this->assertRefusal(
             'unauthorised_model_variant',
-            fn () => $this->authorise('factory-primary', 'deepseek/deepseek-reasoner', 'extreme'),
+            fn () => $this->authorise('factory-primary', 'deepseek/deepseek-flash', 'extreme'),
         );
     }
 
     public function test_it_refuses_a_variant_on_a_model_that_declares_none(): void
     {
+        $this->approveConfiguration($this->configurationWith('providers.deepseek.models.deepseek-flash.variants', []));
+
         $this->assertRefusal(
             'unauthorised_model_variant',
-            fn () => $this->authorise('factory-primary', 'deepseek/deepseek-chat', 'high'),
+            fn () => $this->authorise('factory-primary', 'deepseek/deepseek-flash', 'high'),
         );
     }
 
@@ -180,13 +183,13 @@ class EngineeringSelectionTest extends TestCase
     {
         $this->assertRefusal(
             'conflicting_model_variant',
-            fn () => $this->authorise('factory-primary', 'deepseek/deepseek-reasoner#high', 'low'),
+            fn () => $this->authorise('factory-primary', 'deepseek/deepseek-flash#high', 'low'),
         );
     }
 
     public function test_it_refuses_a_model_reference_that_is_not_one(): void
     {
-        $this->assertRefusal('unauthorised_model', fn () => $this->authorise('factory-primary', 'deepseek-chat'));
+        $this->assertRefusal('unauthorised_model', fn () => $this->authorise('factory-primary', 'deepseek-flash'));
     }
 
     /*
@@ -215,7 +218,7 @@ class EngineeringSelectionTest extends TestCase
 
     public function test_it_never_carries_a_credential_an_endpoint_or_a_price(): void
     {
-        $described = $this->authorise('factory-primary', 'deepseek/deepseek-reasoner#high')->describe();
+        $described = $this->authorise('factory-primary', 'deepseek/deepseek-flash#high')->describe();
 
         $this->assertSame([
             'agent', 'provider', 'model', 'variant', 'reference', 'model_source',

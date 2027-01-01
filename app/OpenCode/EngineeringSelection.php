@@ -162,7 +162,7 @@ final readonly class EngineeringSelection
      * One variant, from the two places it may be written, or a refusal when
      * they disagree.
      *
-     * `deepseek/deepseek-reasoner#high` and `--variant=high` mean the same
+     * `deepseek/deepseek-flash#high` and `--variant=high` mean the same
      * thing and are both accepted. `…#high` with `--variant=low` means two
      * different things, and resolving it silently — by precedence, by
      * recency, by anything — is how an invocation runs at a reasoning effort

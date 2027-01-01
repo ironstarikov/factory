@@ -64,7 +64,7 @@ class ConfigurationCommandTest extends TestCase
         $this->artisan('factory:opencode:configure', ['request' => $request->id])
             ->expectsOutputToContain('Installed the approved OpenCode configuration')
             ->expectsOutputToContain('/etc/opencode/opencode.json')
-            ->expectsOutputToContain('deepseek/deepseek-chat')
+            ->expectsOutputToContain('deepseek/deepseek-flash#non-thinking')
             ->expectsOutputToContain('factory-primary (primary)')
             ->expectsOutputToContain('factory-explorer (subagent)')
             ->expectsOutputToContain('no OpenCode server was started and no model was invoked')

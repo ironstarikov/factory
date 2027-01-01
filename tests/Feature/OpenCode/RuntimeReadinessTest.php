@@ -103,13 +103,13 @@ class RuntimeReadinessTest extends TestCase
         $readiness = $this->verify($this->resolvedRuntime());
 
         $this->assertSame(['deepseek'], array_keys($readiness->effective->providers));
-        $this->assertSame('https://api.deepseek.com/v1', $readiness->effective->providers['deepseek']['endpoint']);
+        $this->assertSame('https://api.deepseek.com', $readiness->effective->providers['deepseek']['endpoint']);
         $this->assertSame(
-            ['deepseek-chat', 'deepseek-reasoner'],
+            ['deepseek-flash'],
             array_keys($readiness->effective->providers['deepseek']['models']),
         );
-        $this->assertSame(['low', 'high'], $readiness->effective->providers['deepseek']['models']['deepseek-reasoner']);
-        $this->assertSame('deepseek/deepseek-chat', $readiness->effective->defaultModel);
+        $this->assertSame(['non-thinking', 'low', 'high'], $readiness->effective->providers['deepseek']['models']['deepseek-flash']);
+        $this->assertSame('deepseek/deepseek-flash', $readiness->effective->defaultModel);
         // The runtime's own built-in agents are listed beside the configured
         // ones, and readiness neither requires nor rejects them.
         foreach (['build', 'general', 'factory-primary', 'factory-explorer', 'factory-reviewer'] as $agent) {
@@ -124,7 +124,7 @@ class RuntimeReadinessTest extends TestCase
         $readiness = $this->verify($this->resolvedRuntime());
 
         $this->assertContains(
-            'the configured small model [deepseek/deepseek-chat] resolved',
+            'the configured small model [deepseek/deepseek-flash#non-thinking] resolved',
             $readiness->checks,
         );
     }
@@ -266,7 +266,7 @@ class RuntimeReadinessTest extends TestCase
     {
         $models = $this->models();
 
-        unset($models['deepseek-reasoner']);
+        unset($models['deepseek-flash']);
 
         $readiness = $this->verify($this->resolvedRuntime(overrides: [
             '/api/model' => $this->answer(array_values($models)),
@@ -275,7 +275,7 @@ class RuntimeReadinessTest extends TestCase
         $this->assertSame(ServerReadiness::MISMATCH, $readiness->state);
         $this->assertTrue($readiness->permanent());
         $this->assertContains(
-            'provider [deepseek] did not resolve its configured model [deepseek-reasoner]',
+            'provider [deepseek] did not resolve its configured model [deepseek-flash]',
             $readiness->findings,
         );
     }
@@ -284,7 +284,7 @@ class RuntimeReadinessTest extends TestCase
     {
         $models = $this->models();
 
-        $models['deepseek-reasoner']['variants'] = [['id' => 'low']];
+        $models['deepseek-flash']['variants'] = [['id' => 'non-thinking'], ['id' => 'low']];
 
         $readiness = $this->verify($this->resolvedRuntime(overrides: [
             '/api/model' => $this->answer(array_values($models)),
@@ -292,7 +292,7 @@ class RuntimeReadinessTest extends TestCase
 
         $this->assertSame(ServerReadiness::MISMATCH, $readiness->state);
         $this->assertContains(
-            'model [deepseek/deepseek-reasoner] did not resolve its configured variant(s) high',
+            'model [deepseek/deepseek-flash] did not resolve its configured variant(s) high',
             $readiness->findings,
         );
     }
@@ -319,13 +319,13 @@ class RuntimeReadinessTest extends TestCase
             '/api/agent/factory-primary' => $this->answer([
                 'id' => 'factory-primary',
                 'mode' => 'primary',
-                'model' => ['providerID' => 'deepseek', 'modelID' => 'deepseek-reasoner'],
+                'model' => ['providerID' => 'deepseek', 'modelID' => 'deepseek-v4-pro'],
             ]),
         ]));
 
         $this->assertSame(ServerReadiness::MISMATCH, $readiness->state);
         $this->assertContains(
-            'agent [factory-primary] resolved a model that is not the configured [deepseek/deepseek-chat]',
+            'agent [factory-primary] resolved a model that is not the configured [deepseek/deepseek-flash#non-thinking]',
             $readiness->findings,
         );
     }
@@ -335,14 +335,14 @@ class RuntimeReadinessTest extends TestCase
         $readiness = $this->verify($this->resolvedRuntime(overrides: [
             '/api/model/default' => $this->answer([
                 'providerID' => 'deepseek',
-                'modelID' => 'deepseek-reasoner',
-                'id' => 'deepseek-reasoner',
+                'modelID' => 'deepseek-v4-pro',
+                'id' => 'deepseek-v4-pro',
             ]),
         ]));
 
         $this->assertSame(ServerReadiness::MISMATCH, $readiness->state);
         $this->assertContains(
-            'the runtime resolved a default model that is not the configured [deepseek/deepseek-chat]',
+            'the runtime resolved a default model that is not the configured [deepseek/deepseek-flash#non-thinking]',
             $readiness->findings,
         );
     }
@@ -421,7 +421,7 @@ class RuntimeReadinessTest extends TestCase
         $this->assertSame(ServerReadiness::MISMATCH, $readiness->state);
         $this->assertContains(
             'provider [deepseek] resolved an effective endpoint that is not the configured '
-                .'[https://api.deepseek.com/v1]',
+                .'[https://api.deepseek.com]',
             $readiness->findings,
         );
 

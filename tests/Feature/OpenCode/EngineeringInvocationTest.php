@@ -106,7 +106,7 @@ class EngineeringInvocationTest extends TestCase
         $session = app(EngineeringInvocation::class)->session(
             $this->prepared,
             $running,
-            $this->selection('factory-primary', 'deepseek/deepseek-reasoner#high'),
+            $this->selection('factory-primary', 'deepseek/deepseek-flash#high'),
         );
 
         $this->assertSame(self::SESSION, $session->id);
@@ -118,7 +118,7 @@ class EngineeringInvocationTest extends TestCase
         $this->assertSame('factory-primary', $body['agent']);
         // Model.Ref is {"id","providerID"}, never "modelID".
         $this->assertSame(
-            ['providerID' => 'deepseek', 'id' => 'deepseek-reasoner', 'variant' => 'high'],
+            ['providerID' => 'deepseek', 'id' => 'deepseek-flash', 'variant' => 'high'],
             $body['model'],
         );
         $this->assertSame($this->prepared->workspaceId(), $body['metadata'][NativeSessions::WORKSPACE_KEY]);
@@ -168,7 +168,7 @@ class EngineeringInvocationTest extends TestCase
 
         $this->assertSame(self::SESSION, $session->id);
         $this->assertSame('factory-primary', $session->agent);
-        $this->assertSame('deepseek/deepseek-chat', $session->model);
+        $this->assertSame('deepseek/deepseek-flash', $session->model);
         $this->assertSame('/workspaces/repository', $session->directory);
 
         // Retrieval reads; it does not create.
@@ -240,7 +240,7 @@ class EngineeringInvocationTest extends TestCase
         $this->assertSame('Write the experiment file.', $messages[0]->text);
         $this->assertSame('assistant', $messages[1]->type);
         // "default" is the runtime saying "no variant", not a variant name.
-        $this->assertSame('deepseek/deepseek-chat', $messages[1]->model);
+        $this->assertSame('deepseek/deepseek-flash', $messages[1]->model);
         $this->assertSame(['text', 'tool'], $messages[1]->parts);
         $this->assertSame(['write'], $messages[1]->tools);
 
@@ -362,12 +362,12 @@ class EngineeringInvocationTest extends TestCase
     public function test_the_model_variant_is_put_on_the_session_the_prompt_runs_in(): void
     {
         $submission = $this->submit('Think hard.', selection: $this->selection(
-            'factory-primary', 'deepseek/deepseek-reasoner', 'high',
+            'factory-primary', 'deepseek/deepseek-flash', 'high',
         ));
 
         $this->assertTrue($submission->accepted());
         $this->assertSame(
-            ['providerID' => 'deepseek', 'id' => 'deepseek-reasoner', 'variant' => 'high'],
+            ['providerID' => 'deepseek', 'id' => 'deepseek-flash', 'variant' => 'high'],
             $this->bodyOf('POST', '/api/session')['model'],
         );
     }
@@ -380,7 +380,7 @@ class EngineeringInvocationTest extends TestCase
         $submission = $this->submit(
             'Continue.',
             sessionId: self::SESSION,
-            selection: $this->selection('factory-primary', 'deepseek/deepseek-reasoner', 'high'),
+            selection: $this->selection('factory-primary', 'deepseek/deepseek-flash', 'high'),
         );
 
         $this->assertTrue($submission->accepted());
@@ -389,7 +389,7 @@ class EngineeringInvocationTest extends TestCase
             $this->bodyOf('POST', '/api/session/'.self::SESSION.'/agent'),
         );
         $this->assertSame(
-            ['model' => ['providerID' => 'deepseek', 'id' => 'deepseek-reasoner', 'variant' => 'high']],
+            ['model' => ['providerID' => 'deepseek', 'id' => 'deepseek-flash', 'variant' => 'high']],
             $this->bodyOf('POST', '/api/session/'.self::SESSION.'/model'),
         );
     }
@@ -727,7 +727,7 @@ class EngineeringInvocationTest extends TestCase
                     'id' => 'msg_0002',
                     'type' => 'assistant',
                     'agent' => 'factory-primary',
-                    'model' => ['providerID' => 'deepseek', 'id' => 'deepseek-chat', 'variant' => 'default'],
+                    'model' => ['providerID' => 'deepseek', 'id' => 'deepseek-flash', 'variant' => 'default'],
                     'content' => [
                         ['type' => 'text', 'text' => 'Done.'],
                         ['type' => 'tool', 'name' => 'write', 'id' => 'call_0001'],
@@ -753,7 +753,7 @@ class EngineeringInvocationTest extends TestCase
             // object, and is not the envelope other routes carry.
             'location' => ['directory' => '/workspaces/repository'],
             'agent' => 'factory-primary',
-            'model' => ['providerID' => 'deepseek', 'id' => 'deepseek-chat'],
+            'model' => ['providerID' => 'deepseek', 'id' => 'deepseek-flash'],
             'title' => 'Factory invocation',
             'metadata' => [NativeSessions::WORKSPACE_KEY => $this->prepared->workspaceId()],
             'time' => ['created' => 1760000000, 'updated' => 1760000001],

@@ -14,7 +14,7 @@ attempt failed, and none was retried.
 | Host | macOS on Apple silicon, Docker Desktop, server 23.0.5 |
 | Container | Debian 12, `linux/arm64`, glibc, 4 CPUs, 3.9 GB memory |
 | OpenCode | 2.7.0, `linux-arm64`, executable SHA-256 `e29b27b0ac43d013952c163ad1162c5fed9cf1f5155ecb4dfa66bc3d4321458e` |
-| Configuration | `resources/opencode/examples/deepseek-flash.example.json`, fingerprint `22e3f2a2610963a670feb893bd9c571063a12580b323715bde0cc60a73fc3aa4` |
+| Configuration | `resources/opencode/examples/deepseek-flash.example.json` in commit `0398f18`, fingerprint `22e3f2a2610963a670feb893bd9c571063a12580b323715bde0cc60a73fc3aa4` |
 | Target | `ironstarikov/factory` at `0d72910b2045280e726adafbbfaba58b205b0bd0` |
 | Factory code | Commit `0398f18` plus uncommitted publishing changes and a `composer.lock` update, so no single revision names it |
 
@@ -115,6 +115,19 @@ to be recovered from persisted state.
 6. **An unreachable Docker daemon was reported as an invalid Dev Container
    definition** by repository verification.
 
+### Corrected afterwards (5.1.8b.1)
+
+- **3:** `FACTORY_OPENCODE_AUTHORISED_PROVIDERS` authorises a real provider for
+  `factory:opencode:invoke`, without calling it simulated.
+- **4:** the exercised configuration is now the shipped baseline,
+  `resources/opencode/opencode.json`, with the same fingerprint. The separate
+  example is gone.
+- **5:** the suite no longer sees a developer's engineering keys.
+- **6:** Docker is asked directly before a definition is blamed.
+
+Findings 1 and 2 remain. No model was called to make these corrections, so the new
+authorisation setting has not been exercised with a real provider.
+
 ## Not demonstrated
 
 - Native AMD64, or the intended Ubuntu VPS, in any respect.
@@ -135,9 +148,8 @@ With Docker running, the repository registered, and the key in
    `FACTORY_QUALIFICATION_PROVIDER=deepseek`,
    `FACTORY_QUALIFICATION_MODEL=deepseek-flash` and `DEEPSEEK_API_KEY` set, then
    for the execution queue.
-4. Set `FACTORY_OPENCODE_CONFIG` to the example's absolute path, then run
-   `factory:opencode:install`, `configure` and `ready` for the request.
-5. Run `factory:opencode:invoke <request> --agent=factory-primary --file=<file>
+4. Run `factory:opencode:install`, `configure` and `ready` for the request.
+5. With `FACTORY_OPENCODE_AUTHORISED_PROVIDERS=deepseek` set, run `factory:opencode:invoke <request> --agent=factory-primary --file=<file>
    --deadline=600`, adding `--session=<id>` to continue.
 6. Run `factory:opencode:metrics <invocation>`.
 

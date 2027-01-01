@@ -1,6 +1,6 @@
 {
     "$schema": "https://opencode.ai/config.json",
-    "model": "deepseek/deepseek-chat",
+    "model": "deepseek/deepseek-flash",
     "small_model": "openai/gpt-4.1-mini",
     "autoupdate": false,
     "share": "disabled",
@@ -13,12 +13,12 @@
             ],
             "package": "@opencode/ai/providers/openai-compatible",
             "settings": {
-                "baseURL": "https://api.deepseek.com/v1",
+                "baseURL": "https://api.deepseek.com",
                 "apiKey": "{env:FACTORY_ENGINEERING_DEEPSEEK_API_KEY}"
             },
             "models": {
-                "deepseek-chat": {
-                    "name": "DeepSeek Chat",
+                "deepseek-flash": {
+                    "name": "DeepSeek Flash",
                     "capabilities": {
                         "tools": true
                     },
@@ -27,8 +27,8 @@
                         "output": 0.0
                     },
                     "limit": {
-                        "context": 128000,
-                        "output": 8192
+                        "context": 1000000,
+                        "output": 65536
                     }
                 }
             }
@@ -142,7 +142,7 @@
         "factory-primary": {
             "description": "The Factory's primary engineering agent.",
             "mode": "primary",
-            "model": "deepseek/deepseek-chat",
+            "model": "deepseek/deepseek-flash",
             "prompt": "You are the Factory's primary engineering agent.",
             "permission": {
                 "read": {

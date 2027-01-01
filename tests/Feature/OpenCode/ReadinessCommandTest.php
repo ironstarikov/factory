@@ -61,7 +61,7 @@ class ReadinessCommandTest extends TestCase
         $this->artisan('factory:opencode:ready', ['request' => $request->id])
             ->expectsOutputToContain('Started a private OpenCode server')
             ->expectsOutputToContain('ready')
-            ->expectsOutputToContain('https://api.deepseek.com/v1')
+            ->expectsOutputToContain('https://api.deepseek.com')
             ->expectsOutputToContain('This runtime is ready for engineering work')
             ->expectsOutputToContain('Readiness is resolution, not authentication')
             ->expectsOutputToContain('confirmed stopped')

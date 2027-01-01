@@ -95,7 +95,7 @@ class ConfigurationInstallationTest extends TestCase
         $this->assertSame($approved->installedDigest(), $configured->configurationDigest);
         $this->assertSame($service->fingerprintOf($approved), $configured->fingerprint);
         $this->assertSame(['deepseek'], $configured->providers);
-        $this->assertSame('deepseek/deepseek-chat', $configured->defaultModel);
+        $this->assertSame('deepseek/deepseek-flash#non-thinking', $configured->defaultModel);
         $this->assertFalse($configured->reused);
     }
 
@@ -223,8 +223,8 @@ class ConfigurationInstallationTest extends TestCase
                 'factory-explorer' => 'subagent',
                 'factory-reviewer' => 'subagent',
             ],
-            'default_model' => 'deepseek/deepseek-chat',
-            'small_model' => 'deepseek/deepseek-chat',
+            'default_model' => 'deepseek/deepseek-flash#non-thinking',
+            'small_model' => 'deepseek/deepseek-flash#non-thinking',
         ], collect(json_decode((string) file_get_contents($record), true))->except('configured_at')->all());
     }
 

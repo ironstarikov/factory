@@ -1,7 +1,7 @@
 {
     "$schema": "https://opencode.ai/config.json",
-    "model": "deepseek/deepseek-chat",
-    "small_model": "deepseek/deepseek-chat",
+    "model": "deepseek/deepseek-flash#non-thinking",
+    "small_model": "deepseek/deepseek-flash#non-thinking",
     "autoupdate": false,
     "share": "disabled",
     "subagent_depth": 2,
@@ -13,12 +13,12 @@
             ],
             "package": "@opencode/ai/providers/openai-compatible",
             "settings": {
-                "baseURL": "https://api.deepseek.com/v1",
+                "baseURL": "https://api.deepseek.com",
                 "apiKey": "{env:FACTORY_ENGINEERING_DEEPSEEK_API_KEY}"
             },
             "models": {
-                "deepseek-chat": {
-                    "name": "DeepSeek Chat",
+                "deepseek-flash": {
+                    "name": "DeepSeek Flash",
                     "capabilities": {
                         "tools": true,
                         "temperature": true,
@@ -30,42 +30,24 @@
                         ]
                     },
                     "cost": {
-                        "input": 0.28,
-                        "output": 0.42,
+                        "input": 0.3,
+                        "output": 1.2,
                         "cache": {
-                            "read": 0.028,
-                            "write": 0.28
+                            "read": 0.006,
+                            "write": 0.3
                         }
                     },
                     "limit": {
-                        "context": 128000,
-                        "output": 8192
-                    }
-                },
-                "deepseek-reasoner": {
-                    "name": "DeepSeek Reasoner",
-                    "capabilities": {
-                        "tools": true,
-                        "input": [
-                            "text"
-                        ],
-                        "output": [
-                            "text"
-                        ]
-                    },
-                    "cost": {
-                        "input": 0.28,
-                        "output": 0.42,
-                        "cache": {
-                            "read": 0.028,
-                            "write": 0.28
-                        }
-                    },
-                    "limit": {
-                        "context": 128000,
+                        "context": 1000000,
                         "output": 65536
                     },
                     "variants": [
+                        {
+                            "id": "non-thinking",
+                            "body": {
+                                "reasoning_effort": "none"
+                            }
+                        },
                         {
                             "id": "low",
                             "body": {
@@ -87,7 +69,7 @@
         "factory-primary": {
             "description": "The Factory's primary engineering agent.",
             "mode": "primary",
-            "model": "deepseek/deepseek-chat",
+            "model": "deepseek/deepseek-flash#non-thinking",
             "prompt": "You are the Factory's primary engineering agent. You work inside one prepared development environment on one registered repository, on the Factory working branch that is already checked out. Read before you change anything, make the smallest change that satisfies the request, and run the repository's own tests. Never push, never open a pull request, and never contact a remote: publishing is not yours to perform.",
             "permission": {
                 "read": {
@@ -119,7 +101,7 @@
         "factory-explorer": {
             "description": "Read-only exploration of the repository. Use it to locate code and answer questions about it; it cannot modify files.",
             "mode": "subagent",
-            "model": "deepseek/deepseek-chat",
+            "model": "deepseek/deepseek-flash#non-thinking",
             "prompt": "You explore one repository checkout and report what you found, with file paths and line numbers. You do not modify files.",
             "permission": {
                 "read": {
@@ -151,7 +133,7 @@
         "factory-reviewer": {
             "description": "Reviews a change that has already been made. Reports problems; it does not modify files.",
             "mode": "subagent",
-            "model": "deepseek/deepseek-reasoner#high",
+            "model": "deepseek/deepseek-flash#high",
             "prompt": "You review changes that have already been made in this checkout and report defects precisely. You do not modify files.",
             "permission": {
                 "read": {

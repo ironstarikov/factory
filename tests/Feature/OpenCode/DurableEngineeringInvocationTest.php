@@ -198,10 +198,10 @@ class DurableEngineeringInvocationTest extends TestCase
         // The prices the administrator declared at the time, carried for a
         // later milestone to reconcile against — and nothing calculated.
         $this->assertIsArray($snapshot['model']['cost']);
-        // And every other model's, for the work it is not asked to do itself.
+        // And every declared model's, for work the invocation is not itself asked to do.
         $this->assertSame(
-            ['input' => 0.28, 'output' => 0.42, 'cache' => ['read' => 0.028, 'write' => 0.28]],
-            $snapshot['pricing']['models']['deepseek']['deepseek-reasoner']['cost'][0],
+            ['input' => 0.3, 'output' => 1.2, 'cache' => ['read' => 0.006, 'write' => 0.3]],
+            $snapshot['pricing']['models']['deepseek']['deepseek-flash']['cost'][0],
         );
         $this->assertArrayNotHasKey('tokens', $snapshot);
         $this->assertArrayNotHasKey('total_cost', $snapshot);
