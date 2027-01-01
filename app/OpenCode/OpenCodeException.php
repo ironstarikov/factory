@@ -1452,4 +1452,31 @@ class OpenCodeException extends RuntimeException
             $because,
         ));
     }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Publishing
+    |--------------------------------------------------------------------------
+    */
+
+    public static function publishingNotAuthorised(string $because): self
+    {
+        return self::because('publishing_not_authorised', sprintf(
+            'This invocation was not authorised to publish: %s. No repository credential was delivered, nothing was '
+                .'started and nothing was published.',
+            rtrim($because, '.'),
+        ));
+    }
+
+    /** @param  array<int, string>  $missing */
+    public static function publishingPrerequisitesMissing(array $missing): self
+    {
+        return self::because('publishing_prerequisites_missing', sprintf(
+            'This invocation was authorised to publish and its development environment cannot: it is missing %s. '
+                .'Nothing was installed to change that, because what the environment contains is for the repository\'s '
+                .'own Dev Container definition to say. No repository credential was delivered and no prompt was '
+                .'submitted.',
+            implode(', ', $missing),
+        ));
+    }
 }

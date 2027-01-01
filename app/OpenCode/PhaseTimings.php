@@ -31,6 +31,8 @@ final class PhaseTimings
 
     public const MERGE = 'evidence_merge';
 
+    public const PUBLICATION = 'publication_check';
+
     /** @var array<string, array{ms: int, finished: bool, requests: int, requests_ms: int}> */
     private array $phases = [];
 

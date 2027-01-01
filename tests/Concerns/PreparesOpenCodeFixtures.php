@@ -347,6 +347,10 @@ trait PreparesOpenCodeFixtures
             'onRequest' => null,
             'hidepid' => 'no',
             'unreadable' => 0,
+            // What the container lacks for publishing ("git", "https",
+            // "branch", "gh"), and where the credential search finds it.
+            'publishingLacks' => [],
+            'credentialResidue' => '',
         ], $this->fakeContainer, $overrides);
     }
 
@@ -456,6 +460,13 @@ trait PreparesOpenCodeFixtures
 
         return match (true) {
             str_contains($script, 'uname -s') => $this->answerPlatform(),
+            str_contains($script, 'publishing_%s') => Process::result(implode('', array_map(
+                fn (string $what): string => sprintf(
+                    "publishing_%s=%s\n", $what, in_array($what, $this->fakeContainer['publishingLacks'], true) ? 'no' : 'yes',
+                ),
+                ['git', 'https', 'branch', 'gh'],
+            ))),
+            str_contains($script, 'residue=searched') => Process::result($this->fakeContainer['credentialResidue']."residue=searched\n"),
             // The server lifecycle probes, most specific marker first: each of
             // them also prints "probe=unavailable", which is the stray-service
             // probe's own marker.

@@ -72,6 +72,8 @@ final class ServerConnection implements JsonSerializable
         private readonly string $password,
         /** What using this handle has cost so far. */
         public readonly RequestMeter $requests = new RequestMeter,
+        /** Repository authentication the server was started with. @var array<int, string> */
+        private readonly array $repositorySecrets = [],
     ) {}
 
     /**
@@ -83,8 +85,12 @@ final class ServerConnection implements JsonSerializable
      *
      * @throws OpenCodeException
      */
-    public static function to(ServerOwnership $ownership, string $version, string $password): self
-    {
+    public static function to(
+        ServerOwnership $ownership,
+        string $version,
+        string $password,
+        array $repositorySecrets = [],
+    ): self {
         if (! $ownership->identifiesProcess()) {
             throw OpenCodeException::connectionNotEstablished(
                 'the ownership record names a launch and not a process, so there is nothing to authenticate against'
@@ -108,6 +114,7 @@ final class ServerConnection implements JsonSerializable
             bootId: $ownership->bootId,
             version: $version,
             password: $password,
+            repositorySecrets: $repositorySecrets,
         );
     }
 
@@ -189,6 +196,17 @@ final class ServerConnection implements JsonSerializable
     public function password(): string
     {
         return $this->password;
+    }
+
+    /**
+     * What this server was given that is in no configuration, and that must
+     * never be recorded.
+     *
+     * @return array<int, string>
+     */
+    public function secrets(): array
+    {
+        return [$this->password, ...$this->repositorySecrets];
     }
 
     /**

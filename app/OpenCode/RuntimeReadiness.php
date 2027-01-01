@@ -93,18 +93,20 @@ class RuntimeReadiness
      * lifecycle, not this, is what owns the process.
      *
      * @param  string|null  $agent  The selected primary agent, or null for every declared agent.
+     * @param  PublishingGrant|null  $publishing  The permission this server was started with, which its configuration includes.
      */
     public function verify(
         PreparedWorkspace $prepared,
         RunningServer $running,
         ?string $agent = null,
+        ?PublishingGrant $publishing = null,
     ): ServerReadiness {
         $startedAt = hrtime(true);
         $attempts = 0;
         $effective = EffectiveConfiguration::none();
 
         try {
-            $approved = $this->configuration->approved();
+            $approved = $this->configuration->approved($publishing, $agent);
 
             if ($agent !== null && ! in_array($agent, $approved->agentIdsInMode('primary'), true)) {
                 throw OpenCodeException::unknownPrimaryAgent($agent, $approved->agentIdsInMode('primary'));

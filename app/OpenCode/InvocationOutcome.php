@@ -85,6 +85,14 @@ final readonly class InvocationOutcome
          * prompt may have reached it. About the evidence too.
          */
         public ?ReconciliationOutcome $reconciliation = null,
+        /**
+         * What an invocation authorised to publish published.
+         *
+         * Null when it was not authorised, or never reached a server that
+         * could have. Nothing below reads it: publishing nothing is not a
+         * failure.
+         */
+        public ?Publication $publication = null,
         /** The named failure that ended the invocation early, when one did. */
         public ?string $failure = null,
         /** One sentence about it, written by the Factory. */
@@ -222,6 +230,7 @@ final readonly class InvocationOutcome
             'server_stopped' => $this->cleanlyStopped(),
             'event_collection' => $this->collection?->summary() ?? 'not begun',
             'evidence_reconciliation' => $this->reconciliation?->summary() ?? 'not begun',
+            'publication' => $this->publication?->summary() ?? 'none',
             'workspace_held' => $this->requiresAdministrativeResolution(),
             'durably_recorded' => $this->recorded,
             'failure' => $this->failure,

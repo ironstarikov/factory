@@ -414,6 +414,8 @@ class EvidenceReconciliation
             'events' => $observed['events'] ?? null,
             'persisted_times' => array_intersect_key($kept ?? [], array_flip(self::TIMES)),
             'withheld' => $kept['withheld'] ?? null,
+            'publishing_push' => $kept['publishing_push'] ?? null,
+            'publishing_pull_request' => $kept['publishing_pull_request'] ?? null,
         ], fn (mixed $value) => $value !== null && $value !== []);
     }
 

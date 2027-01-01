@@ -796,6 +796,7 @@ final class InvocationMetrics
                 default => Metric::unavailable('not_measured'),
             },
             'evidence_merge' => $this->phase(PhaseTimings::MERGE, null, null, $record->reconciliation_state !== null),
+            'publication_check' => $this->phase(PhaseTimings::PUBLICATION, null, null, (bool) $record->publishing),
             'server_shutdown' => match (true) {
                 isset($record->shutdown['elapsed_ms']) => Metric::known((int) $record->shutdown['elapsed_ms'], ['basis' => 'measured']),
                 ($record->shutdown['already_stopped'] ?? false) === true => Metric::notApplicable('already_stopped'),

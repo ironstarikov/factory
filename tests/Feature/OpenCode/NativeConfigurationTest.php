@@ -6,6 +6,8 @@ use App\OpenCode\NativeConfiguration;
 use App\OpenCode\OpenCodeConfiguration;
 use App\OpenCode\OpenCodeException;
 use App\OpenCode\PolicyRules;
+use App\OpenCode\PublishingGrant;
+use App\OpenCode\RemoteWork;
 use Tests\Concerns\PreparesOpenCodeFixtures;
 use Tests\TestCase;
 
@@ -756,5 +758,59 @@ class NativeConfigurationTest extends TestCase
         }
 
         $this->fail('The configuration was accepted; ['.$type.'] was expected.');
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Permitting one invocation to publish
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_publishing_adds_its_exceptions_last_and_to_the_selected_agent_alone(): void
+    {
+        $this->approveConfiguration();
+        $ordinary = json_decode($this->configuration()->approved()->canonical(), true);
+        $push = 'git push https://github.com/acme/widgets.git refs/heads/factory/A:refs/heads/factory/A';
+        $pullRequest = 'gh pr create --repo acme/widgets --base main --head factory/A --title *';
+
+        $permitted = $this->configuration()->approved($this->grant(), 'factory-primary')->canonical();
+        $permitted = json_decode($permitted, true);
+
+        // The last matching rule wins, so nothing the administrator denied is
+        // removed and nothing may follow the exceptions.
+        $this->assertSame([...$ordinary['policies'],
+            ['action' => 'tool.use', 'resource' => 'shell:'.$push, 'effect' => 'allow'],
+            ['action' => 'tool.use', 'resource' => 'shell:'.$pullRequest, 'effect' => 'allow'],
+        ], $permitted['policies']);
+        $this->assertSame(
+            $ordinary['agent']['factory-primary']['permission']['shell'] + [$push => 'allow', $pullRequest => 'allow'],
+            $permitted['agent']['factory-primary']['permission']['shell'],
+        );
+        $this->assertStringContainsString($push, $permitted['agent']['factory-primary']['prompt']);
+        $this->assertSame($ordinary['agent']['factory-explorer'], $permitted['agent']['factory-explorer']);
+        $this->assertSame($ordinary['agent']['factory-reviewer'], $permitted['agent']['factory-reviewer']);
+        $this->assertStringNotContainsString('a-synthetic-token', (string) json_encode($permitted));
+    }
+
+    public function test_only_a_primary_agent_can_be_permitted_to_publish(): void
+    {
+        $this->approveConfiguration();
+
+        $this->expectException(OpenCodeException::class);
+
+        $this->configuration()->approved($this->grant(), 'factory-explorer');
+    }
+
+    private function grant(): PublishingGrant
+    {
+        return new PublishingGrant(
+            repositoryId: '01repository',
+            repository: 'acme/widgets',
+            cloneUrl: 'https://github.com/acme/widgets.git',
+            branch: 'factory/A',
+            base: 'main',
+            token: 'a-synthetic-token',
+            before: new RemoteWork,
+        );
     }
 }

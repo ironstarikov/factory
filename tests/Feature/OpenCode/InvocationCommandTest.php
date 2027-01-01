@@ -380,4 +380,24 @@ class InvocationCommandTest extends TestCase
             '/api/session/'.self::SESSION.'/form' => $this->answer([]),
         ], $overrides));
     }
+
+    public function test_it_authorises_publishing_only_when_told_to_and_reports_a_refusal(): void
+    {
+        $this->permitTheConfiguredProvider();
+        $this->fakeContainer(['responses' => $this->runtime()]);
+
+        // The request's repository is not the one this workspace came from, so
+        // an authorisation that was asked for is one that is refused.
+        $this->artisan('factory:opencode:invoke', [
+            'request' => $this->request->id,
+            '--agent' => 'factory-primary',
+            '--file' => $this->promptFile('Add the missing guard clause.'),
+            '--publish' => true,
+        ])
+            ->expectsOutputToContain('This invocation is authorised to publish')
+            ->expectsOutputToContain('was not authorised to publish')
+            ->assertFailed();
+
+        $this->assertDatabaseCount('engineering_invocations', 0);
+    }
 }

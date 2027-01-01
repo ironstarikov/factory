@@ -708,7 +708,7 @@ class WorkspaceManager
     */
 
     /** @throws WorkspaceException */
-    private function confirmIdentity(Repository $repository): void
+    public function confirmIdentity(Repository $repository): void
     {
         $token = $repository->accessToken();
 

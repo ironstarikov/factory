@@ -112,6 +112,12 @@ return [
 
     'git' => [
         'timeout' => env('FACTORY_GIT_TIMEOUT', 600),
+
+        // Who an engineering agent's commits are by. Not authentication.
+        'author' => [
+            'name' => env('FACTORY_GIT_AUTHOR_NAME', 'Dark Factory'),
+            'email' => env('FACTORY_GIT_AUTHOR_EMAIL', 'factory@factory.invalid'),
+        ],
     ],
 
     /*
@@ -271,6 +277,21 @@ return [
         */
         'download_timeout' => env('FACTORY_OPENCODE_DOWNLOAD_TIMEOUT', 900),
         'install_timeout' => env('FACTORY_OPENCODE_INSTALL_TIMEOUT', 600),
+
+        /*
+        |----------------------------------------------------------------------
+        | Publishing
+        |----------------------------------------------------------------------
+        |
+        | How long one check inside the container may take, in seconds: whether
+        | it can publish, and whether the credential was left behind. The second
+        | reads the whole checkout. Nothing here authorises publishing, which is
+        | decided for one invocation by whoever starts it.
+        |
+        */
+        'publishing' => [
+            'timeout' => env('FACTORY_OPENCODE_PUBLISHING_TIMEOUT', 120),
+        ],
 
         /*
         |----------------------------------------------------------------------

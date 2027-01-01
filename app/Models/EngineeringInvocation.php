@@ -7,6 +7,7 @@ use App\OpenCode\CollectionOutcome;
 use App\OpenCode\EngineeringSelection;
 use App\OpenCode\InvocationSnapshot;
 use App\OpenCode\PromptSubmission;
+use App\OpenCode\Publication;
 use App\OpenCode\ReconciliationOutcome;
 use App\OpenCode\RunningServer;
 use App\OpenCode\RuntimeConfiguration;
@@ -96,6 +97,8 @@ class EngineeringInvocation extends Model
             'collection' => 'array',
             'reconciliation' => 'array',
             'measurements' => 'array',
+            'publishing' => 'boolean',
+            'publication' => 'array',
             'notes' => 'array',
             'prepared_at' => 'datetime',
             'server_started_at' => 'datetime',
@@ -141,6 +144,7 @@ class EngineeringInvocation extends Model
      *
      * @param  string  $messageId  The native message identifier this prompt will be submitted under.
      * @param  string|null  $sessionId  An existing native session this invocation will continue.
+     * @param  bool  $publishing  Whether it was authorised to publish. Never changed afterwards.
      */
     public static function open(
         FactoryRequest $request,
@@ -149,6 +153,7 @@ class EngineeringInvocation extends Model
         string $prompt,
         string $messageId,
         ?string $sessionId = null,
+        bool $publishing = false,
     ): self {
         $invocation = new self;
 
@@ -170,6 +175,7 @@ class EngineeringInvocation extends Model
             'native_session_id' => $sessionId,
             'continued_session' => $sessionId !== null,
             'held' => false,
+            'publishing' => $publishing,
             'owner' => self::currentOwner(),
         ]);
 
@@ -412,6 +418,28 @@ class EngineeringInvocation extends Model
         };
     }
 
+    /** What was published, and what anybody can say about it. Never read as an outcome of the work. */
+    public function recordPublication(Publication $publication): bool
+    {
+        return $this->write(['publication' => $this->encodeJson($publication->toArray())]);
+    }
+
+    /** What this invocation published, in one phrase. */
+    public function publicationSummary(): string
+    {
+        return match (true) {
+            ! $this->publishing => 'not authorised',
+            $this->publication === null => $this->isResolved() && $this->state !== EngineeringInvocationState::Abandoned
+                ? 'authorised, and no credential was delivered'
+                : 'authorised, and never verified',
+            default => implode(', ', array_filter([
+                (string) $this->publication['state'],
+                isset($this->publication['commit']) ? $this->publication['branch'].' at '.substr((string) $this->publication['commit'], 0, 12) : null,
+                $this->publication['pull_request']['url'] ?? null,
+            ])),
+        };
+    }
+
     /**
      * How long the Factory's own steps took.
      *
@@ -637,6 +665,7 @@ class EngineeringInvocation extends Model
             'shutdown_confirmed' => $this->shutdown_confirmed,
             'event_collection' => $this->eventCollection(),
             'evidence_reconciliation' => $this->evidenceReconciliation(),
+            'publishing' => $this->publicationSummary(),
             'held' => (bool) $this->held,
             'failure' => $this->failure ?? 'none',
             'resolved_at' => $this->resolved_at?->toIso8601String() ?? 'not resolved',

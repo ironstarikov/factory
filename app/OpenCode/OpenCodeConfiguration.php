@@ -94,9 +94,9 @@ class OpenCodeConfiguration
      * empty value that is hard-coded, never read from the Factory host, so
      * neutralising a name can never forward one.
      *
-     * GitHub credentials are here because GitHub PAT delivery is not this
-     * milestone's to make — an engineering runtime gets no remote
-     * authentication at all until one is deliberately granted.
+     * Every way the container could already be authenticated to a remote is
+     * here too. An engineering runtime gets no remote authentication unless a
+     * {@see PublishingGrant} gives it one, and then only that one.
      */
     private const CLEARED = [
         // Native configuration discovery and storage.
@@ -141,6 +141,13 @@ class OpenCodeConfiguration
         // Ambient GitHub authentication.
         'GH_TOKEN',
         'GITHUB_TOKEN',
+        'GH_ENTERPRISE_TOKEN',
+        'GITHUB_ENTERPRISE_TOKEN',
+        'GH_CONFIG_DIR',
+        'GIT_ASKPASS',
+        'SSH_ASKPASS',
+        'SSH_AUTH_SOCK',
+        PublishingGrant::TOKEN,
     ];
 
     public function __construct(
@@ -162,9 +169,15 @@ class OpenCodeConfiguration
      * configuration goes through it first, so an invalid document is never
      * transferred anywhere.
      *
+     * For an invocation authorised to publish it is the same document with that
+     * invocation's own exceptions added, which is a different configuration
+     * with a different digest.
+     *
+     * @param  string|null  $agent  The agent a grant is for.
+     *
      * @throws OpenCodeException
      */
-    public function approved(): NativeConfiguration
+    public function approved(?PublishingGrant $publishing = null, ?string $agent = null): NativeConfiguration
     {
         $path = $this->configurationPath();
 
@@ -197,7 +210,10 @@ class OpenCodeConfiguration
         }
 
         try {
-            return NativeConfiguration::validated($document, $this->credentialMappings(), $path);
+            $mappings = $this->credentialMappings();
+            $approved = NativeConfiguration::validated($document, $mappings, $path);
+
+            return $publishing === null ? $approved : $approved->permittingPublishing($publishing, (string) $agent, $mappings);
         } catch (OpenCodeException $e) {
             throw $e->during('configuration');
         }
@@ -300,7 +316,7 @@ class OpenCodeConfiguration
      */
     public function deliveredSecrets(ServerConnection $connection): array
     {
-        $secrets = [$connection->password()];
+        $secrets = $connection->secrets();
 
         try {
             $secrets = [...$secrets, ...array_values($this->credentialsFor()->variables())];
@@ -336,7 +352,7 @@ class OpenCodeConfiguration
         $credentials->requireComplete();
 
         return new InvocationEnvironment(
-            settings: $this->runtimeSettings(),
+            settings: $this->runtimeSettings() + $this->commitIdentity(),
             cleared: self::CLEARED,
             credentials: $credentials,
             state: $this->stateDirectories(),
@@ -497,9 +513,12 @@ class OpenCodeConfiguration
      * @throws OpenCodeException
      * @throws WorkspaceException
      */
-    public function configure(PreparedWorkspace $prepared): RuntimeConfiguration
-    {
-        $configuration = $this->approved();
+    public function configure(
+        PreparedWorkspace $prepared,
+        ?PublishingGrant $publishing = null,
+        ?string $agent = null,
+    ): RuntimeConfiguration {
+        $configuration = $this->approved($publishing, $agent);
 
         try {
             $this->containers->confirmPreparedContainer($prepared);
@@ -1141,6 +1160,27 @@ class OpenCodeConfiguration
             'XDG_CACHE_HOME' => $state['cache'],
             'XDG_STATE_HOME' => $state['state'],
         ], self::SETTINGS);
+    }
+
+    /**
+     * Who the agent's commits are by.
+     *
+     * The isolated HOME has no Git configuration in it, and without an identity
+     * Git refuses to commit at all. It is not authentication.
+     *
+     * @return array<string, string>
+     */
+    private function commitIdentity(): array
+    {
+        $name = (string) config('factory.git.author.name');
+        $email = (string) config('factory.git.author.email');
+
+        return [
+            'GIT_AUTHOR_NAME' => $name,
+            'GIT_AUTHOR_EMAIL' => $email,
+            'GIT_COMMITTER_NAME' => $name,
+            'GIT_COMMITTER_EMAIL' => $email,
+        ];
     }
 
     /**

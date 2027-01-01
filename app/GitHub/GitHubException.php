@@ -86,4 +86,11 @@ class GitHubException extends RuntimeException
             $repository,
         ));
     }
+
+    public static function unreadableAnswer(string $repository): self
+    {
+        return new self(sprintf(
+            'GitHub answered for [%s] with something that could not be read as what was asked for.', $repository,
+        ));
+    }
 }

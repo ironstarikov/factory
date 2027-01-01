@@ -28,6 +28,10 @@ namespace App\OpenCode;
  * channel the credentials do, and is deliberately absent from everything this
  * object will show an operator.
  *
+ * A fifth exists only for an invocation authorised to publish: the
+ * **repository token**, kept apart from the provider credentials, under a name
+ * that is cleared for every other invocation.
+ *
  * Invocation-scoped delivery bounds a credential's lifetime and its blast
  * radius to one container. It does not hide it: every process in that
  * container running as the development user can read /proc/<pid>/environ, and
@@ -58,7 +62,38 @@ final readonly class InvocationEnvironment
          * delivered by name and never written down.
          */
         private ?string $serverPassword = null,
+        /** The permission to publish, and with it the repository's token, when one was granted. */
+        private ?PublishingGrant $publishing = null,
     ) {}
+
+    /**
+     * The same environment, able to publish.
+     *
+     * The token is neither a provider credential nor configured anywhere, so it
+     * does not travel as one. Its name moves off the cleared list for the same
+     * reason the server password's does.
+     *
+     * @throws OpenCodeException
+     */
+    public function withPublishing(PublishingGrant $publishing): self
+    {
+        $settings = $publishing->settings();
+
+        foreach ([PublishingGrant::TOKEN, ...array_keys($settings)] as $name) {
+            if (array_key_exists($name, $this->settings) || array_key_exists($name, $this->credentials->variables())) {
+                throw OpenCodeException::conflictingEnvironmentName($name, 'authorised publishing delivers it');
+            }
+        }
+
+        return new self(
+            settings: $this->settings + $settings,
+            cleared: array_values(array_diff($this->cleared, [PublishingGrant::TOKEN])),
+            credentials: $this->credentials,
+            state: $this->state,
+            serverPassword: $this->serverPassword,
+            publishing: $publishing,
+        );
+    }
 
     /**
      * The same environment, carrying one generated server password.
@@ -92,6 +127,7 @@ final readonly class InvocationEnvironment
             credentials: $this->credentials,
             state: $this->state,
             serverPassword: $password,
+            publishing: $this->publishing,
         );
     }
 
@@ -129,6 +165,10 @@ final readonly class InvocationEnvironment
             $secrets[self::SERVER_PASSWORD] = $this->serverPassword;
         }
 
+        if ($this->publishing !== null) {
+            $secrets[PublishingGrant::TOKEN] = $this->publishing->token();
+        }
+
         return $secrets;
     }
 
@@ -163,6 +203,7 @@ final readonly class InvocationEnvironment
             'credentials' => $this->credentials->describe(),
             // Its presence is operationally meaningful and its value never is.
             'server_password' => $this->serverPassword === null ? 'none generated' : 'generated for this invocation',
+            'repository_authentication' => $this->publishing === null ? 'none' : 'delivered for this invocation',
         ];
     }
 

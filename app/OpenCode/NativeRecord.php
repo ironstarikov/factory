@@ -132,6 +132,25 @@ final readonly class NativeRecord
     }
 
     /**
+     * Whether a shell call was an attempt to publish, and of which kind.
+     *
+     * The one place an argument is looked at, and nothing of it is kept: what
+     * comes out is a flag. It says what the agent tried, never what happened.
+     *
+     * @param  array<mixed>  $part
+     * @return array<string, true>
+     */
+    private static function publishing(array $part): array
+    {
+        $command = ($part['name'] ?? null) === 'shell' ? data_get($part, 'state.input.command') : null;
+
+        return ! is_string($command) ? [] : array_filter([
+            'publishing_push' => preg_match('/\bgit(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+push\b/', $command) === 1,
+            'publishing_pull_request' => preg_match('/\bgh\s+pr\s+create\b/', $command) === 1,
+        ]);
+    }
+
+    /**
      * A record nobody can name is one nobody can deduplicate, so it is null
      * rather than half a record, and the caller says that it was there.
      *
@@ -158,7 +177,7 @@ final readonly class NativeRecord
 
             $refused = [];
             $tool = NativeFields::keep($part, self::TOOL, $secrets, $refused);
-            $tools[] = $tool + ($refused === [] ? [] : ['withheld' => $refused]);
+            $tools[] = $tool + self::publishing($part) + ($refused === [] ? [] : ['withheld' => $refused]);
         }
 
         return new self($kind, (string) $id, $created, $fields, $tools, $withheld);

@@ -32,6 +32,8 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 native event collection | **Implemented** |
 | OpenCode 2 execution evidence reconciliation | **Implemented** |
 | OpenCode 2 structured instrumentation | **Implemented** |
+| OpenCode 2 economic accounting | **Implemented** |
+| OpenCode 2 publishing capabilities | **Implemented** |
 | Planning, execution, evaluation, completion | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -3909,7 +3911,8 @@ deny-last for exactly that reason:
 
 Initial engineering permissions allow reading and modifying repository files,
 running development commands and tests, local Git operations and native subagent
-invocation. **Remote publishing is disabled**, at both layers.
+invocation. **Remote publishing is disabled**, at both layers, except for an
+invocation [authorised to publish](#publishing-capabilities--opencode-2).
 
 Native tool policies are not network or filesystem containment. A shell command
 the agent is allowed to run — a Makefile target, a test, a repository-owned
@@ -4010,9 +4013,10 @@ One further caveat, verified rather than assumed: `GET /api/model/default`
 environment placeholder does not make the *resolved* runtime configuration safe
 to log.
 
-GitHub PAT delivery is deliberately out of scope here; the engineering runtime
-receives no remote authentication at all, and both ambient GitHub tokens are
-removed from its environment.
+The engineering runtime receives no remote authentication, and every ambient
+GitHub, askpass and SSH agent variable is removed from its environment. The one
+exception is an invocation [authorised to
+publish](#publishing-capabilities--opencode-2).
 
 ### Native workspace state
 
@@ -6590,7 +6594,8 @@ failed to name its message look exactly like one that did.
   is collected as evidence beside them — see [the next
   chapter](#native-event-collection--opencode-2) — and decides none of them.
 - **Nothing is executed by the Factory's own pipeline.** No queue integration,
-  no strategy, no publishing, no objective evaluation. `factory:opencode:invoke`
+  no strategy, no objective evaluation, and publishing only [when asked
+  for](#publishing-capabilities--opencode-2). `factory:opencode:invoke`
   is an administrative command, restricted to simulated providers.
 - **The execution deadline is still outside `FactoryDoctor`'s timeout chain**,
   for the same reason as the previous chapter: nothing in the pipeline runs
@@ -7134,6 +7139,149 @@ the price list alone:
 - **A price the configuration omits is `pricing_not_declared`** even where the
   runtime's built-in catalogue has one.
 - **One invocation at a time.** Nothing aggregates across them.
+
+## Publishing capabilities — OpenCode 2
+
+An engineering agent can push its workspace's branch and open a pull request,
+when the invocation was authorised to. By default it was not: the agent edits
+files and commits locally, and has nothing to authenticate with.
+
+The agent publishes, with native Git and the GitHub CLI. The Factory decides
+whether it may, and afterwards asks GitHub what happened. It pushes nothing,
+merges nothing and retries nothing itself.
+
+### Authorising one invocation
+
+```bash
+php artisan factory:opencode:invoke <request> --agent=factory-primary --file=task.txt --publish
+```
+
+In code it is the `publish` argument of `EngineeringOperation::invoke()`. There is
+no configuration switch, and no prompt text has any effect. The decision is
+recorded on the invocation (`publishing`) before anything happens.
+
+Authorisation is refused, with no record and no container command, unless:
+
+- the request's repository is the one the workspace was prepared from;
+- that repository is enabled, verified and holds a credential;
+- GitHub still says it is the same repository;
+- the credential can read the branch and its pull requests.
+
+A pull request is proposed to the branch the work began on, or to the default
+branch when it began on a tag or a commit.
+
+The container must have Git, Git's HTTPS transport, the Factory branch and `gh`.
+If it does not, the invocation fails as `publishing_prerequisites_missing` before
+a credential is delivered or a prompt submitted. Nothing is installed: add what is
+missing to the repository's own Dev Container definition.
+
+### How the credential travels
+
+It is the registered repository's own PAT, decrypted for this invocation.
+
+| Place | Holds it |
+| --- | --- |
+| The environment of the one `docker exec` that starts the server | Yes, by name: `FACTORY_REPOSITORY_TOKEN` |
+| The OpenCode server and every process it starts | Yes, as `GH_TOKEN`, until they exit |
+| Standard input of the search for leftovers | Yes |
+| Process arguments, `docker inspect`, remote URLs, Git configuration, any file | No |
+| The invocation record, event journal, evidence and diagnostics | No |
+
+Git is given a credential helper through its own environment variables. The helper
+answers for `https://github.com` only and names the variable, not the value. Other
+helpers are discarded and redirects are refused. The general forwarding
+restrictions are unchanged: `GH_TOKEN` still cannot be forwarded by anything.
+
+After the server stops, the container is searched for the token: native state, the
+server log, `.git` outside its objects, the checkout, temporary files and running
+processes. Finding it is recorded, and noted with advice to replace the
+credential. The ordinary configuration is then put back.
+
+### What the policies do, and what they do not
+
+For this invocation the configuration in the container gains two exceptions, added
+after every denial so that they win, and the selected agent is told about them:
+
+```text
+git push <clone URL> refs/heads/factory/<id>:refs/heads/factory/<id>
+gh pr create --repo <owner/name> --base <base> --head factory/<id> --title *
+```
+
+Every other push, remote and `gh` command stays denied. The runtime splits
+compound commands and substitutions, so `… && git push origin main` and
+`--body "$(gh auth token)"` are refused too.
+
+**This guides a cooperating agent. It does not contain the credential.** Measured
+on the pinned runtime: `sh -c "git push …"`, `env git push …`,
+`/usr/bin/git push …` and `git -C … push …` all pass. The text after `--title` is
+free, and accepts a second `--repo`. Repository code the agent runs can read
+`GH_TOKEN` directly.
+
+What the token may do is enforced by GitHub alone: the PAT's own repositories and
+permissions, and the repository's branch protection or rulesets. Before
+authorising publishing, **scope the PAT to the one repository and protect the
+default branch**. The Factory does not check that either was done.
+
+### What was published
+
+`publication` on the invocation keeps two accounts and never merges them.
+
+| Field | From |
+| --- | --- |
+| `state`: `verified`, `nothing_published`, `not_verified` | GitHub, asked before and after |
+| `repository`, `branch`, `commit`, `commit_before`, `pull_request` | GitHub |
+| `pushed`, `opened_pull_request` | What changed between the two answers |
+| `reported`: `succeeded`, `failed`, `not_attempted`, `unknown` | How the agent's own commands ended |
+| `credential_residue` | The search of the container |
+
+GitHub is asked through its API from the host. Git is never run with the
+credential in the checkout afterwards, because the agent could have changed that
+checkout's Git configuration. Of the agent's commands only a flag is kept, never
+the text.
+
+None of it decides whether the invocation succeeded. Publishing nothing is an
+ordinary result.
+
+### Settings
+
+| Setting | Default | |
+| --- | --- | --- |
+| `FACTORY_GIT_AUTHOR_NAME`, `FACTORY_GIT_AUTHOR_EMAIL` | `Dark Factory`, `factory@factory.invalid` | Who an agent's commits are by, in every invocation |
+| `FACTORY_OPENCODE_PUBLISHING_TIMEOUT` | `120` | Seconds for one publishing check inside the container |
+
+### What the containers actually did
+
+Pinned 2.7.0 on `linux/arm64-musl`, a simulated provider, a synthetic token, real
+Git and `gh`, and a local server standing in for `github.com`. Nothing was sent to
+GitHub.
+
+| Demonstrated | Result |
+| --- | --- |
+| Not authorised | Committed locally; no token in the agent's environment; push and pull request refused; a push hidden in `sh -c` had nothing to authenticate with |
+| Authorised | Branch pushed, pull request opened, a second commit pushed; GitHub and the record agree |
+| Authorised, other commands | `git push origin main`, `gh auth token` and `gh pr merge` refused |
+| Authorised, `sh -c` push to `main` | **Passed the policies**; stopped by the server's branch protection |
+| The token afterwards | Not found in the container, the host's records or `docker inspect` |
+| An agent that printed the token and left a process running | Found in native state and in the process, and recorded |
+| Authorised, nothing published | `nothing_published`, and successful |
+| No `gh` in the container | `publishing_prerequisites_missing`; no token delivered |
+
+### Remaining limitations
+
+- **Never run against GitHub itself.** That needs a disposable repository set
+  aside for it. Fine-grained PAT behaviour and real rulesets are untested.
+- **A printed token goes where output goes**: native state, and the model provider
+  in the next request. The search reports the first and cannot see the second.
+- **The search is for the exact value**, as it is and as HTTP Basic sends it. Any
+  other encoding, compression, a Git object or a place not listed is missed.
+- **Stopping the server does not revoke the token.** Code that copied it keeps a
+  working credential until it is replaced. A GitHub App would shorten that.
+- **An interrupted Factory looks for nothing.** The record then says
+  `authorised, and never verified`, and the server may still hold the token.
+- **The branch moving is not proof of who moved it.** Anyone with access could
+  have pushed between the two answers.
+- **Policies have no agent.** A subagent is held back by its own permissions alone.
+- **Only `github.com`, and only HTTPS.**
 
 ## Developing the Factory itself
 

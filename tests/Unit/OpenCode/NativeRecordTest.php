@@ -3,6 +3,7 @@
 namespace Tests\Unit\OpenCode;
 
 use App\OpenCode\NativeRecord;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -116,5 +117,34 @@ class NativeRecordTest extends TestCase
     {
         $this->assertNull(NativeRecord::message(['type' => 'assistant', 'cost' => 1]));
         $this->assertNull(NativeRecord::session(['id' => 'not a session']));
+    }
+
+    /** @param  array<int, string>  $expected */
+    #[DataProvider('shellCommands')]
+    public function test_an_attempt_to_publish_is_kept_as_a_flag_and_never_as_a_command(string $command, array $expected): void
+    {
+        $record = NativeRecord::message([
+            'id' => 'msg_step1', 'type' => 'assistant', 'time' => ['created' => 10],
+            'content' => [['type' => 'tool', 'id' => 'call_1', 'name' => 'shell', 'state' => [
+                'status' => 'completed', 'input' => ['command' => $command], 'metadata' => ['exit' => 0],
+            ]]],
+        ]);
+
+        $flags = array_filter($record?->tools[0] ?? [], fn (string $key) => str_starts_with($key, 'publishing_'), ARRAY_FILTER_USE_KEY);
+        $this->assertSame(array_fill_keys($expected, true), $flags);
+        $this->assertStringNotContainsString($command, (string) json_encode($record?->tools));
+    }
+
+    /** @return array<string, array{0: string, 1: array<int, string>}> */
+    public static function shellCommands(): array
+    {
+        return [
+            'a push' => ['git push https://github.com/a/b.git x:x', ['publishing_push']],
+            'a push from elsewhere' => ['git -C /w -c a.b=c push origin x', ['publishing_push']],
+            'a pull request' => ['gh pr create --title "x"', ['publishing_pull_request']],
+            'both' => ['git push origin x && gh pr create --fill', ['publishing_push', 'publishing_pull_request']],
+            'a commit about pushing' => ['git commit -m "push later"', []],
+            'a stash' => ['git stash push', []],
+        ];
     }
 }

@@ -142,6 +142,47 @@ final readonly class NativeConfiguration
         ]);
     }
 
+    /**
+     * This configuration with one invocation's permission to publish added.
+     *
+     * Exceptions are appended and nothing is removed: the last matching rule
+     * wins, so the two permitted commands are allowed and everything the
+     * administrator denied stays denied. The result is validated exactly as the
+     * original was, which is what holds that to be true.
+     *
+     * Only the selected agent's permissions and instructions change. Policies
+     * have no agent, so a subagent is held back by its own permissions alone.
+     *
+     * @param  array<string, string>  $permittedCredentials
+     *
+     * @throws OpenCodeException
+     */
+    public function permittingPublishing(PublishingGrant $publishing, string $agent, array $permittedCredentials): self
+    {
+        if (! in_array($agent, $this->agentIdsInMode('primary'), true)) {
+            throw OpenCodeException::unknownPrimaryAgent($agent, $this->agentIdsInMode('primary'));
+        }
+
+        $document = $this->document;
+        $selected = $document['agent'][$agent];
+        $shell = $selected['permission']['shell'] ?? [];
+        $shell = is_array($shell) ? $shell : ['*' => $shell];
+
+        foreach ($publishing->permittedCommands() as $command) {
+            $document['policies'][] = ['action' => 'tool.use', 'resource' => 'shell:'.$command, 'effect' => 'allow'];
+
+            // Removed first, because a key that is already there keeps its place.
+            unset($shell[$command]);
+            $shell[$command] = 'allow';
+        }
+
+        $selected['permission']['shell'] = $shell;
+        $selected['prompt'] = ltrim(($selected['prompt'] ?? '')."\n\n".$publishing->instructions());
+        $document['agent'][$agent] = $selected;
+
+        return self::validated($document, $permittedCredentials, $this->source);
+    }
+
     /** @throws OpenCodeException */
     private static function requireSupportedFormat(array $document): void
     {

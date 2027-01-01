@@ -34,6 +34,9 @@ use Illuminate\Console\Command;
  * document; no port, password, container ID, host path, provider, credential,
  * endpoint or timeout is accepted.
  *
+ * It publishes nothing unless "--publish" says this one invocation may. That is
+ * an operator's decision, and the instruction file has no part in it.
+ *
  * It never changes the Factory Request's lifecycle status. It reports four
  * outcomes and folds none of them together: **an execution success does not
  * conceal an unsuccessful cleanup**, and the exit status says so.
@@ -47,7 +50,8 @@ class RunEngineeringInvocation extends Command
         {--variant= : An authorised model variant, when it is not written into the model reference}
         {--session= : An existing native session to continue; one is created when omitted}
         {--file= : A file containing the engineering instruction}
-        {--deadline= : The execution deadline in seconds, in place of the configured one}';
+        {--deadline= : The execution deadline in seconds, in place of the configured one}
+        {--publish : Authorise this one invocation to push its workspace\'s branch and open a pull request}';
 
     protected $description = 'Perform and durably record one complete engineering invocation in a prepared workspace';
 
@@ -98,6 +102,14 @@ class RunEngineeringInvocation extends Command
             $deadline ?? (int) config('factory.opencode.execution.deadline'),
         ));
 
+        if ($this->option('publish')) {
+            $this->components->warn(
+                'This invocation is authorised to publish. The repository\'s own credential will be readable by every '
+                    .'process the development user runs in that container, repository code included, until the server '
+                    .'stops. OpenCode\'s policies do not change that: what the credential may do is decided by GitHub.'
+            );
+        }
+
         try {
             $outcome = $operation->invoke(
                 $request,
@@ -107,6 +119,7 @@ class RunEngineeringInvocation extends Command
                 $this->optional('variant'),
                 $this->optional('session'),
                 $deadline === null ? null : $deadline * 1000,
+                (bool) $this->option('publish'),
             );
         } catch (OpenCodeException|WorkspaceException $e) {
             $this->components->error(sprintf('No engineering invocation was begun for [%s]. %s', $id, $e->getMessage()));

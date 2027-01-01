@@ -97,6 +97,7 @@ class EngineeringOperation
         private readonly ExecutionHolds $holds,
         private readonly EvidenceRecovery $recovery,
         private readonly EvidenceReconciliation $reconciliation,
+        private readonly Publishing $publishing,
     ) {}
 
     /**
@@ -108,6 +109,7 @@ class EngineeringOperation
      * @param  string|null  $variant  An authorised variant, when it is not written into the reference.
      * @param  string|null  $sessionId  An existing native session to continue; one is created when omitted.
      * @param  int|null  $deadlineMs  This execution's deadline, in place of the configured one.
+     * @param  bool  $publish  Whether this invocation may push its workspace's branch and open a pull request. The caller's own decision, and never derived from a prompt.
      *
      * @throws OpenCodeException A refusal to begin at all: no prepared workspace, a held workspace, an unresolved
      *                           invocation, an unauthorised selection, or a record that could not be written. None of
@@ -122,6 +124,7 @@ class EngineeringOperation
         ?string $variant = null,
         ?string $sessionId = null,
         ?int $deadlineMs = null,
+        bool $publish = false,
     ): InvocationOutcome {
         $startedAt = hrtime(true);
 
@@ -141,14 +144,19 @@ class EngineeringOperation
 
         $selection = $this->invocation->authorise($agent, $model, $variant);
 
+        // The only place a repository credential is read for an invocation.
+        $publishing = $publish ? $this->publishing->authorise($request, $prepared) : null;
+
         // 2. The identity, before the work. The message identifier is minted
         //    now and not at submission time, which is what makes it durable:
         //    the row names the instruction the runtime may end up holding even
         //    if this process never gets to send it.
         $messageId = SessionMessage::newIdentifier();
-        $record = $this->open($request, $prepared, $selection, $prompt, $messageId, $sessionId);
+        $record = $this->open($request, $prepared, $selection, $prompt, $messageId, $sessionId, $publish);
 
-        return $this->perform($record, $prepared, $selection, $prompt, $messageId, $sessionId, $deadlineMs, $startedAt);
+        return $this->perform(
+            $record, $prepared, $selection, $prompt, $messageId, $sessionId, $deadlineMs, $startedAt, $publishing,
+        );
     }
 
     /*
@@ -199,9 +207,10 @@ class EngineeringOperation
         string $prompt,
         string $messageId,
         ?string $sessionId,
+        bool $publish,
     ): InvocationRecord {
         try {
-            return InvocationRecord::open($request, $prepared, $selection, $prompt, $messageId, $sessionId);
+            return InvocationRecord::open($request, $prepared, $selection, $prompt, $messageId, $sessionId, $publish);
         } catch (QueryException $e) {
             $active = InvocationRecord::activeIn($prepared->workspaceId());
 
@@ -251,6 +260,7 @@ class EngineeringOperation
         ?string $sessionId,
         ?int $deadlineMs,
         int $startedAt,
+        ?PublishingGrant $publishing,
     ): InvocationOutcome {
         $notes = [];
         $running = null;
@@ -263,6 +273,8 @@ class EngineeringOperation
         $collected = null;
         $persisted = null;
         $reconciled = null;
+        $publication = null;
+        $delivered = false;
         $failure = null;
         $reason = null;
         $timings = new PhaseTimings($startedAt);
@@ -272,10 +284,14 @@ class EngineeringOperation
             //    container that already has the approved version and the
             //    approved document gets them back without anything being
             //    copied or written.
-            $configured = $timings->measure(PhaseTimings::PREPARATION, function () use ($prepared) {
+            $configured = $timings->measure(PhaseTimings::PREPARATION, function () use ($prepared, $selection, $publishing) {
+                if ($publishing !== null) {
+                    $this->publishing->requirePrerequisites($prepared);
+                }
+
                 $this->installation->install($prepared);
 
-                return $this->configuration->configure($prepared);
+                return $this->configuration->configure($prepared, $publishing, $selection->agent);
             });
 
             $record->recordRuntime(
@@ -283,16 +299,22 @@ class EngineeringOperation
                 InvocationSnapshot::of($configured, $this->configuration->approved(), $selection)->toArray(),
             );
 
-            // 4. The private server.
+            // 4. The private server, and with it whatever it was authorised to
+            //    be given. A start that fails may already have delivered it.
+            $delivered = true;
             $running = $timings->measure(
-                PhaseTimings::STARTUP, fn () => $this->server->start($prepared, $selection->agent),
+                PhaseTimings::STARTUP, fn () => $this->server->start(
+                    $prepared, $selection->agent, publishing: $publishing,
+                ),
             );
             $record->recordServer($running);
 
             // 5. Readiness. A started server is not an engineering-ready one,
             //    and the difference was measured in seconds.
             $verified = $timings->measure(
-                PhaseTimings::READINESS, fn () => $this->readiness->verify($prepared, $running, $selection->agent),
+                PhaseTimings::READINESS, fn () => $this->readiness->verify(
+                    $prepared, $running, $selection->agent, $publishing,
+                ),
             );
             $record->recordReadiness($verified);
 
@@ -420,11 +442,25 @@ class EngineeringOperation
                 ));
                 $record->recordReconciliation($reconciled);
             }
+
+            // 13. What GitHub says, once nothing of this invocation's is left
+            //     to change it.
+            if ($publishing !== null && $delivered) {
+                [$publication, $because] = $timings->measure(PhaseTimings::PUBLICATION, fn () => $this->concludePublishing(
+                    $prepared, $publishing, $reconciled, (string) $record->getKey(),
+                ));
+                $notes = [...$notes, ...$because];
+                $record->recordPublication($publication);
+
+                foreach ($because as $note) {
+                    $record->note($note);
+                }
+            }
         }
 
         $notes = [...$notes, ...($supervised?->notes ?? [])];
 
-        // 13. The record is released last, and only once everything above is
+        // 14. The record is released last, and only once everything above is
         //     written. Until it is, the workspace stays claimed by this
         //     invocation, which is what an interrupted Factory leaves behind.
         $record->recordMeasurements($timings->toArray());
@@ -447,12 +483,70 @@ class EngineeringOperation
             serverUnresolved: $unresolved,
             collection: $collected,
             reconciliation: $reconciled,
+            publication: $publication,
             failure: $failure,
             reason: $reason,
             notes: $notes,
             recorded: $recorded,
             elapsedMs: (int) round((hrtime(true) - $startedAt) / 1_000_000),
         );
+    }
+
+    /**
+     * Take the permission to publish back out of the container, and say what it
+     * was used for.
+     *
+     * The token went with the server's environment. What may be left of it is
+     * looked for, and the ordinary configuration is put back so that nothing
+     * started later in this workspace inherits policies granted to this
+     * invocation. Neither failing changes what was published, and neither is
+     * silent.
+     *
+     * @return array{0: Publication, 1: array<int, string>}
+     */
+    private function concludePublishing(
+        PreparedWorkspace $prepared,
+        PublishingGrant $publishing,
+        ?ReconciliationOutcome $reconciled,
+        string $invocationId,
+    ): array {
+        $notes = [];
+        $residue = $this->publishing->residue(
+            $publishing, $prepared, $this->configuration->statePath(), $this->server->logPath(),
+        );
+
+        if ($residue['state'] === 'found') {
+            $notes[] = sprintf(
+                'the repository credential was FOUND in the container after the invocation (%s). Replace it with '
+                    .'"factory:repository:credentials", and treat the old one as disclosed to anything that can read '
+                    .'that container',
+                str_replace('_', ' ', implode(', ', $residue['found'])),
+            );
+        } elseif ($residue['state'] !== 'none_found') {
+            $notes[] = sprintf(
+                'whether the repository credential was left in the container is not established: %s', (string) $residue['because'],
+            );
+        }
+
+        try {
+            $this->configuration->configure($prepared);
+        } catch (OpenCodeException|WorkspaceException $e) {
+            $notes[] = sprintf(
+                'the ordinary configuration was not put back after publishing: %s The next invocation here installs '
+                    .'its own before anything starts',
+                $e->getMessage(),
+            );
+        }
+
+        // Only evidence the runtime itself supplied in full says what an agent
+        // did not do.
+        $evidence = $reconciled?->record === null ? null : EvidenceRecord::read($invocationId);
+
+        return [$this->publishing->verify(
+            $publishing,
+            $residue,
+            ($evidence['persisted_state']['available'] ?? false) === true ? ($evidence['tools'] ?? []) : null,
+        ), $notes];
     }
 
     /**

@@ -129,6 +129,105 @@ class GitHub
     }
 
     /**
+     * The commit one branch points at, or null when there is no such branch.
+     *
+     * Asked of the API rather than of Git, so that no checkout and none of its
+     * configuration has any part in the answer. The route lists the references
+     * beginning with a name, which is how a branch that does not exist is told
+     * apart from a repository that cannot be read.
+     *
+     * @throws GitHubException
+     */
+    public function branchCommit(string $repository, string $branch, string $token): ?string
+    {
+        $references = $this->list(
+            $repository,
+            'git/matching-refs/heads/'.implode('/', array_map(rawurlencode(...), explode('/', $branch))),
+            $token,
+            'Contents: Read',
+        );
+
+        foreach ($references as $reference) {
+            if (data_get($reference, 'ref') !== 'refs/heads/'.$branch) {
+                continue;
+            }
+
+            $commit = data_get($reference, 'object.sha');
+
+            if (! is_string($commit) || preg_match('/^[0-9a-f]{40}$/D', $commit) !== 1) {
+                throw GitHubException::unreadableAnswer($repository);
+            }
+
+            return $commit;
+        }
+
+        return null;
+    }
+
+    /**
+     * The newest pull request from one branch of a repository, preferring an
+     * open one, or null when there is none.
+     *
+     * @throws GitHubException
+     */
+    public function pullRequestFrom(string $repository, string $branch, string $token): ?PullRequest
+    {
+        $pullRequests = array_filter(array_map(
+            fn (mixed $entry): ?PullRequest => PullRequest::from($entry, $repository, $branch),
+            $this->list($repository, 'pulls?'.http_build_query([
+                'state' => 'all',
+                'head' => explode('/', $repository)[0].':'.$branch,
+                'sort' => 'created',
+                'direction' => 'desc',
+                'per_page' => 100,
+            ]), $token, 'Pull requests: Read'),
+        ));
+
+        return array_find($pullRequests, fn (PullRequest $pullRequest): bool => $pullRequest->state === 'open')
+            ?? array_first($pullRequests);
+    }
+
+    /**
+     * One authenticated read of a list belonging to a repository.
+     *
+     * @return array<int, mixed>
+     *
+     * @throws GitHubException
+     */
+    private function list(string $repository, string $path, string $token, string $permission): array
+    {
+        if (! self::isRepositoryName($repository)) {
+            throw GitHubException::invalidRepositoryName();
+        }
+
+        if (trim($token) === '') {
+            throw GitHubException::missingCredentials();
+        }
+
+        try {
+            $result = Process::env($this->environment($token))
+                ->timeout($this->timeout())
+                ->run(['gh', 'api', '-H', 'Accept: application/vnd.github+json', 'repos/'.$repository.'/'.$path]);
+        } catch (ProcessTimedOutException) {
+            throw GitHubException::timedOut($this->timeout());
+        } catch (Throwable) {
+            throw GitHubException::cliMissing();
+        }
+
+        if (! $result->successful()) {
+            throw $this->explain($repository, $result->output().$result->errorOutput(), $result->exitCode(), $permission);
+        }
+
+        $decoded = json_decode($result->output(), true);
+
+        if (! is_array($decoded) || ! array_is_list($decoded)) {
+            throw GitHubException::unreadableAnswer($repository);
+        }
+
+        return $decoded;
+    }
+
+    /**
      * Whether a string is a well-formed "owner/repository" name.
      *
      * Validation is not a security control here — arguments are passed as an

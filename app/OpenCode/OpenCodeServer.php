@@ -142,6 +142,7 @@ class OpenCodeServer
      * against whatever was installed a moment earlier.
      *
      * @param  array<int, string>|null  $providers  An explicit administrator-approved provider set.
+     * @param  PublishingGrant|null  $publishing  The permission to publish, when this invocation has one. The only way a repository token is ever delivered.
      *
      * @throws OpenCodeException
      * @throws WorkspaceException
@@ -150,6 +151,7 @@ class OpenCodeServer
         PreparedWorkspace $prepared,
         ?string $agent = null,
         ?array $providers = null,
+        ?PublishingGrant $publishing = null,
     ): RunningServer {
         $version = null;
 
@@ -175,7 +177,7 @@ class OpenCodeServer
             return WorkspaceLock::hold(
                 dirname($this->recordPath($prepared)),
                 fn () => OpenCodeException::serverBusy($prepared->workspaceId()),
-                function () use ($prepared, $agent, $providers, &$version): RunningServer {
+                function () use ($prepared, $agent, $providers, $publishing, &$version): RunningServer {
                     // Read again under the lock: the first reads were before
                     // it, and a hold or a claim that appeared in between is the
                     // race this exists to lose safely.
@@ -203,6 +205,18 @@ class OpenCodeServer
                     // together or neither of them means anything.
                     $environment = $this->configuration->environmentFor($agent, $providers);
 
+                    if ($publishing !== null) {
+                        // The token goes to a runtime under this grant's own
+                        // policies or it goes nowhere.
+                        if ($configured->configurationDigest !== $this->configuration->approved($publishing, $agent)->installedDigest()) {
+                            throw OpenCodeException::publishingNotAuthorised(
+                                'the configuration in the container is not the one this publishing was authorised under'
+                            );
+                        }
+
+                        $environment = $environment->withPublishing($publishing);
+                    }
+
                     // No OpenCode process at all may be running: an unrecorded
                     // one is not the Factory's to own, and a second server on
                     // the same native data directory merges both workspaces'
@@ -210,7 +224,7 @@ class OpenCodeServer
                     $this->installation->confirmNoRuntimeRunning($prepared);
 
                     try {
-                        return $this->launch($prepared, $runtime, $configured, $environment);
+                        return $this->launch($prepared, $runtime, $configured, $environment, $publishing?->secrets() ?? []);
                     } catch (OpenCodeException|WorkspaceException $e) {
                         $this->holdWhatIsStillClaimed($prepared, $e);
 
@@ -229,6 +243,8 @@ class OpenCodeServer
     /**
      * Launch, record, and verify one server.
      *
+     * @param  array<int, string>  $repositorySecrets  What evidence must never hold, beside the credentials the configuration names.
+     *
      * @throws OpenCodeException
      * @throws WorkspaceException
      */
@@ -237,6 +253,7 @@ class OpenCodeServer
         InstalledRuntime $runtime,
         RuntimeConfiguration $configured,
         InvocationEnvironment $environment,
+        array $repositorySecrets,
     ): RunningServer {
         $preflight = $this->preflight($prepared);
         $marker = bin2hex(random_bytes(16));
@@ -282,6 +299,10 @@ class OpenCodeServer
                 if ! mkdir "$claim" 2>/dev/null; then
                     if [ -d "$claim" ]; then printf 'launch=revoked\n'; else printf 'launch=no_claim\n'; fi
                     exit 0
+                fi
+                # Present only for an invocation authorised to publish.
+                if [ -n "${FACTORY_REPOSITORY_TOKEN:-}" ]; then
+                    GH_TOKEN=$FACTORY_REPOSITORY_TOKEN; export GH_TOKEN; unset FACTORY_REPOSITORY_TOKEN
                 fi
                 cd "$dir" 2>/dev/null || { printf 'launch=no_directory\n'; exit 0; }
                 : > "$log" 2>/dev/null || { printf 'launch=no_log\n'; exit 0; }
@@ -351,7 +372,7 @@ class OpenCodeServer
         // way back to it.
         $this->writeRecord($prepared, $ownership);
 
-        return $this->verify($prepared, $ownership, $password, $logPath, $startedAt);
+        return $this->verify($prepared, $ownership, $password, $logPath, $startedAt, $repositorySecrets);
     }
 
     /**
@@ -374,6 +395,7 @@ class OpenCodeServer
         string $password,
         string $logPath,
         int $startedAt,
+        array $repositorySecrets,
     ): RunningServer {
         $identity = $this->identify($prepared, $ownership);
 
@@ -388,7 +410,7 @@ class OpenCodeServer
         // in the Factory now: the startup probe is an ordinary transport
         // request to "GET /api/info", not a second HTTP implementation living
         // in a shell heredoc beside the first.
-        $connection = ServerConnection::to($ownership, (string) $ownership->version, $password);
+        $connection = ServerConnection::to($ownership, (string) $ownership->version, $password, $repositorySecrets);
 
         $probe = $this->awaitEndpoint($prepared, $ownership, $connection);
         $readyMs = (int) round((hrtime(true) - $startedAt) / 1_000_000);
