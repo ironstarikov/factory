@@ -210,6 +210,26 @@ class DevContainerCommandTest extends TestCase
         $this->manager()->execute($this->prepared, ['php', '-v']);
     }
 
+    public function test_a_silent_failure_with_docker_not_answering_is_an_infrastructure_failure(): void
+    {
+        $this->answers['execute'] = fn () => Process::result(output: '', errorOutput: '', exitCode: 1);
+        $this->answers['docker'] = fn (array $arguments) => ($arguments[1] ?? null) === 'version'
+            ? Process::result(output: '', errorOutput: 'Cannot connect to the Docker daemon.', exitCode: 1)
+            : null;
+
+        $this->expectException(WorkspaceException::class);
+        $this->expectExceptionMessage('Docker daemon is not reachable');
+
+        $this->manager()->execute($this->prepared, ['git', 'diff', '--quiet']);
+    }
+
+    public function test_a_silent_failure_with_docker_answering_is_the_commands_own_result(): void
+    {
+        $this->answers['execute'] = fn () => Process::result(output: '', errorOutput: '', exitCode: 1);
+
+        $this->assertSame(1, $this->manager()->execute($this->prepared, ['git', 'diff', '--quiet'])->exitCode);
+    }
+
     public function test_a_command_that_overruns_its_timeout_is_reported_as_a_timeout(): void
     {
         config()->set('factory.devcontainer.command_timeout', 99);

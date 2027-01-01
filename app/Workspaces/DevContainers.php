@@ -305,6 +305,7 @@ class DevContainers
 
         if (! $result->successful()) {
             $this->refuseUnreachableDocker($result);
+            $this->requireAnsweringDocker($workspace->id);
 
             throw WorkspaceException::invalidConfiguration(
                 'the Dev Container CLI could not interpret it'
@@ -562,6 +563,7 @@ class DevContainers
 
         if (! $result->successful() || ($outcome['outcome'] ?? null) !== 'success') {
             $this->refuseUnreachableDocker($result);
+            $this->requireAnsweringDocker($workspace->id);
 
             throw $this->explainProvisioningFailure($result, $outcome);
         }
@@ -947,6 +949,12 @@ class DevContainers
                 throw WorkspaceException::commandExecutionFailed(
                     'the development environment is no longer available'
                 );
+            }
+
+            // A failure that says nothing at all is what the CLI reports when
+            // Docker is not answering, and what a quiet command reports too.
+            if (trim($result->output().$result->errorOutput()) === '') {
+                $this->requireAnsweringDocker($workspaceId);
             }
         }
 
@@ -1708,6 +1716,26 @@ class DevContainers
                 .'|permission denied while trying to connect to the Docker daemon|dial unix.*docker\.sock/i',
             $output,
         ) === 1) {
+            throw WorkspaceException::dockerDaemonUnavailable();
+        }
+    }
+
+    /**
+     * Ask Docker itself whether it is there, after the Dev Container CLI failed.
+     *
+     * The CLI needs Docker even to read a definition, and when Docker does not
+     * answer it exits without saying so: what it prints is identical to what a
+     * malformed definition produces. Blaming the repository for that sends an
+     * operator to the wrong place, so the one party that knows is asked. It is
+     * only asked once something has already failed.
+     *
+     * @throws WorkspaceException
+     */
+    private function requireAnsweringDocker(string $workspaceId): void
+    {
+        $result = $this->docker($workspaceId, ['docker', 'version', '--format', '{{.Server.Version}}']);
+
+        if (! $result->successful()) {
             throw WorkspaceException::dockerDaemonUnavailable();
         }
     }

@@ -2882,7 +2882,7 @@ Every failure mode is distinguished:
 | Unsupported environment | The container Docker created is outside the contract — it is still running |
 | Dev Container CLI unavailable | `devcontainer` is not on the PATH |
 | Docker unavailable | `docker` is not on the PATH |
-| Docker daemon unavailable | The daemon is not reachable, or this identity may not use its socket |
+| Docker daemon unavailable | The daemon is not reachable, or this identity may not use its socket. The Dev Container CLI does not say so when it fails, so Docker is asked directly before the definition is blamed |
 | Container build failure | The repository's image could not be built |
 | Environment preparation failure | A repository lifecycle hook failed |
 | Provisioning timeout | `FACTORY_DEVCONTAINER_PROVISION_TIMEOUT` was exceeded |

@@ -597,6 +597,34 @@ class DevContainerProvisioningTest extends TestCase
         $this->assertStringContainsString('factory:doctor', $e->getMessage());
     }
 
+    /**
+     * What the real CLI prints with no Docker behind it: its own banner, and
+     * nothing about Docker. A malformed definition prints exactly the same.
+     */
+    #[DataProvider('commandsThatNeedDocker')]
+    public function test_docker_not_answering_is_never_blamed_on_the_definition(string $subcommand): void
+    {
+        $this->fakeDevContainerTooling($this->workspace, [
+            $subcommand => Process::result(output: '', errorOutput: '@devcontainers/cli 0.93.0. Node.js v22.13.1.', exitCode: 1),
+            'docker' => fn (array $arguments) => ($arguments[1] ?? null) === 'version'
+                ? Process::result(output: '', errorOutput: 'Error response from daemon: Bad response from Docker engine', exitCode: 1)
+                : null,
+        ]);
+
+        $e = $this->failure(fake: false);
+
+        $this->assertSame('docker_daemon_unavailable', $e->type);
+        $this->assertSame('environment', $e->phase);
+    }
+
+    public static function commandsThatNeedDocker(): array
+    {
+        return [
+            'reading the definition' => ['read-configuration'],
+            'provisioning from it' => ['up'],
+        ];
+    }
+
     public function test_a_missing_dev_container_cli_is_reported_as_one(): void
     {
         Process::preventStrayProcesses();

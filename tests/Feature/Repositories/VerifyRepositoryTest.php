@@ -378,6 +378,20 @@ class VerifyRepositoryTest extends TestCase
         $this->assertNull($this->repository->fresh()->verified_at);
     }
 
+    public function test_docker_not_answering_is_not_reported_as_the_repositorys_fault(): void
+    {
+        $this->answers['read-configuration'] = Process::result(output: '', errorOutput: '', exitCode: 1);
+        $this->answers['docker'] = fn (array $arguments) => ($arguments[1] ?? null) === 'version'
+            ? Process::result(output: '', errorOutput: 'Cannot connect to the Docker daemon.', exitCode: 1)
+            : null;
+
+        $this->assertSame(1, $this->verify());
+
+        $this->assertStringContainsString('The Docker daemon is not reachable', $this->output);
+        $this->assertStringNotContainsString('Dev Container definition could not be used', $this->output);
+        $this->assertNull($this->repository->fresh()->verified_at);
+    }
+
     public function test_an_environment_that_fails_readiness_is_reported_as_a_readiness_failure(): void
     {
         $this->answers['writable'] = false;
