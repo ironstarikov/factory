@@ -30,6 +30,8 @@ class StrategyExecutionRefused extends RuntimeException
 
     public const WORKSPACE_NOT_FREE = 'workspace_not_free';
 
+    public const INCOMPATIBLE_TIMEOUTS = 'incompatible_timeouts';
+
     private function __construct(public readonly string $reason, string $message)
     {
         parent::__construct($message);
@@ -69,6 +71,13 @@ class StrategyExecutionRefused extends RuntimeException
     {
         return new self(self::INVALID_CONSTRAINTS, sprintf(
             'The configured strategy execution constraints are not usable: %s.', $because,
+        ));
+    }
+
+    public static function incompatibleTimeouts(string $because): self
+    {
+        return new self(self::INCOMPATIBLE_TIMEOUTS, sprintf(
+            'No strategy is executed from the queue under the configured timeouts. %s.', $because,
         ));
     }
 

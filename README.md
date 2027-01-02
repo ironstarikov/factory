@@ -34,7 +34,8 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 structured instrumentation | **Implemented** |
 | OpenCode 2 economic accounting | **Implemented** |
 | OpenCode 2 publishing capabilities | **Implemented** |
-| Strategy execution foundation | **Implemented** — no strategy is, and nothing invokes it automatically |
+| Strategy execution foundation | **Implemented** |
+| Queued strategy execution | **Implemented** — no strategy is, so every request still stops at `prepared` |
 | Engineering strategies (planning, execution, evaluation, completion) | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
@@ -370,7 +371,7 @@ The normal lifecycle is:
 received → qualifying → qualified → preparing → prepared → executing → completed
 ```
 
-The implemented pipeline drives a request as far as `prepared`. The statuses after it are reached only by calling [strategy execution](#strategy-execution) explicitly.
+The queued pipeline drives a request all the way when the Factory has an implementation of its [strategy](#strategy-execution). It has none yet, so every request stops at `prepared`.
 
 Qualification may make only these transitions:
 
@@ -464,9 +465,9 @@ Each job has its own configurable queue name, and Laravel's `->onQueue()` still 
 | --- | --- | --- | --- |
 | `RecordIncomingFactoryRequest` | queued intake | `FACTORY_INTAKE_QUEUE` | `default` |
 | `QualifyFactoryRequest` | qualification | `FACTORY_QUALIFICATION_QUEUE` | `default` |
-| `ExecuteFactoryRequest` | execution and workspace preparation | `FACTORY_EXECUTION_QUEUE` | `execution` |
+| `ExecuteFactoryRequest` | workspace preparation and strategy execution | `FACTORY_EXECUTION_QUEUE` | `execution` |
 
-**Execution has a queue of its own, and that is the default.** A single preparation clones a repository and builds a development container, and can hold a worker for the better part of an hour; intake and qualification are seconds of work, and must not queue behind one.
+**Execution has a queue of its own, and that is the default.** One job clones a repository, builds a development container and runs a strategy in it, and can hold a worker for hours; intake and qualification are seconds of work, and must not queue behind one.
 
 So **two workers are required**, not one:
 
@@ -474,17 +475,24 @@ So **two workers are required**, not one:
 # Intake and qualification.
 php artisan queue:work --queue=default
 
-# Workspace preparation. Separate process, separate supervisor entry.
+# Workspace preparation and strategies. Separate process, separate supervisor entry.
 php artisan queue:work --queue=execution
 ```
 
-A single worker over both queues also works, and is what the test suite does, but it serialises a preparation in front of every waiting qualification:
+A single worker over both queues also works, and is what the test suite does, but it serialises an execution in front of every waiting qualification:
 
 ```sh
 php artisan queue:work --queue=default,execution
 ```
 
-Run more than one execution worker when several requests should prepare concurrently. Nothing in the Factory limits that; the host's disk, memory and Docker daemon do, and each preparation is an independent workspace, an independent checkout and an independent Compose project, so they do not collide.
+An execution worker has requirements of its own:
+
+- **PHP's `pcntl` extension.** Without it a worker enforces no timeout, and no strategy is executed.
+- **No `--timeout` to choose.** A job carries its own, fixed when it was dispatched, and that overrides the worker's.
+- **A supervisor that waits longer than the job timeout before killing it**: Supervisor's `stopwaitsecs`, systemd's `TimeoutStopSec`. `SIGTERM` lets a worker finish its job; the `SIGKILL` that follows leaves [interrupted work](#interrupted-strategy-execution).
+- **A restart after every deployment or configuration change** (`php artisan queue:restart`), which also waits for the current job.
+
+Run more than one execution worker when several requests should be worked on concurrently. Nothing in the Factory limits that; the host's disk, memory and Docker daemon do, and each preparation is an independent workspace, an independent checkout and an independent Compose project, so they do not collide.
 
 A queue with no worker is the quiet failure mode here: the handover is committed and nothing consumes it. Requests sit in `received` or `qualified` indefinitely, which is visible in the `jobs` table and over the status endpoint, and no recovery process will pick them up. **Forgetting the execution worker is now the likeliest form of that**, because its queue is not the connection's default.
 
@@ -950,31 +958,53 @@ Five values form one chain, and the order between them is what keeps a single re
 | --- | --- | --- |
 | AI provider timeout | `60` | `FACTORY_QUALIFICATION_TIMEOUT` |
 | Qualification job timeout (per attempt) | `120` | `FACTORY_QUALIFICATION_JOB_TIMEOUT` |
-| Execution job timeout (per attempt) | `5400` | `FACTORY_EXECUTION_JOB_TIMEOUT` |
-| Queue retry-after | `5700` | `DB_QUEUE_RETRY_AFTER` |
-| Qualification claim lease | `7200` | `FACTORY_QUALIFICATION_LEASE` |
+| Execution job timeout (per attempt) | `19800` | `FACTORY_EXECUTION_JOB_TIMEOUT` |
+| Queue retry-after | `20400` | `DB_QUEUE_RETRY_AFTER` |
+| Qualification claim lease | `21600` | `FACTORY_QUALIFICATION_LEASE` |
 
 ```
 provider timeout < qualification job < execution job < queue retry-after < claim lease
-       60                 120              5400             5700             7200
+       60                 120             19800            20400            21600
 ```
 
 Each inequality earns its place:
 
 - **Provider timeout < qualification job timeout.** A provider slower than its own timeout must surface as a provider error the attempt can retry, not as a worker killed mid-flight.
 - **Qualification job timeout < execution job timeout.** Execution is the longest-running thing the Factory queues, by two orders of magnitude.
-- **Execution job timeout < queue retry-after.** A leasing backend redelivers a reserved job once `retry_after` elapses, whether or not the worker holding it is still running. For qualification a duplicate delivery is merely a wasted provider call; for execution it would be a second worker starting on work with live external side effects. The claim guard means it still does no damage — it finds the request `preparing` and stops — but the ordering is what stops it happening at all.
+- **Execution job timeout < queue retry-after.** A leasing backend redelivers a reserved job once `retry_after` elapses, whether or not the worker holding it is still running. For qualification a duplicate delivery is merely a wasted provider call; for execution it would be a second worker starting on work with live external side effects. The claim guard means it still does no damage — it finds the request claimed and stops — but the ordering is what stops it happening at all.
 - **Queue retry-after < claim lease.** The lease exists only for a *qualification* whose worker never came back. It must outlive every attempt plus its backoff, or a live attempt could have its claim taken from under it. (Execution has no lease; see [Interrupted preparation](#interrupted-preparation).)
 
-**The execution job timeout must contain the whole of preparation.** It bounds source acquisition, configuration interpretation, provisioning and readiness verification *together*, so it must exceed their sum — a single subprocess timeout is not the preparation time budget. With the defaults that is `FACTORY_GIT_TIMEOUT` (600) plus `FACTORY_DEVCONTAINER_PROVISION_TIMEOUT` (1800), comfortably inside 5400.
+**The execution job timeout must contain the whole attempt**: preparation and then the strategy, one after the other.
 
-Treat it as an operational ceiling, not a promise: a repository whose own image build and preparation hooks legitimately take longer than ninety minutes is a repository an operator must raise the limit for, deliberately, and raise the retry-after with it.
+| Part | Default | From |
+| --- | --- | --- |
+| Preparation | `2400` | `FACTORY_GIT_TIMEOUT` (600) + `FACTORY_DEVCONTAINER_PROVISION_TIMEOUT` (1800) |
+| The strategy | `14400` | Its effective `maximum_duration`, overrides included |
+| Overrun | `1878` | Downloading (900) and installing (600) the runtime, then interruption (60), its cleanup (120), evidence (60), shutdown (15), publishing checks (120) and the event drain (3) |
+| Margin | `600` | `FACTORY_EXECUTION_MARGIN`, for what is too short to be listed |
+| **Least job timeout** | **`19278`** | |
+
+They limit different things, and only one of them stops anything by force:
+
+| Limit | What happens when it is reached |
+| --- | --- |
+| Strategy duration | Nothing further may begin. Running PHP is not stopped. |
+| Engineering deadline (`FACTORY_OPENCODE_EXECUTION_DEADLINE`, 3600) | One invocation is interrupted and its server stopped. Shortened to what is left of the strategy's time. |
+| Preparation and cleanup ceilings | That one command is abandoned. |
+| Job timeout | The worker kills itself. No cleanup runs, and work in the container may continue. |
+| Queue retry-after | The message is given to another worker, which fails it. |
+
+`App\Execution\ExecutionTimeouts` does the sum, for a running strategy, the job and the Doctor alike. **A job whose strategy does not fit is refused before it claims anything**: the request stays `qualified`, nothing is prepared, and the failed job says which value to raise. The job is judged by the timeout it was dispatched with and the connection that delivered it. After correcting the configuration, restart the workers and dispatch a new job; `queue:retry` would bring the old timeout back.
+
+The sum is an allowance and not a guarantee. Several commands run under the same ceiling, so an attempt can reach its job timeout without any of them having reached its own.
+
+**Upgrading:** an existing `.env` that sets `FACTORY_EXECUTION_JOB_TIMEOUT`, `DB_QUEUE_RETRY_AFTER` or `FACTORY_QUALIFICATION_LEASE` keeps its old values. There are no new migrations; strategy execution needs the ones dated `2027_01_02`.
 
 `php artisan factory:doctor` asserts both chains, from configuration alone — it provisions no workspace, consumes no queue job and touches neither Docker nor GitHub to do it. `tests/Feature/Configuration/TimeoutConfigurationTest.php` asserts the defaults.
 
-**The retry-after belongs to the connection, not to one queue.** Raising it for execution raises it for intake and qualification too, and that is the trade on a shared connection: a short-lived qualification job whose worker is killed mid-attempt is not redelivered for ninety-five minutes rather than within a few minutes. Nothing is lost — the job stays reserved in the table — only the time before it is picked up again. An installation that cannot accept that defines a second queue connection against the same database with its own `retry_after` and points `FACTORY_EXECUTION_QUEUE`'s worker at it; that is an operator's decision and deliberately not a default.
+**The retry-after belongs to the connection, not to one queue.** Raising it for execution raises it for intake and qualification too, and that is the trade on a shared connection: a short-lived qualification job whose worker is killed mid-attempt is not redelivered for five hours and forty minutes rather than within a few minutes. Nothing is lost — the job stays reserved in the table — only the time before it is picked up again. An installation that cannot accept that defines a second queue connection against the same database with its own `retry_after` and points `FACTORY_EXECUTION_QUEUE`'s worker at it; that is an operator's decision and deliberately not a default.
 
-**Alternative queue backends.** The ordering is a property of whichever backend is actually in use, not of the database driver. `redis` and `beanstalkd` carry their own `retry_after` (`REDIS_QUEUE_RETRY_AFTER`, `BEANSTALKD_QUEUE_RETRY_AFTER`), defaulted to `5700` for the same reason. SQS has no `retry_after` at all: its equivalent is the queue's **visibility timeout**, configured on the queue in AWS rather than in this application, and it is bound by the same rule — it must exceed the longest job timeout. `sync` runs inline and never redelivers, so the ordering does not apply. (The internal handovers require the `database` driver regardless; see [The internal queue requirement](#the-internal-queue-requirement).)
+**Alternative queue backends.** The ordering is a property of whichever backend is actually in use, not of the database driver. `redis` and `beanstalkd` carry their own `retry_after` (`REDIS_QUEUE_RETRY_AFTER`, `BEANSTALKD_QUEUE_RETRY_AFTER`), defaulted to `20400` for the same reason. SQS has no `retry_after` at all, and no strategy is executed from a connection without one: its equivalent is the queue's **visibility timeout**, configured on the queue in AWS rather than in this application, and it is bound by the same rule — it must exceed the longest job timeout. `sync` runs inline and never redelivers, so the ordering does not apply. (The internal handovers require the `database` driver regardless; see [The internal queue requirement](#the-internal-queue-requirement).)
 
 #### Manual recovery
 
@@ -1087,6 +1117,30 @@ ExecuteFactoryRequest::dispatch($id);
 
 Clearing `workspace_id` and `execution_received_at` is what makes the request claimable again; leaving the workspace behind while clearing them is what orphans it, which is why the release comes first. A `failed` preparation is reset the same way, with `where('status', 'failed')->whereNull('strategy_execution_id')`: a strategy can also end `failed`, and a request whose strategy has run must not be handed back.
 
+#### Interrupted strategy execution
+
+A request left `executing` with no worker on it is the same situation one step later, and costs more to misjudge: engineering work may still be running in its container, with its credentials. It happens when the worker was killed, when the job reached its timeout, and when the result could not be written.
+
+The request keeps its workspace, its invocation records, its holds and its diagnostics. Redelivery fails the message and changes nothing, because nobody can tell from a message whether the process that first had it is alive. So a `MaxAttemptsExceededException` in `failed_jobs` beside an `executing` request means "delivered again", and **not** that the work has stopped.
+
+1. Find them, and the process: `engineering_invocations` names the host and process of each.
+
+   ```php
+   FactoryRequest::where('status', 'executing')->get(['id', 'workspace_id', 'strategy_started_at']);
+   ```
+
+2. Establish that no worker is still on it.
+3. Read its invocations with `php artisan factory:opencode:invocations <request>`. If the result could not be written, the application log has it.
+4. Record the truth, which releases nothing by itself:
+
+   ```php
+   FactoryRequest::whereKey($id)->where('status', 'executing')->update(['status' => 'interrupted']);
+   ```
+
+5. Then the usual procedures: abandon an unresolved invocation, resolve a hold, stop a server, release the environment.
+
+A request is executed once. To have the work done again, submit it again.
+
 ##### The smallest safe reset
 
 Recovering a `failed` request means putting it back to `received` and clearing the claim, then dispatching qualification again. The original submission is immutable and is never touched; only the qualification columns move:
@@ -1131,17 +1185,18 @@ Qualification:
 | `FACTORY_QUALIFICATION_TIMEOUT` | `60` | Seconds to wait for the provider. |
 | `FACTORY_QUALIFICATION_JOB_TIMEOUT` | `120` | Per-attempt limit for the whole job. |
 | `FACTORY_QUALIFICATION_TRIES` | `3` | Bounded retries for technical failures. |
-| `FACTORY_QUALIFICATION_LEASE` | `7200` | Seconds before an abandoned qualification claim may be reclaimed. |
-| `DB_QUEUE_RETRY_AFTER` | `5700` | Seconds before the database queue redelivers a reserved job. |
+| `FACTORY_QUALIFICATION_LEASE` | `21600` | Seconds before an abandoned qualification claim may be reclaimed. |
+| `DB_QUEUE_RETRY_AFTER` | `20400` | Seconds before the database queue redelivers a reserved job. |
 
 Execution and workspace preparation:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `FACTORY_EXECUTION_QUEUE` | `execution` | Queue execution is dispatched onto. Needs its own worker. |
-| `FACTORY_EXECUTION_JOB_TIMEOUT` | `5400` | Per-attempt limit for the whole of workspace preparation. |
+| `FACTORY_EXECUTION_JOB_TIMEOUT` | `19800` | Per-attempt limit for preparation and the strategy together. See [Timeouts](#timeouts). |
+| `FACTORY_EXECUTION_MARGIN` | `600` | Seconds the job must have beyond the steps that are counted. |
 
-Execution gets **one attempt**, and that is not configurable. Preparation clones repositories and builds containers, so an automatic second attempt would do both again; see [Single-attempt execution](#single-attempt-execution). It reuses the existing workspace settings — `FACTORY_WORKSPACE_ROOT`, `FACTORY_GIT_TIMEOUT` and the three `FACTORY_DEVCONTAINER_*` timeouts — unchanged, and introduces no workspace configuration of its own.
+Execution gets **one attempt**, and that is not configurable. Preparation clones repositories and builds containers and a strategy may pay for engineering work, so an automatic second attempt would do it all again; see [Single-attempt execution](#single-attempt-execution). It reuses the existing workspace settings — `FACTORY_WORKSPACE_ROOT`, `FACTORY_GIT_TIMEOUT` and the three `FACTORY_DEVCONTAINER_*` timeouts — unchanged, and introduces no workspace configuration of its own.
 
 Queue backend:
 
@@ -1185,9 +1240,9 @@ Without that flag these tests skip themselves. There is no benchmarking framewor
 
 ### Execution and workspace preparation
 
-`App\Jobs\ExecuteFactoryRequest` is where qualified work arrives and acquires somewhere to work. It claims the request, checks out its registered repository at the effective reference the request was admitted against, provisions the development environment that checkout declares, and records the result. Then it stops.
+`App\Jobs\ExecuteFactoryRequest` is where qualified work arrives and acquires somewhere to work. It claims the request, checks out its registered repository at the effective reference the request was admitted against, provisions the development environment that checkout declares, and records the result. Then, in the same job, it hands the request to [strategy execution](#strategy-execution).
 
-**It runs no strategy.** It calls no AI, writes no source, runs no development command, publishes no branch, opens no pull request and creates no further work. The milestone ends at a prepared environment.
+**A strategy the Factory has not implemented leaves the request `prepared`.** That is every strategy today. The reason is logged (`strategy_not_implemented`), the job succeeds, and nothing is executed later by itself: a request prepared before an implementation existed is not picked up when one does.
 
 It takes nothing but a request ID, and is independently dispatchable and testable:
 
@@ -1195,18 +1250,19 @@ It takes nothing but a request ID, and is independently dispatchable and testabl
 ExecuteFactoryRequest::dispatch($factoryRequest->id);
 ```
 
-**Nothing comes from the message.** A strategy identifier, a repository credential, a Git reference or natural-language instructions arriving through the queue payload would be a second, unvalidated route into execution; only what qualification committed to the database is authoritative. The one thing the message carries besides the request ID is the workspace identifier this delivery would reserve, which the job generates for itself — an internal token, not work information, fixed at construction so that a redelivery and the failure callback agree on it.
+**Nothing comes from the message.** A strategy identifier, a repository credential, a Git reference or natural-language instructions arriving through the queue payload would be a second, unvalidated route into execution; only what qualification committed to the database is authoritative. Besides the request ID the message carries the identifier of the workspace this delivery would reserve and that of the strategy execution it would begin. The job generates both for itself — internal tokens, not work information, fixed at construction. **They are not proof of ownership**, because a redelivery carries them too.
 
 #### What it does, in order
 
 The order is the design. Everything cheap and reversible happens before anything expensive and external.
 
-1. **Eligibility.** The request exists, is `qualified`, carries a supported strategy, and carries a decision that is an acceptance. A delivery failing any of these is logged and acknowledged — redelivery cannot make them true.
+1. **Eligibility.** The request exists, is `qualified`, carries a supported strategy, and carries a decision that is an acceptance. A delivery failing any of these is logged and acknowledged — redelivery cannot make them true. If the strategy can be executed, its limits and the [timeouts](#timeouts) have to allow it, or the job fails here.
 2. **Claim**, atomically. One conditional `UPDATE` moves the request to `preparing`, records `execution_received_at` and reserves a `workspace_id`. Nothing external has happened yet; not even a directory exists.
 3. **Preflight the repository**, from persisted registry facts alone: the association exists, the registration is enabled, it has a recorded successful verification, it has a stored credential, and the persisted effective reference is syntactically valid. No GitHub call, no clone, no credential decryption, no AI.
 4. **Record the workspace location** — derived from the identifier and the configured root — *before* the workspace exists.
 5. **Acquire the source** through the existing Workspace Manager, under the reserved identifier and at the persisted reference, then **record the exact commit** before anything is provisioned from it.
 6. **Provision the environment** through the existing Workspace Manager, then **record it** and transition `preparing → prepared`.
+7. **Execute the strategy**, if there is an implementation. Only the delivery that did all of the above gets here.
 
 Steps 5 and 6 are the Workspace Manager's existing operations, unchanged: authenticated clone, repository identity confirmation, exact reference resolution, independent working copy, `factory/{workspace-id}` working branch, checkout verification, the Development Environment Contract, `devcontainer up`, container confirmation and readiness verification. Nothing is duplicated here, and **every accepted request gets the identical process** — there are no strategy-dependent workspace profiles.
 
@@ -1216,7 +1272,7 @@ The reserved `workspace_id` is the ownership token. Every write after the claim 
 
 - only the attempt that claimed the request can record its location, its commit, its environment or its failure;
 - a stale delivery cannot overwrite a prepared request, and cannot reach a request it does not own at all;
-- a failure callback belonging to an exhausted duplicate finds the guard unsatisfied and writes nothing.
+- a failure callback writes only from inside the process that made the claim. One for a redelivered message writes nothing, even though it carries the same token and the request may still be `preparing`.
 
 No database transaction is held open across a clone or a container build. The claim is one statement; each later write is one statement.
 
@@ -1233,13 +1289,27 @@ The claim requires the request to be `qualified`, to have **no execution receipt
 
 `$tries = 1`. Workspace preparation is expensive and has external side effects, so **nothing is retried automatically** — not a failed clone, not a failed build, not a failed readiness check. A failure records a guarded `execution_failure`, moves the request to `failed`, and reports the job to Laravel's ordinary failed-job handling, where `php artisan queue:failed` finds it.
 
-`FACTORY_EXECUTION_JOB_TIMEOUT` bounds the whole attempt. When Laravel invokes the failure callback after a timeout, the failure is recorded only if ownership can still be established — so a timeout on one request can never invalidate another's live preparation.
+`FACTORY_EXECUTION_JOB_TIMEOUT` bounds the whole attempt. What the job ends as, and what the request does:
+
+| | Request | Job |
+| --- | --- | --- |
+| Timeouts or limits do not allow the strategy | stays `qualified` | failed |
+| Preparation failed, or timed out | `failed` | failed |
+| Strategy not implemented | `prepared` | succeeded |
+| Strategy refused after preparation (repository disabled, workspace not free) | `prepared` | failed |
+| Objective satisfied, or not satisfied, or a limit reached | `completed`, `unsuccessful` | succeeded |
+| Strategy failed operationally, or its work is unaccounted for | `failed`, `interrupted` | failed |
+| Result could not be written | `executing`, or whatever moved it | failed |
+| Job timeout during the strategy | `executing` | failed |
+| Worker killed | `preparing` or `executing` | failed once the message is redelivered |
+
+A failed job is there to be seen and not to be retried. `queue:retry` executes nothing for a request that was claimed.
 
 There is no automatic recovery of any kind: no scheduled recovery, no abandoned-workspace scanner, no automatic redispatch, no expiring execution claim, no automatic environment rebuild, no automatic re-ingestion and no mechanical recovery command. See [Manual recovery](#manual-recovery) and [Interrupted preparation](#interrupted-preparation).
 
 #### Workspace lifecycle
 
-**A successfully prepared environment is left running.** It is not released after preparation: the next milestone consumes it through an execution strategy, and releasing it would mean rebuilding it. It stays until something explicitly releases it.
+**A successfully prepared environment is left running.** It is not released after preparation: the strategy works in it, and what it leaves there is evidence. It stays until something explicitly releases it.
 
 A failed or interrupted preparation is preserved too. Nothing deletes a source checkout, a local branch, a container, a volume or a diagnostics file on failure — that is the evidence. There is no retention policy, no expiry and no scheduled cleanup.
 
@@ -1285,7 +1355,7 @@ Administrative disabling is a gate on *beginning* work, not a kill switch: a rep
 
 ## Strategy execution
 
-The foundation an engineering strategy runs on. **No strategy is implemented yet, and nothing in the queued pipeline calls this**: `ExecuteFactoryRequest` still stops at `prepared`.
+The foundation an engineering strategy runs on. `ExecuteFactoryRequest` calls it for the request it has just prepared. **No strategy is implemented yet**, so today it is never called.
 
 ```php
 $result = app(StrategyExecutor::class)->execute($request);                 // App\Execution
@@ -1340,23 +1410,11 @@ Qualification and preparation are unchanged: a request is still accepted and pre
 5. **Whether its work is accounted for**, read from what was recorded rather than from what the strategy says.
 6. **The result**: one conditional `UPDATE` requiring that execution identifier and `executing`. A stale attempt cannot reach another's result, and a terminal outcome is never replaced.
 
-Steps 1 to 3 raise `StrategyExecutionRefused` when they refuse, and change nothing. An exception escaping from the strategy is reported to the application log in full and recorded as `failed` with only its type. If the request moved while the strategy ran, `StrategyResultNotRecorded` carries the result and nothing is overwritten.
+Steps 1 to 3 raise `StrategyExecutionRefused` when they refuse, and change nothing. An exception escaping from the strategy is reported to the application log in full and recorded as `failed` with only its type. If the request moved while the strategy ran, or the write failed, `StrategyResultNotRecorded` carries the result, the log keeps it and nothing is overwritten.
 
 Call it outside a database transaction; an uncommitted claim protects nothing.
 
-**A process killed while the strategy runs leaves the request `executing`**, with a start time and no result. Nothing expires, reclaims or retries it, because nobody knows what the engineering work did. Find them, and read their invocations before deciding anything:
-
-```php
-FactoryRequest::where('status', 'executing')->get(['id', 'workspace_id', 'strategy_started_at']);
-```
-
-The workspace stays owned until somebody decides. Establish that the process is gone, then record the truth, which releases nothing by itself:
-
-```php
-FactoryRequest::whereKey($id)->where('status', 'executing')->update(['status' => 'interrupted']);
-```
-
-After that the usual procedures apply: abandon an unresolved invocation, resolve a hold, stop a server, release the environment.
+**A process killed while the strategy runs leaves the request `executing`**, with a start time and no result. Nothing expires, reclaims or retries it, because nobody knows what the engineering work did, and the workspace stays owned. See [Interrupted strategy execution](#interrupted-strategy-execution).
 
 The workspace, its branch and every invocation record are left alone whatever the outcome.
 
@@ -1413,12 +1471,11 @@ When the strategy ends, however it ends, the execution is recorded `interrupted`
 
 Nothing is cleared, retried or recovered. Every invocation the execution made is in its result, whether or not the strategy named it.
 
-### Before this is connected to the queue
+### What a strategy is not given
 
-- A queue job needs a hard timeout above `maximum_duration` plus the closing reserve, and `DB_QUEUE_RETRY_AFTER` above that. The execution job's 5400 seconds are below the default duration, and a killed job leaves a request `executing`.
-- It should pass its own execution identifier, and treat `StrategyExecutionRefused` on a redelivery as "already dealt with".
-- `authorised_providers` is checked by the invoke command and not by `EngineeringOperation`, so a strategy is not held to it.
-- Disabling a repository refuses an execution that has not begun and does not stop one that has.
+- **Permission to spend.** Every provider an invocation could use has to be [authorised](#authorising-a-real-provider) or simulated, or the invocation is refused.
+- **Permission to publish.** That is given to one invocation at a time, and neither the queue nor the choice of strategy gives it.
+- **An earlier end.** Disabling a repository refuses an execution that has not begun and does not stop one that has.
 
 ### Strategy result
 
@@ -1655,7 +1712,14 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Hold an execution to an administrator's limits on time, invocations and estimated cost, give it sole use of its workspace, and record it as interrupted when its engineering work is not accounted for.
 - Verify it with test-only strategies, without AI, Docker or a network.
 
-**Not implemented:** every engineering strategy, and the queued pipeline that would execute one. A qualified request acquires a complete development environment and stops there; nothing reads the source, writes a file, runs a development command, publishes a branch or opens a pull request on a request's behalf.
+**Done — queued strategy execution:**
+
+- Execute the strategy in the job that prepared its workspace, once, under timeouts that are checked before anything is claimed.
+- Tell a strategy's outcome from a failed job, and leave interrupted work to an operator.
+- Hold every engineering invocation to the providers the administrator authorised, subagents and default models included.
+- Verify it with test-only strategies and with real worker processes that are killed, timed out and made to compete; no AI, Docker or network.
+
+**Not implemented:** every engineering strategy. A qualified request acquires a complete development environment and stops there; nothing reads the source, writes a file, runs a development command, publishes a branch or opens a pull request on a request's behalf.
 
 ## What we are not building yet
 
@@ -6726,8 +6790,9 @@ account for. It accepts simulated providers only.
 
 ### Authorising a real provider
 
-`factory:opencode:invoke` accepts a simulated provider as it is, and a real one
-only when the administrator has named it:
+An engineering invocation, a strategy's or `factory:opencode:invoke`'s, accepts a
+simulated provider as it is, and a real one only when the administrator has
+named it:
 
 ```dotenv
 FACTORY_OPENCODE_AUTHORISED_PROVIDERS=deepseek
@@ -6740,8 +6805,31 @@ supply it.
 
 | Setting | States | Read by |
 | --- | --- | --- |
-| `FACTORY_OPENCODE_AUTHORISED_PROVIDERS` | This real provider may be used | `invoke` |
-| `FACTORY_OPENCODE_SIMULATED_PROVIDERS` | This provider is not real, and costs nothing | `invoke`, `prompt` |
+| `FACTORY_OPENCODE_AUTHORISED_PROVIDERS` | This real provider may be used | every recorded invocation |
+| `FACTORY_OPENCODE_SIMULATED_PROVIDERS` | This provider is not real, and costs nothing | every recorded invocation, and `prompt` |
+
+**It is asked about every provider the invocation could use**, not only the one its
+agent runs on. One that is neither simulated nor authorised refuses the whole
+invocation (`engineering_provider_not_authorised`), before a credential is read or
+a record exists, and again just before the instruction is submitted. The set is:
+
+- the selected model's provider, and the agent's own;
+- those of the default model and the small model, which writes titles;
+- those of every subagent, whether or not it is ever delegated to;
+- any other provider the policies allow, unless its key is withheld. An invocation
+  is given only the keys of the providers above, so a provider with a key of its
+  own that none of them uses cannot authenticate and does not count. One with no
+  key, or a shared one, does.
+
+`factory:doctor` says what each primary agent could spend with. What this does not
+establish:
+
+- A provider is a name. Authorising a gateway authorises whatever it routes to.
+- It governs what OpenCode is asked to do. A command an agent runs in the container
+  has the delivered keys in its environment and is not stopped from using them, or
+  from using a credential the repository brings along.
+- Starting a server by hand delivers keys and is not held to this, because nothing
+  is submitted.
 
 Authorisation adds to the other restrictions and lifts none: the approved
 document still decides the models, variants and policies, and a missing key still
@@ -7534,7 +7622,8 @@ GitHub.
 ## Before live OpenCode acceptance
 
 Reviewed on 2027-01-01, on the development host, before the live run. The first
-three were resolved that day; the timeouts are unchanged. What the run showed is in
+three were resolved that day, and the timeouts when strategies were connected to
+the queue. What the run showed is in
 [`docs/research/opencode-live-acceptance.md`](docs/research/opencode-live-acceptance.md).
 
 | Concern | Found | Needed |
@@ -7542,18 +7631,7 @@ three were resolved that day; the timeouts are unchanged. What the run showed is
 | Database migrations | Four pending on the development database: `2027_01_01_000001` to `000004`, all adding to `engineering_invocations` | Back it up, then `php artisan migrate`. Until then an invocation cannot be recorded |
 | Docker storage | 1.5 GB free of 58.4 GB inside Docker's VM (97% used). One installed runtime is 264 MB before any image | Free space or enlarge the disk. Choose what to remove by hand: the unused images and volumes include other projects' |
 | Composer advisories | Six, in `egulias/email-validator` (2 high), `league/commonmark`, `nesbot/carbon` (2) and `nette/utils` | Authorise an update. Fixed versions fit the current constraints: 4.0.7, 2.13.2, 3.17.0 and 4.1.7 |
-| Timeouts | In order for what runs on a queue today. Not for an engineering invocation inside the execution job | See below |
-
-**An engineering invocation does not fit in the execution job.** The job's 5400
-seconds cover source acquisition (600) and provisioning (1800). An execution
-deadline of 3600 takes that to 6000, before installation (600), startup (60),
-readiness (60), interruption (60) and its cleanup (120), evidence recovery (60) and
-publishing checks (120 each). Nothing is wrong today, because invocations are run
-by an administrative command and not by a queue. Whatever first puts one on a
-queue has to give it a job timeout above that sum, a `retry_after` above the job
-timeout and, on the same connection, a `FACTORY_QUALIFICATION_LEASE` above that. A
-job killed at its timeout would leave the server running with its credentials, and
-no search for what was left. `factory:doctor` does not check this.
+| Timeouts | In order for what ran on a queue that day. Not for an engineering invocation inside the execution job | Since resolved; see [Timeouts](#timeouts) |
 
 ## Developing the Factory itself
 

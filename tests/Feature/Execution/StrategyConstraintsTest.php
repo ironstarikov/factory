@@ -713,7 +713,8 @@ class StrategyConstraintsTest extends TestCase
             'qualification_result' => ['accepted' => true, 'strategy' => QualificationStrategy::FixBug->value, 'reason' => 'One objective.'],
         ]);
 
-        app()->call([new ExecuteFactoryRequest($request->id), 'handle']);
+        // Prepared and no more: what executes it is the test's own call.
+        app()->call([new ExecuteFactoryRequest($request->id), 'handle'], ['strategies' => new StrategyResolver(app(), [])]);
 
         return $request->refresh();
     }

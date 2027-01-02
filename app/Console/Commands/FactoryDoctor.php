@@ -3,12 +3,15 @@
 namespace App\Console\Commands;
 
 use App\Enums\QualificationStrategy;
+use App\Execution\ExecutionTimeouts;
 use App\Execution\StrategyConstraints;
 use App\Execution\StrategyExecutionRefused;
 use App\OpenCode\DistributionTarget;
+use App\OpenCode\EngineeringInvocation;
 use App\OpenCode\OpenCodeConfiguration;
 use App\OpenCode\OpenCodeException;
 use App\OpenCode\OpenCodeRelease;
+use App\OpenCode\ProviderAuthorisation;
 use App\Queue\InternalQueue;
 use App\Queue\UnsupportedInternalQueueException;
 use Illuminate\Console\Command;
@@ -436,6 +439,7 @@ class FactoryDoctor extends Command
         $this->checkQualificationTimeouts();
         $this->checkExecutionTimeouts();
         $this->checkStrategyConstraints();
+        $this->reportProviderAuthorisation();
         $this->checkAiProvider();
     }
 
@@ -511,56 +515,39 @@ class FactoryDoctor extends Command
     /**
      * The execution job's own place in that chain.
      *
-     * Two inequalities, and both are about something expensive going wrong
-     * silently. A job timeout that does not comfortably exceed the subprocess
-     * timeouts it contains kills a preparation partway through a container
-     * build; a retry-after below the job timeout hands a preparation that is
-     * still running to a second worker, which is a duplicate clone and a
-     * duplicate build.
+     * The job contains workspace preparation and then the strategy, so its
+     * timeout has to cover both, and the queue has to wait longer than that. A
+     * job killed partway leaves containers and engineering work behind; one
+     * redelivered while it is running is work nobody can account for.
      *
-     * Configuration only: nothing here provisions a workspace, consumes a queue
-     * job, or so much as looks at Docker. An incompatible configuration should
-     * be a failed check, not something discovered an hour into a build.
+     * The figures are {@see ExecutionTimeouts}'s, which is also what refuses to
+     * execute a strategy they do not fit. Here they are those of whichever
+     * strategy may take the longest, implemented or not. Nothing is provisioned
+     * and no queue job is consumed to find out.
      */
     private function checkExecutionTimeouts(): void
     {
-        $job = (int) config('factory.execution.job_timeout');
-        $git = (int) config('factory.git.timeout');
-        $provision = (int) config('factory.devcontainer.provision_timeout');
-        $retryAfter = (int) config('queue.connections.'.config('queue.default').'.retry_after');
-
-        // Source acquisition and provisioning are sequential, so the budget the
-        // job has to cover is at least their sum — not the larger of the two.
-        $subprocesses = $git + $provision;
-
-        if ($job <= $subprocesses) {
-            $this->reportFail('Execution timeouts', sprintf(
-                'The execution job timeout of %ds does not cover the operations it contains: source acquisition (%ds) '
-                    .'and environment provisioning (%ds) run one after the other, so it must exceed their sum of %ds. '
-                    .'Raise FACTORY_EXECUTION_JOB_TIMEOUT.',
-                $job,
-                $git,
-                $provision,
-                $subprocesses,
-            ));
+        try {
+            $timeouts = ExecutionTimeouts::longest();
+        } catch (StrategyExecutionRefused) {
+            $this->reportNote('Execution timeouts', 'not checked, because the strategy constraints are not usable');
 
             return;
         }
 
-        if ($job >= $retryAfter) {
-            $this->reportFail('Execution timeouts', sprintf(
-                'The queue redelivers a reserved job after %ds, which is not longer than the %ds an execution attempt '
-                    .'may run. A preparation still in progress would be handed to a second worker. Raise the '
-                    .'retry-after of the [%s] queue connection above the execution job timeout.',
-                $retryAfter,
-                $job,
-                (string) config('queue.default'),
-            ));
+        $problem = $timeouts->problem();
+
+        if ($problem !== null) {
+            $this->reportFail('Execution timeouts', $problem.'.');
 
             return;
         }
 
-        $this->reportPass('Execution timeouts', sprintf('%d + %d < %d < %d', $git, $provision, $job, $retryAfter));
+        $this->reportPass('Execution timeouts', sprintf(
+            'preparation %d + strategy %d + overrun %d + margin %d = %d <= job %d < retry-after %d',
+            $timeouts->preparation, $timeouts->strategy, $timeouts->overrun, $timeouts->margin, $timeouts->required(),
+            $timeouts->job, $timeouts->retryAfter,
+        ));
     }
 
     /**
@@ -571,9 +558,15 @@ class FactoryDoctor extends Command
      */
     private function checkStrategyConstraints(): void
     {
+        $tooShort = [];
+
         try {
             foreach (QualificationStrategy::cases() as $strategy) {
-                StrategyConstraints::for($strategy->value);
+                $allowance = StrategyConstraints::for($strategy->value)->maximumDuration;
+
+                if ($allowance * 1000 < ExecutionTimeouts::invocationMs(publish: false)) {
+                    $tooShort[] = $strategy->value;
+                }
             }
         } catch (StrategyExecutionRefused $refusal) {
             $this->reportFail('Strategy constraints', $refusal->getMessage());
@@ -582,6 +575,37 @@ class FactoryDoctor extends Command
         }
 
         $this->reportPass('Strategy constraints', sprintf('usable for all %d strategies', count(QualificationStrategy::cases())));
+
+        // Legitimate for a strategy that involves no agent, so not a failure.
+        if ($tooShort !== []) {
+            $this->reportNote('Strategies with too little time for any engineering invocation', implode(', ', $tooShort));
+        }
+    }
+
+    /**
+     * Which agents could be invoked, by what the administrator lets be paid.
+     *
+     * Informational: a host that authorises no real provider is an ordinary one.
+     */
+    private function reportProviderAuthorisation(): void
+    {
+        try {
+            $agents = app(OpenCodeConfiguration::class)->approved()->agentIdsInMode('primary');
+        } catch (OpenCodeException) {
+            // Already a failed check of its own.
+            return;
+        }
+
+        foreach ($agents as $agent) {
+            try {
+                $real = app(ProviderAuthorisation::class)->require(app(EngineeringInvocation::class)->authorise($agent));
+                $standing = $real === [] ? 'simulated providers only' : 'may spend with '.implode(', ', $real);
+            } catch (OpenCodeException $e) {
+                $standing = 'refused ('.$e->type.')';
+            }
+
+            $this->reportNote(sprintf('Engineering agent [%s]', $agent), $standing);
+        }
     }
 
     private function checkAiProvider(): void

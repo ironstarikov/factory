@@ -557,10 +557,11 @@ return [
             | work, which may cost money.
             |
             | None by default: having a provider in the approved document, and
-            | a key for it, is not permission to spend. Only the recorded
-            | invocation command reads this. It adds a provider to what may be
-            | used and lifts no other restriction, and it is an authorisation
-            | and not a budget: nothing limits what an invocation spends.
+            | a key for it, is not permission to spend. Every recorded
+            | invocation is held to this, a strategy's included, and for every
+            | provider it could use rather than only the selected one. It adds
+            | a provider to what may be used and lifts no other restriction,
+            | and it is an authorisation and not a budget.
             */
             'authorised_providers' => array_values(array_filter(array_map(
                 'trim',
@@ -572,10 +573,8 @@ return [
             |
             | A statement about the provider and never a way to permit a real
             | one. The prompt command accepts only these, because it records
-            | nothing; the invocation command accepts these as well as the
+            | nothing; a recorded invocation accepts these as well as the
             | authorised providers above.
-            |
-            | Both lists restrict the commands and not the components.
             */
             'simulated_providers' => array_values(array_filter(array_map(
                 'trim',
@@ -966,7 +965,7 @@ return [
         // qualification leaves the request in "qualifying"; once the claim is
         // this old, a new attempt may reclaim it, so an interrupted
         // qualification is recoverable by re-dispatching the job.
-        'lease' => env('FACTORY_QUALIFICATION_LEASE', 7200),
+        'lease' => env('FACTORY_QUALIFICATION_LEASE', 21600),
     ],
 
     /*
@@ -978,24 +977,27 @@ return [
     | independent development environment for it: it claims the request, checks
     | out its registered repository at the effective reference the request was
     | admitted against, and provisions the environment that checkout declares.
-    | It runs no strategy.
+    | Then it executes the request's strategy there, when the Factory has an
+    | implementation of it.
     |
-    | Execution gets a queue of its own, defaulting to "execution", because a
-    | preparation can occupy a worker for the better part of an hour and intake
-    | and qualification must not queue behind one. That means a worker has to be
-    | running on it — see the README for the startup commands.
+    | Execution gets a queue of its own, defaulting to "execution", because one
+    | job can occupy a worker for hours and intake and qualification must not
+    | queue behind it. That means a worker has to be running on it — see the
+    | README for the startup commands.
     |
-    | The job timeout bounds the *whole* attempt: source acquisition,
-    | configuration interpretation, provisioning and readiness verification
-    | together. It is therefore necessarily larger than any one of the Git and
-    | Dev Container timeouts above — a single subprocess timeout is not the
-    | preparation time budget — and it must stay below the queue's retry-after,
-    | or the backend will redeliver a preparation that is still running.
+    | The job timeout bounds the *whole* attempt, and has to cover:
     |
-    | Ninety minutes is the default. It is an operational ceiling, not a promise
-    | that every supported repository can prepare within it: a repository whose
-    | own build and preparation hooks take longer than this is a repository an
-    | operator has to raise the limit for, deliberately.
+    |   preparation (git.timeout + devcontainer.provision_timeout)      2400
+    |   the longest strategy's maximum_duration                        14400
+    |   what an invocation begun at its end may add: the first download
+    |   and installation of the runtime, and stopping it properly       1878
+    |   the margin below, for everything too short to be listed          600
+    |                                                                  19278
+    |
+    | App\Execution\ExecutionTimeouts does that sum. A strategy is not executed
+    | under timeouts that do not fit it, and "factory:doctor" says so first. The
+    | sum is of ceilings and is not a guarantee: several commands run under the
+    | same ceiling, so an attempt can still reach its timeout.
     |
     | One attempt only, which is not configurable. Preparation clones
     | repositories and builds containers, so an automatic retry would repeat
@@ -1007,8 +1009,13 @@ return [
         // Queue that the execution entry point is dispatched onto.
         'queue' => env('FACTORY_EXECUTION_QUEUE', 'execution'),
 
-        // Per-attempt limit for the whole of workspace preparation.
-        'job_timeout' => env('FACTORY_EXECUTION_JOB_TIMEOUT', 5400),
+        // Per-attempt limit for preparation and the strategy together, in
+        // seconds. Fixed when a job is dispatched.
+        'job_timeout' => env('FACTORY_EXECUTION_JOB_TIMEOUT', 19800),
+
+        // What the job is given beyond the steps that are counted, in seconds:
+        // container inspections, GitHub requests, and recording what happened.
+        'margin' => env('FACTORY_EXECUTION_MARGIN', 600),
     ],
 
     /*
@@ -1032,8 +1039,8 @@ return [
             |
             | Cooperative. It decides whether an invocation may begin and how
             | long the runtime may then work, keeping back enough to stop it
-            | properly. It does not stop PHP that is running. A queue job that
-            | executes strategies needs a hard timeout of its own above this.
+            | properly. It does not stop PHP that is running; the execution
+            | job's timeout does, and has to be raised with this.
             */
             'maximum_duration' => env('FACTORY_STRATEGY_MAXIMUM_DURATION', 14400),
 
@@ -1095,9 +1102,9 @@ return [
     |
     |   provider timeout (60)
     |     < qualification job timeout (120)
-    |       < execution job timeout (5400)
-    |         < queue retry-after (5700, "queue.connections.*.retry_after")
-    |           < qualification claim lease (7200)
+    |       < execution job timeout (19800)
+    |         < queue retry-after (20400, "queue.connections.*.retry_after")
+    |           < qualification claim lease (21600)
     |
     | Each step exists for a reason. A provider slower than its timeout must
     | surface as an error the attempt can retry, not as a worker killed
@@ -1113,15 +1120,16 @@ return [
     | The retry-after is a property of the *connection*, not of one queue, so
     | raising it for execution raises it for intake and qualification too. On a
     | shared connection that is the trade: a short-lived qualification job whose
-    | worker is killed mid-attempt is not redelivered for an hour and a half,
+    | worker is killed mid-attempt is not redelivered for nearly six hours,
     | rather than within a few minutes. The alternative is a second queue
     | connection pointed at the same database with its own retry-after, which is
     | an operator's decision and not a default. Nothing is lost either way — the
     | job stays reserved in the table — only the time before it is picked up
     | again.
     |
-    | None of this is enforced at runtime: these are configuration defaults, and
-    | an operator who changes one is expected to keep the ordering.
+    | The execution job enforces its own part before it executes a strategy. The
+    | rest are configuration defaults, and an operator who changes one is
+    | expected to keep the ordering.
     | "php artisan factory:doctor" asserts it without provisioning a workspace
     | or consuming a queue job, so an incompatible configuration is a failed
     | check rather than a preparation redelivered halfway through a build.

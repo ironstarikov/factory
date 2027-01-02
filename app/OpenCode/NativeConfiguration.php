@@ -814,6 +814,42 @@ final readonly class NativeConfiguration
         return array_values(array_unique($providers));
     }
 
+    /**
+     * Every provider an invocation of one primary agent could use.
+     *
+     * Wider than {@see self::providersReachableFrom()}, which follows the
+     * models this document names. A runtime can be led to another provider the
+     * policies allow, so those count as well unless what they authenticate with
+     * is withheld: an invocation is given the credentials of the providers it
+     * reaches and no others. One that declares no credential, shares one, or is
+     * allowed without being declared has nothing withheld from it.
+     *
+     * The set is complete because an exception to the mandatory denial has to
+     * name one provider exactly.
+     *
+     * @param  string|null  $selected  The provider of a model chosen in place of the agent's own.
+     * @return array<int, string>
+     */
+    public function providersUsableBy(string $primaryAgent, ?string $selected = null): array
+    {
+        $reachable = $this->providersReachableFrom($primaryAgent);
+        $delivered = array_merge(...array_map($this->credentialNamesFor(...), $reachable));
+        $policies = $this->policies();
+        $usable = [...$reachable, ...($selected === null ? [] : [$selected])];
+
+        foreach ([...$this->providerIds(), ...array_column($policies->all(), 'resource')] as $provider) {
+            $credentials = $this->credentialNamesFor($provider);
+
+            if (! self::isWildcard($provider)
+                && $policies->allows('provider.use', $provider)
+                && ($credentials === [] || array_intersect($credentials, $delivered) !== [])) {
+                $usable[] = $provider;
+            }
+        }
+
+        return array_values(array_unique($usable));
+    }
+
     /*
     |--------------------------------------------------------------------------
     | Identity

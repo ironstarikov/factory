@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Configuration;
 
+use App\Execution\ExecutionTimeouts;
 use App\Jobs\ExecuteFactoryRequest;
 use App\Jobs\QualifyFactoryRequest;
 use Illuminate\Support\Env;
@@ -12,9 +13,9 @@ use Tests\TestCase;
  * The timeout chain that spans the AI provider, the two queued jobs, the queue
  * backend and the qualification claim.
  *
- * Nothing in the application enforces the ordering at runtime — these are
- * configuration defaults — so it is asserted here instead, including for the
- * leasing backends an operator may switch to. "php artisan factory:doctor"
+ * The execution job enforces only its own part, and only before it executes a
+ * strategy. The rest are configuration defaults, so their order is asserted
+ * here, including for the leasing backends an operator may switch to. "php artisan factory:doctor"
  * asserts the same chain against whatever an installation is actually
  * configured with.
  */
@@ -22,32 +23,64 @@ class TimeoutConfigurationTest extends TestCase
 {
     public function test_the_default_timeouts_are_the_documented_values(): void
     {
-        $this->assertSame(60, (int) config('factory.qualification.timeout'));
-        $this->assertSame(120, (int) config('factory.qualification.job_timeout'));
-        $this->assertSame(5400, (int) config('factory.execution.job_timeout'));
-        $this->assertSame(5700, (int) config('queue.connections.database.retry_after'));
-        $this->assertSame(7200, (int) config('factory.qualification.lease'));
+        $this->assertSame(60, $this->shipped('factory', 'FACTORY_QUALIFICATION_TIMEOUT', 'qualification.timeout'));
+        $this->assertSame(120, $this->shipped('factory', 'FACTORY_QUALIFICATION_JOB_TIMEOUT', 'qualification.job_timeout'));
+        $this->assertSame(19800, $this->shipped('factory', 'FACTORY_EXECUTION_JOB_TIMEOUT', 'execution.job_timeout'));
+        $this->assertSame(600, $this->shipped('factory', 'FACTORY_EXECUTION_MARGIN', 'execution.margin'));
+        $this->assertSame(14400, $this->shipped('factory', 'FACTORY_STRATEGY_MAXIMUM_DURATION', 'strategy.limits.maximum_duration'));
+        $this->assertSame(20400, $this->shipped('queue', 'DB_QUEUE_RETRY_AFTER', 'connections.database.retry_after'));
+        $this->assertSame(20400, $this->shipped('queue', 'REDIS_QUEUE_RETRY_AFTER', 'connections.redis.retry_after'));
+        $this->assertSame(20400, $this->shipped('queue', 'BEANSTALKD_QUEUE_RETRY_AFTER', 'connections.beanstalkd.retry_after'));
+        $this->assertSame(21600, $this->shipped('factory', 'FACTORY_QUALIFICATION_LEASE', 'qualification.lease'));
     }
 
-    /**
-     * The execution job is the longest-running thing the Factory queues, and
-     * the timeout that bounds it has to contain the whole of preparation.
-     *
-     * Source acquisition and provisioning run one after the other, so the
-     * budget is their sum rather than the larger of the two: a single
-     * subprocess timeout is not the preparation time budget.
-     */
-    public function test_the_execution_job_timeout_contains_the_whole_of_preparation(): void
+    public function test_the_execution_job_has_time_for_preparation_the_strategy_and_ending_it(): void
     {
-        $execution = (int) config('factory.execution.job_timeout');
-        $git = (int) config('factory.git.timeout');
-        $provision = (int) config('factory.devcontainer.provision_timeout');
+        $timeouts = ExecutionTimeouts::longest();
 
-        $this->assertGreaterThan($git + $provision, $execution);
+        $this->assertNull($timeouts->problem());
+        // 600 + 1800, the strategy, 900 + 600 to install and 378 to stop, and the margin.
+        $this->assertSame(2400 + 14400 + 1878 + 600, $timeouts->required());
+    }
 
-        // Longer than every other job, and still shorter than a redelivery.
-        $this->assertGreaterThan((int) config('factory.qualification.job_timeout'), $execution);
-        $this->assertLessThan((int) config('queue.connections.database.retry_after'), $execution);
+    public function test_the_longest_override_decides_and_one_strategy_is_held_to_its_own(): void
+    {
+        config()->set('factory.strategy.overrides', [
+            'FixBug' => ['maximum_duration' => 20000], 'RunTests' => ['maximum_duration' => 60],
+        ]);
+
+        $this->assertSame(20000, ExecutionTimeouts::longest()->strategy);
+        $this->assertStringContainsString('must be at least 24878s', ExecutionTimeouts::longest()->problem());
+        $this->assertNull(ExecutionTimeouts::for('RunTests')->problem());
+        $this->assertNotNull(ExecutionTimeouts::for('FixBug')->problem());
+    }
+
+    /** @param  array<string, mixed>  $settings */
+    #[DataProvider('incompatibleTimeouts')]
+    public function test_timeouts_that_could_not_contain_an_execution_are_a_problem(array $settings, string $because): void
+    {
+        config()->set($settings);
+
+        $this->assertStringContainsString($because, (string) ExecutionTimeouts::for('FixBug')->problem());
+    }
+
+    public static function incompatibleTimeouts(): array
+    {
+        return [
+            'one second short' => [['factory.execution.job_timeout' => 19277], 'does not cover what the job contains'],
+            'no job timeout at all' => [['factory.execution.job_timeout' => 0], 'does not cover what the job contains'],
+            'redelivered as it times out' => [['queue.connections.database.retry_after' => 19800], 'handed to a second worker'],
+            'no retry-after' => [['queue.connections.database.retry_after' => null], 'states no "retry_after"'],
+            'a slower installation' => [['factory.opencode.install_timeout' => 3600], 'does not cover what the job contains'],
+        ];
+    }
+
+    public function test_a_job_is_judged_by_the_timeout_and_connection_it_was_delivered_with(): void
+    {
+        config()->set('queue.connections.redis.retry_after', 90);
+
+        $this->assertNotNull(ExecutionTimeouts::for('FixBug', job: 5400)->problem());
+        $this->assertStringContainsString('[redis]', ExecutionTimeouts::for('FixBug', connection: 'redis')->problem());
     }
 
     public function test_execution_has_a_queue_of_its_own_and_one_attempt(): void
@@ -134,9 +167,9 @@ class TimeoutConfigurationTest extends TestCase
      * redelivery the default avoids.
      */
     #[DataProvider('leasingConnections')]
-    public function test_a_leasing_backend_waits_longer_than_an_attempt_can_run(string $connection): void
+    public function test_a_leasing_backend_waits_longer_than_an_attempt_can_run(string $connection, string $variable): void
     {
-        $retryAfter = (int) config("queue.connections.{$connection}.retry_after");
+        $retryAfter = $this->shipped('queue', $variable, "connections.{$connection}.retry_after");
 
         // Against the longest job, not merely against qualification's.
         $this->assertGreaterThan((int) config('factory.execution.job_timeout'), $retryAfter);
@@ -147,9 +180,9 @@ class TimeoutConfigurationTest extends TestCase
     public static function leasingConnections(): array
     {
         return [
-            'database' => ['database'],
-            'redis' => ['redis'],
-            'beanstalkd' => ['beanstalkd'],
+            'database' => ['database', 'DB_QUEUE_RETRY_AFTER'],
+            'redis' => ['redis', 'REDIS_QUEUE_RETRY_AFTER'],
+            'beanstalkd' => ['beanstalkd', 'BEANSTALKD_QUEUE_RETRY_AFTER'],
         ];
     }
 
@@ -175,6 +208,7 @@ class TimeoutConfigurationTest extends TestCase
             'provider timeout' => ['factory', 'FACTORY_QUALIFICATION_TIMEOUT', 'qualification.timeout'],
             'job timeout' => ['factory', 'FACTORY_QUALIFICATION_JOB_TIMEOUT', 'qualification.job_timeout'],
             'execution job timeout' => ['factory', 'FACTORY_EXECUTION_JOB_TIMEOUT', 'execution.job_timeout'],
+            'execution margin' => ['factory', 'FACTORY_EXECUTION_MARGIN', 'execution.margin'],
             'claim lease' => ['factory', 'FACTORY_QUALIFICATION_LEASE', 'qualification.lease'],
             'git timeout' => ['factory', 'FACTORY_GIT_TIMEOUT', 'git.timeout'],
             'environment provisioning' => ['factory', 'FACTORY_DEVCONTAINER_PROVISION_TIMEOUT', 'devcontainer.provision_timeout'],
@@ -186,18 +220,24 @@ class TimeoutConfigurationTest extends TestCase
         ];
     }
 
+    /** What the Factory ships, whatever the developer's own ".env" says. */
+    private function shipped(string $file, string $variable, string $key): int
+    {
+        return $this->configuredWith($file, $variable, null, $key);
+    }
+
     /**
      * Re-evaluate one configuration file with a single environment variable
      * set, which is the only way to observe an env() default being overridden
      * after the framework has already booted.
      */
-    private function configuredWith(string $file, string $variable, string $value, string $key): int
+    private function configuredWith(string $file, string $variable, ?string $value, string $key): int
     {
         $repository = Env::getRepository();
         $original = $repository->get($variable);
 
         try {
-            $repository->set($variable, $value);
+            $value === null ? $repository->clear($variable) : $repository->set($variable, $value);
 
             return (int) data_get(require base_path("config/{$file}.php"), $key);
         } finally {

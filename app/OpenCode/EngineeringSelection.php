@@ -219,36 +219,6 @@ final readonly class EngineeringSelection
     }
 
     /**
-     * Whether this selection's provider is one the administrator has declared
-     * to be simulated, and therefore costs nothing to invoke.
-     *
-     * Read by the administrative commands. It is deliberately not read by the
-     * invocation itself: the boundary belongs on the hand-operated command, not
-     * on the component the Factory's own execution will eventually call.
-     *
-     * @param  array<int, string>  $simulated
-     */
-    public function simulated(array $simulated): bool
-    {
-        return in_array($this->provider, $simulated, true);
-    }
-
-    /**
-     * Whether the administrator has authorised this selection's provider for
-     * real engineering work, which may cost money.
-     *
-     * A separate declaration from being simulated, and it widens nothing else:
-     * the provider, model and variant were already authorised against the
-     * approved document before this can be asked.
-     *
-     * @param  array<int, string>  $authorised
-     */
-    public function authorisedForRealWork(array $authorised): bool
-    {
-        return in_array($this->provider, $authorised, true);
-    }
-
-    /**
      * What an operator may be shown.
      *
      * @return array<string, mixed>

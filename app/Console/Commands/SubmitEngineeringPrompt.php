@@ -13,6 +13,7 @@ use App\OpenCode\NativeSessions;
 use App\OpenCode\OpenCodeException;
 use App\OpenCode\OpenCodeServer;
 use App\OpenCode\PromptSubmission;
+use App\OpenCode\ProviderAuthorisation;
 use App\OpenCode\RunningServer;
 use App\OpenCode\RuntimeReadiness;
 use App\OpenCode\ServerReadiness;
@@ -47,8 +48,8 @@ use Throwable;
  * native boundary by hand and the wrong one for performing work the Factory
  * has to account for.
  *
- * **It refuses to spend money.** A selection whose provider is not one of the
- * administrator's declared simulated providers is refused before a server is
+ * **It refuses to spend money.** An invocation that could use a provider outside
+ * the administrator's declared simulated ones is refused before a server is
  * even started, and one authorised for real work is no exception: nothing
  * performed here is recorded, its cost least of all. Real work belongs to
  * `factory:opencode:invoke`.
@@ -110,6 +111,7 @@ class SubmitEngineeringPrompt extends Command
         RuntimeReadiness $readiness,
         EngineeringInvocation $invocation,
         ExecutionSupervision $supervision,
+        ProviderAuthorisation $authorisation,
     ): int {
         $id = (string) $this->argument('request');
 
@@ -154,7 +156,7 @@ class SubmitEngineeringPrompt extends Command
                     : (string) $this->option('variant'),
             );
 
-            $this->refuseUnlessSimulated($selection);
+            $authorisation->requireSimulated($selection);
         } catch (OpenCodeException $e) {
             $this->components->error($e->getMessage());
 
@@ -202,21 +204,6 @@ class SubmitEngineeringPrompt extends Command
             if ($running !== null && ! $this->option('keep')) {
                 $this->shutDown($server, $prepared, $running);
             }
-        }
-    }
-
-    /**
-     * Refuse any provider the administrator has not declared simulated.
-     *
-     * @throws OpenCodeException
-     */
-    private function refuseUnlessSimulated(EngineeringSelection $selection): void
-    {
-        /** @var array<int, string> $simulated */
-        $simulated = (array) config('factory.opencode.invocation.simulated_providers');
-
-        if (! $selection->simulated($simulated)) {
-            throw OpenCodeException::engineeringNotSimulated($selection->provider, array_values($simulated));
         }
     }
 

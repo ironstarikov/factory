@@ -116,7 +116,7 @@ final class StrategyExecution
             ));
         }
 
-        $required = self::openingMs() + self::minimumWorkMs() + self::closingMs($publish);
+        $required = ExecutionTimeouts::invocationMs($publish);
 
         if ($this->remainingMs() < $required) {
             throw $this->refusal(StrategyConstraintReached::DURATION, sprintf(
@@ -143,7 +143,7 @@ final class StrategyExecution
      */
     public function permitsSubmission(bool $publish): bool
     {
-        if ($this->workingTimeMs($publish) >= self::minimumWorkMs()) {
+        if ($this->workingTimeMs($publish) >= ExecutionTimeouts::minimumWorkMs()) {
             return true;
         }
 
@@ -164,7 +164,7 @@ final class StrategyExecution
     /** What is left of the execution after keeping back what ending an invocation properly may take. */
     private function workingTimeMs(bool $publish): int
     {
-        return $this->remainingMs() - self::closingMs($publish);
+        return $this->remainingMs() - ExecutionTimeouts::closingMs($publish);
     }
 
     /** @param  Collection<int, EngineeringInvocation>  $invocations */
@@ -200,45 +200,6 @@ final class StrategyExecution
         ]);
 
         return new StrategyConstraintReached($reason, $message);
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | What an invocation takes besides the work
-    |--------------------------------------------------------------------------
-    |
-    | Added up from the ceilings those steps already have. The first
-    | installation in a container can exceed what is allowed for opening, which
-    | is why time is looked at again before anything is submitted.
-    |
-    */
-
-    private static function openingMs(): int
-    {
-        return self::seconds('server.startup_timeout', 'readiness.timeout', 'collection.subscription_timeout');
-    }
-
-    private static function closingMs(bool $publish): int
-    {
-        return self::seconds(
-            'execution.interruption.deadline',
-            'execution.interruption.cleanup_deadline',
-            'reconciliation.deadline',
-            'server.shutdown_timeout',
-            ...($publish ? ['publishing.timeout'] : []),
-        ) + max(0, (int) config('factory.opencode.collection.final_drain'));
-    }
-
-    private static function minimumWorkMs(): int
-    {
-        return max(1, (int) config('factory.strategy.minimum_work')) * 1000;
-    }
-
-    private static function seconds(string ...$settings): int
-    {
-        return 1000 * array_sum(array_map(
-            fn (string $setting): int => max(1, (int) config('factory.opencode.'.$setting)), $settings,
-        ));
     }
 
     /*

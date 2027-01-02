@@ -29,6 +29,12 @@ class StrategyResolver
         private readonly array $implementations = self::IMPLEMENTATIONS,
     ) {}
 
+    /** Whether a recognised strategy is also one the Factory can execute. */
+    public function implements(?string $identifier): bool
+    {
+        return isset($this->implementations[(string) $identifier]);
+    }
+
     /**
      * The implementation of the strategy persisted on a request.
      *

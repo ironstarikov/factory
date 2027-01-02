@@ -110,6 +110,7 @@ class DurableEngineeringInvocationTest extends TestCase
 
         $this->approveRelease(['linux-arm64' => $archive]);
         $this->approveConfiguration();
+        config()->set('factory.opencode.invocation.authorised_providers', ['deepseek']);
         $this->provideEngineeringCredentials();
         $this->fakeDownload($archive);
         $this->fakeContainer();
@@ -1051,6 +1052,46 @@ class DurableEngineeringInvocationTest extends TestCase
         $next = $this->invoke();
         $this->assertNotNull($next->failure);
         $this->assertNull($next->submission);
+    }
+
+    public function test_neither_a_strategy_nor_a_direct_caller_reaches_an_unauthorised_provider(): void
+    {
+        config()->set('factory.opencode.invocation.authorised_providers', []);
+
+        $refusals = [];
+        $this->executeStrategy(function ($request, $workspace, StrategyExecution $execution) use (&$refusals) {
+            try {
+                $execution->invoke('factory-primary', self::PROMPT);
+            } catch (OpenCodeException $exception) {
+                $refusals[] = $exception->type;
+            }
+
+            return $this->concluded();
+        });
+
+        try {
+            $this->invoke();
+        } catch (OpenCodeException $exception) {
+            $refusals[] = $exception->type;
+        }
+
+        $this->assertSame(array_fill(0, 2, 'engineering_provider_not_authorised'), $refusals);
+        $this->assertSame(0, EngineeringInvocation::count());
+        $this->assertSame([], $this->containerProcesses());
+        $this->assertSame([], $this->transportRequests());
+    }
+
+    public function test_an_authorisation_withdrawn_while_the_server_started_prevents_the_submission(): void
+    {
+        $this->duringRequests = fn () => config()->set('factory.opencode.invocation.authorised_providers', []);
+
+        $outcome = $this->invoke();
+
+        $this->assertSame('engineering_provider_not_authorised', $outcome->failure);
+        $this->assertNull($outcome->submission);
+        $invocation = EngineeringInvocation::findOrFail($outcome->invocationId);
+        $this->assertTrue($invocation->shutdown_confirmed);
+        $this->assertNull($invocation->submission_intended_at);
     }
 
     public function test_an_invocation_whose_cost_is_not_established_is_the_last_one(): void

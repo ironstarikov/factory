@@ -5,8 +5,14 @@ namespace App\Jobs;
 use App\Enums\FactoryRequestStatus;
 use App\Enums\QualificationStrategy;
 use App\Execution\ExecutionFailure;
+use App\Execution\ExecutionTimeouts;
 use App\Execution\PreparationNotRecorded;
+use App\Execution\StrategyDidNotConclude;
+use App\Execution\StrategyExecutionRefused;
+use App\Execution\StrategyExecutor;
+use App\Execution\StrategyResolver;
 use App\Intake\UnavailableRepositoryException;
+use App\Models\EngineeringInvocation;
 use App\Models\FactoryRequest;
 use App\Models\Repository;
 use App\Workspaces\GitReference;
@@ -20,16 +26,17 @@ use Illuminate\Support\Str;
 use Throwable;
 
 /**
- * The execution entry point: where qualified work acquires somewhere to work.
+ * The execution entry point: where qualified work acquires somewhere to work,
+ * and has its strategy executed there.
  *
  * It claims one accepted, qualified request, acquires its registered
  * repository's source at the effective reference qualification was admitted
  * against, provisions the development environment that checkout declares, and
- * records the result on the request. Then it stops. **It runs no strategy.**
- * It calls no AI, writes no source, runs no development command, publishes no
- * branch and creates no further work — `prepared` means the Factory has an
- * environment for this request, and says nothing about the engineering
- * objective the request asked for.
+ * records the result on the request. Then, if the Factory has an
+ * implementation of the strategy, it hands the request to
+ * {@see StrategyExecutor}. A strategy the Factory only recognises leaves the
+ * request `prepared`: it has an environment, and nothing has been attempted in
+ * it. This job grants no permission to publish and holds no methodology.
  *
  * Like qualification, it takes nothing but a request ID:
  *
@@ -39,10 +46,12 @@ use Throwable;
  * is never a source of work information: a strategy identifier, a repository
  * credential, a Git reference or natural-language instructions arriving through
  * the message would be a second, unvalidated route into execution, and only
- * what qualification committed is authoritative. The one thing the message does
- * carry is the workspace identifier this delivery would reserve, which the job
- * generates for itself — an internal token, not work information, and fixed at
- * construction so that a redelivery and the failure callback agree on it.
+ * what qualification committed is authoritative. What the message does carry is
+ * the workspace identifier this delivery would reserve and the identifier its
+ * strategy execution would have, which the job generates for itself — internal
+ * tokens, not work information, and fixed at construction so that a redelivery
+ * and the failure callback agree on them. **Holding them proves nothing about
+ * who is working**: a redelivery holds them too. See {@see self::failed()}.
  *
  * Eligibility is re-checked on delivery, because the message proves only that
  * something once dispatched it. A request that no longer exists, is not
@@ -58,6 +67,12 @@ use Throwable;
  * 3. **Record** where the workspace will be, before it exists.
  * 4. **Acquire** the source, then record the exact commit — before provisioning.
  * 5. **Provision** the environment, then record it and become `prepared`.
+ * 6. **Execute** the strategy, if there is one to execute. Only the delivery
+ *    that did everything above gets here.
+ *
+ * An executable strategy is refused before the claim when the configured
+ * timeouts could not contain it. Finding that out from a killed worker leaves
+ * engineering work running that nobody is watching.
  *
  * Every write after the claim is guarded by the reserved identifier and by the
  * request still being `preparing`, so only the attempt that claimed the request
@@ -67,9 +82,10 @@ use Throwable;
  * One attempt, no automatic retries, and no automatic recovery of any kind. A
  * clone, a build or a readiness check that failed is not retried: it has
  * external side effects and repeating it would multiply them. A worker killed
- * abruptly leaves the request `preparing`, which is an observable interrupted
- * state requiring an operator — nothing reclaims it, nothing expires the claim
- * and nothing rebuilds the environment.
+ * abruptly leaves the request `preparing` or `executing`, which is an observable
+ * interrupted state requiring an operator — nothing reclaims it, nothing expires
+ * the claim and nothing rebuilds the environment. The queue eventually delivers
+ * the message again, which fails it and changes nothing else.
  */
 class ExecuteFactoryRequest implements ShouldQueue
 {
@@ -84,10 +100,9 @@ class ExecuteFactoryRequest implements ShouldQueue
     /**
      * Wall-clock limit for the whole attempt, read by the worker from here.
      *
-     * It bounds the *sum* of source acquisition, configuration interpretation,
-     * provisioning and readiness verification, so it is necessarily larger than
-     * any one of their subprocess timeouts, and it must stay below the queue's
-     * retry-after.
+     * It bounds the *sum* of preparation and the strategy, and it must stay
+     * below the queue's retry-after; see {@see ExecutionTimeouts}. Fixed when
+     * the job is dispatched, so that is the value a strategy is held to.
      */
     public int $timeout;
 
@@ -103,18 +118,39 @@ class ExecuteFactoryRequest implements ShouldQueue
      */
     public readonly string $workspaceId;
 
+    /**
+     * The identity this delivery's strategy execution would have.
+     *
+     * A different identity from the workspace's, generated at the same moment
+     * and for the same reason. It entitles nobody to a second execution.
+     * Missing from a message dispatched before it existed.
+     */
+    public readonly string $strategyExecutionId;
+
+    /**
+     * The workspace this process claimed, while the attempt that did is not over.
+     *
+     * In memory on purpose: the failure callback runs on a fresh copy of the
+     * message, so nothing serialised can tell it whether it is running inside
+     * the attempt that did the work.
+     */
+    private static ?string $claimedHere = null;
+
     public function __construct(
         public readonly string $factoryRequestId,
         ?string $workspaceId = null,
     ) {
         $this->workspaceId = $workspaceId ?? (string) Str::ulid();
+        $this->strategyExecutionId = (string) Str::ulid();
         $this->timeout = (int) config('factory.execution.job_timeout');
 
         $this->onQueue(config('factory.execution.queue'));
     }
 
-    public function handle(WorkspaceManager $workspaces): void
+    public function handle(WorkspaceManager $workspaces, StrategyResolver $strategies, StrategyExecutor $executor): void
     {
+        self::$claimedHere = null;
+
         $request = FactoryRequest::find($this->factoryRequestId);
 
         if ($request === null) {
@@ -126,6 +162,12 @@ class ExecuteFactoryRequest implements ShouldQueue
         }
 
         if (! $this->isEligible($request)) {
+            return;
+        }
+
+        $executable = $strategies->implements($request->strategy);
+
+        if ($executable && ! $this->timeoutsPermitExecution($request)) {
             return;
         }
 
@@ -150,7 +192,86 @@ class ExecuteFactoryRequest implements ShouldQueue
             'workspace_id' => $this->workspaceId,
         ]);
 
-        $this->prepare($request, $workspaces);
+        self::$claimedHere = $this->workspaceId;
+
+        if (! $this->prepare($request, $workspaces)) {
+            return;
+        }
+
+        if (! $executable) {
+            Log::info('Left a factory request prepared: its strategy has no implementation to execute.', [
+                'factory_request_id' => $request->id,
+                'strategy' => $request->strategy,
+                'reason' => StrategyExecutionRefused::STRATEGY_NOT_IMPLEMENTED,
+            ]);
+
+            return;
+        }
+
+        $this->executeStrategy($request, $executor);
+    }
+
+    /**
+     * Whether this attempt has time for the strategy, and the queue would wait for it.
+     *
+     * Asked before anything is claimed, so a refused request stays `qualified`
+     * and can be dispatched again once the configuration is put right.
+     */
+    private function timeoutsPermitExecution(FactoryRequest $request): bool
+    {
+        try {
+            $problem = ExecutionTimeouts::for(
+                (string) $request->strategy, $this->timeout, $this->job?->getConnectionName(),
+            )->problem();
+
+            if ($problem === null) {
+                return true;
+            }
+
+            throw StrategyExecutionRefused::incompatibleTimeouts($problem);
+        } catch (StrategyExecutionRefused $refusal) {
+            $this->refused($request, $refusal);
+
+            return false;
+        }
+    }
+
+    /**
+     * Execute the strategy in the environment this attempt has just prepared.
+     *
+     * What the executor records is the outcome. All that is decided here is
+     * what the queue is told: a strategy that concluded is a job that worked,
+     * whether or not it satisfied the objective, and everything an operator has
+     * to look at is a failed job. An exception from the executor means the
+     * outcome was not recorded; it is left to the worker, which fails the job.
+     */
+    private function executeStrategy(FactoryRequest $request, StrategyExecutor $executor): void
+    {
+        try {
+            $result = $executor->execute($request, $this->strategyExecutionId ?? '');
+        } catch (StrategyExecutionRefused $refusal) {
+            $this->refused($request, $refusal);
+
+            return;
+        }
+
+        if (StrategyDidNotConclude::describes($result)) {
+            $this->fail(new StrategyDidNotConclude($request->id, $this->strategyExecutionId, $result));
+        }
+    }
+
+    /** Nothing was executed, and the request is as it was. An operator has to know. */
+    private function refused(FactoryRequest $request, StrategyExecutionRefused $refusal): void
+    {
+        Log::error('Refused to execute the strategy of a factory request.', [
+            'factory_request_id' => $request->id,
+            'status' => $request->status->value,
+            'strategy' => $request->strategy,
+            'reason' => $refusal->reason,
+            'detail' => $refusal->getMessage(),
+        ]);
+
+        $this->fail($refusal);
     }
 
     /**
@@ -161,8 +282,10 @@ class ExecuteFactoryRequest implements ShouldQueue
      * qualification decision and the selected strategy are left alone, and the
      * job is reported as failed so that it appears in the failed-jobs table
      * rather than being quietly acknowledged.
+     *
+     * @return bool Whether the environment exists and the request says so.
      */
-    private function prepare(FactoryRequest $request, WorkspaceManager $workspaces): void
+    private function prepare(FactoryRequest $request, WorkspaceManager $workspaces): bool
     {
         try {
             $repository = $this->admittedRepository($request);
@@ -170,6 +293,8 @@ class ExecuteFactoryRequest implements ShouldQueue
             $workspace = $this->acquire($request, $repository, $workspaces);
 
             $this->provision($request, $workspace, $workspaces);
+
+            return true;
         } catch (WorkspaceException $exception) {
             $this->failPreparation(
                 $request,
@@ -199,6 +324,8 @@ class ExecuteFactoryRequest implements ShouldQueue
 
             $this->fail($exception);
         }
+
+        return false;
     }
 
     /*
@@ -323,9 +450,9 @@ class ExecuteFactoryRequest implements ShouldQueue
      * readiness verification. Every accepted request gets the identical
      * process: there are no strategy-dependent workspace profiles.
      *
-     * The environment is deliberately left running afterwards. Releasing it is
-     * an explicit act — the next milestone consumes it, or an operator releases
-     * it with "php artisan factory:workspace:release".
+     * The environment is deliberately left running afterwards, whatever becomes
+     * of the strategy. Releasing it is an explicit act of an operator's, with
+     * "php artisan factory:workspace:release".
      *
      * @throws WorkspaceException
      * @throws PreparationNotRecorded
@@ -392,20 +519,54 @@ class ExecuteFactoryRequest implements ShouldQueue
     }
 
     /**
-     * Mark the request failed once the queue has given up on this job.
+     * Mark a preparation failed once the queue has given up on this job.
      *
      * Reached after a timeout, after an uncaught failure, and after this job
-     * failed itself above. The write is the same guarded one, which is what
-     * makes it safe to call blindly: an exhausted duplicate delivery, a
-     * callback for a request that has since been prepared, and a second call
-     * after {@see self::failPreparation()} already recorded the specific
-     * failure all find the guard unsatisfied and write nothing.
+     * failed itself above — and also when a message whose first delivery never
+     * ended is delivered again. That one carries the same identifiers, and the
+     * worker that has them may still be working or may be dead. Nothing here
+     * can tell, so only a callback running inside the process that made the
+     * claim writes anything.
+     *
+     * The write is the same guarded one as every other, so a callback for a
+     * request that has since been prepared, and a second call after
+     * {@see self::failPreparation()} recorded the specific failure, write
+     * nothing either.
+     *
+     * A request found `executing` is left that way even by its own attempt.
+     * After a timeout this process is about to be killed, and what its strategy
+     * left working in the container is not known. That status is what keeps the
+     * workspace from being given to anything else.
      */
     public function failed(?Throwable $exception): void
     {
         $request = FactoryRequest::find($this->factoryRequestId);
 
         if ($request === null) {
+            return;
+        }
+
+        if (self::$claimedHere !== $this->workspaceId) {
+            Log::warning('An execution delivery failed without having claimed its factory request. Nothing was changed.', [
+                'factory_request_id' => $request->id,
+                'status' => $request->status->value,
+                'exception' => $exception === null ? null : $exception::class,
+            ]);
+
+            return;
+        }
+
+        self::$claimedHere = null;
+
+        if ($request->status === FactoryRequestStatus::Executing) {
+            Log::error('An execution attempt ended and the outcome of its strategy is not recorded. The request keeps its workspace until an operator resolves it.', [
+                'factory_request_id' => $request->id,
+                'workspace_id' => $request->workspace_id,
+                'strategy_execution_id' => $request->strategy_execution_id,
+                'unresolved_invocation_id' => EngineeringInvocation::activeIn((string) $request->workspace_id)?->getKey(),
+                'exception' => $exception === null ? null : $exception::class,
+            ]);
+
             return;
         }
 

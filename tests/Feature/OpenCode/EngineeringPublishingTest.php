@@ -86,6 +86,7 @@ class EngineeringPublishingTest extends TestCase
 
         $this->approveRelease(['linux-arm64' => $archive]);
         $this->approveConfiguration();
+        config()->set('factory.opencode.invocation.authorised_providers', ['deepseek']);
         $this->provideEngineeringCredentials();
         $this->fakeDownload($archive);
         $this->fakeContainer();

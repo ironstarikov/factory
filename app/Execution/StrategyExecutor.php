@@ -4,6 +4,7 @@ namespace App\Execution;
 
 use App\Enums\FactoryRequestStatus;
 use App\Enums\StrategyOutcome;
+use App\Jobs\ExecuteFactoryRequest;
 use App\Models\EngineeringInvocation;
 use App\Models\FactoryRequest;
 use App\OpenCode\EngineeringOperation;
@@ -20,8 +21,8 @@ use Throwable;
  * Executes the strategy a prepared request was qualified for, once.
  *
  * It decides who may execute, under which limits, and records how it ended.
- * Everything in between is the strategy's. Nothing calls this from the queue
- * yet.
+ * Everything in between is the strategy's. The queue reaches it through
+ * {@see ExecuteFactoryRequest}, which executes what it has just prepared.
  *
  * How it ended is not the strategy's word alone. Whether its engineering work
  * is accounted for is read from what was recorded about it, and work that is
@@ -61,12 +62,15 @@ class StrategyExecutor
         $executionId ??= (string) Str::ulid();
 
         // The caller's copy may be older than another attempt's claim.
+        $expected = $request->workspace_id;
         $request->refresh();
 
         $workspace = $request->preparedWorkspace();
 
         if ($request->status !== FactoryRequestStatus::Prepared
             || $workspace === null
+            // A caller that prepared one workspace is not given another.
+            || ($expected !== null && $expected !== $request->workspace_id)
             || ($request->qualification_result['accepted'] ?? null) !== true) {
             throw StrategyExecutionRefused::notEligible($request);
         }
@@ -190,8 +194,26 @@ class StrategyExecutor
             $result = $result->asInterrupted();
         }
 
-        if (! $request->recordStrategyResult($execution->id, $result, $durationMs, $account)) {
-            throw new StrategyResultNotRecorded($request->id, $execution->id, $result);
+        $failure = null;
+
+        try {
+            $recorded = $request->recordStrategyResult($execution->id, $result, $durationMs, $account);
+        } catch (Throwable $exception) {
+            $recorded = false;
+            $failure = $exception;
+        }
+
+        if (! $recorded) {
+            // The only place the result still exists once this process ends.
+            Log::error('The outcome of a strategy execution could not be recorded.', [
+                'factory_request_id' => $request->id,
+                'strategy_execution_id' => $execution->id,
+                'result' => $result->toArray(),
+                'duration_ms' => $durationMs,
+                'resources' => $account,
+            ]);
+
+            throw new StrategyResultNotRecorded($request->id, $execution->id, $result, $failure);
         }
 
         Log::info('Recorded the outcome of a strategy execution.', [

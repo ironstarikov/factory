@@ -5,9 +5,9 @@ namespace App\Console\Commands;
 use App\Models\FactoryRequest;
 use App\OpenCode\EngineeringInvocation;
 use App\OpenCode\EngineeringOperation;
-use App\OpenCode\EngineeringSelection;
 use App\OpenCode\InvocationOutcome;
 use App\OpenCode\OpenCodeException;
+use App\OpenCode\ProviderAuthorisation;
 use App\Workspaces\WorkspaceException;
 use Illuminate\Console\Command;
 
@@ -23,10 +23,12 @@ use Illuminate\Console\Command;
  * here can be accounted for afterwards; one performed there cannot.
  *
  * **It spends money only where an administrator said it may.** A simulated
- * provider is accepted as it is. A real one has to be named in
- * "factory.opencode.invocation.authorised_providers", and is refused otherwise
- * before anything is installed or started. Being authorised sets no limit: what
- * a run cost is estimated afterwards, and nothing stops it while it runs.
+ * provider is accepted as it is. Every real one the invocation could use has to
+ * be named in "factory.opencode.invocation.authorised_providers", and the
+ * operation refuses it otherwise, for this command as for a strategy. It is
+ * asked here as well so that an operator is told what may be paid before it
+ * begins. Being authorised sets no limit: what a run cost is estimated
+ * afterwards, and nothing stops it while it runs.
  *
  * The prompt is read from a file the operator names, because a prompt on a
  * command line is a prompt in the host process table. The agent, model and
@@ -55,8 +57,11 @@ class RunEngineeringInvocation extends Command
 
     protected $description = 'Perform and durably record one complete engineering invocation in a prepared workspace';
 
-    public function handle(EngineeringOperation $operation, EngineeringInvocation $invocation): int
-    {
+    public function handle(
+        EngineeringOperation $operation,
+        EngineeringInvocation $invocation,
+        ProviderAuthorisation $authorisation,
+    ): int {
         $id = (string) $this->argument('request');
 
         $request = FactoryRequest::query()->whereKey($id)->first();
@@ -82,7 +87,7 @@ class RunEngineeringInvocation extends Command
         $prompt = (string) file_get_contents($file);
 
         try {
-            $this->requireAuthorisedProvider($invocation->authorise(
+            $real = $authorisation->require($invocation->authorise(
                 (string) $this->option('agent'),
                 $this->optional('model'),
                 $this->optional('variant'),
@@ -91,6 +96,14 @@ class RunEngineeringInvocation extends Command
             $this->components->error($e->getMessage());
 
             return self::FAILURE;
+        }
+
+        if ($real !== []) {
+            $this->components->warn(sprintf(
+                'This invocation may use [%s], real and authorised by the administrator. It may cost money, and '
+                    .'nothing limits how much.',
+                implode('], [', $real),
+            ));
         }
 
         $deadline = $this->deadlineOption();
@@ -129,37 +142,6 @@ class RunEngineeringInvocation extends Command
         }
 
         return $this->report($outcome);
-    }
-
-    /**
-     * Refuse a provider that is neither simulated nor authorised for real work.
-     *
-     * @throws OpenCodeException
-     */
-    private function requireAuthorisedProvider(EngineeringSelection $selection): void
-    {
-        /** @var array<int, string> $authorised */
-        $authorised = (array) config('factory.opencode.invocation.authorised_providers');
-        /** @var array<int, string> $simulated */
-        $simulated = (array) config('factory.opencode.invocation.simulated_providers');
-
-        if ($selection->authorisedForRealWork($authorised)) {
-            $this->components->warn(sprintf(
-                'The provider [%s] is a real one that the administrator has authorised. This invocation may cost '
-                    .'money, and nothing limits how much.',
-                $selection->provider,
-            ));
-
-            return;
-        }
-
-        if (! $selection->simulated($simulated)) {
-            throw OpenCodeException::engineeringProviderNotAuthorised(
-                $selection->provider,
-                array_values($authorised),
-                array_values($simulated),
-            );
-        }
     }
 
     /*

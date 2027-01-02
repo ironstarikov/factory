@@ -146,7 +146,7 @@ class InvocationCommandTest extends TestCase
             'request' => $this->request->id,
             '--agent' => 'factory-primary',
             '--file' => $this->promptFile('Write EXPERIMENT.txt.'),
-        ])->expectsOutputToContain('This invocation may cost money');
+        ])->expectsOutputToContain('real and authorised by the administrator');
     }
 
     public function test_a_simulated_provider_needs_no_authorisation_and_is_not_called_real(): void
@@ -159,7 +159,7 @@ class InvocationCommandTest extends TestCase
             'request' => $this->request->id,
             '--agent' => 'factory-primary',
             '--file' => $this->promptFile('Write EXPERIMENT.txt.'),
-        ])->doesntExpectOutputToContain('may cost money');
+        ])->doesntExpectOutputToContain('authorised by the administrator');
 
         $this->assertSame(1, EngineeringInvocation::query()->count());
     }

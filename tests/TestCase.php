@@ -15,6 +15,9 @@ abstract class TestCase extends BaseTestCase
      * real work is otherwise present in every test: it turns "no credential"
      * into a credential, and stands in for the synthetic one a fixture provides.
      * A test that wants a credential supplies its own after this.
+     *
+     * The same goes for which real providers may be paid, and for the timeouts
+     * without which no strategy is executed from the queue.
      */
     protected function refreshApplication(): void
     {
@@ -26,6 +29,13 @@ abstract class TestCase extends BaseTestCase
                 unset($_ENV[$name], $_SERVER[$name]);
             }
         }
+
+        config()->set([
+            'factory.opencode.invocation.authorised_providers' => [],
+            'factory.execution.job_timeout' => 19800,
+            'queue.connections.database.retry_after' => 20400,
+            'factory.qualification.lease' => 21600,
+        ]);
 
         if (! $this->callsRealProviders()) {
             Http::preventStrayRequests();

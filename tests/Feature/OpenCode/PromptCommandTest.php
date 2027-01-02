@@ -89,7 +89,7 @@ class PromptCommandTest extends TestCase
             '--agent' => 'factory-primary',
             '--file' => $this->promptFile('Write EXPERIMENT.txt.'),
         ])
-            ->expectsOutputToContain('is not one of this installation\'s simulated providers')
+            ->expectsOutputToContain('not among this installation\'s simulated providers')
             ->expectsOutputToContain('Nothing was submitted')
             ->assertFailed();
 

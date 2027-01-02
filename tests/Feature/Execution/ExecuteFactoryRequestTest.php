@@ -12,6 +12,7 @@ use App\Workspaces\Workspace;
 use App\Workspaces\WorkspaceException;
 use Illuminate\Bus\Queueable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Queue\MaxAttemptsExceededException;
 use Illuminate\Queue\TimeoutExceededException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
@@ -720,9 +721,16 @@ class ExecuteFactoryRequestTest extends TestCase
         $request = $this->qualifiedRequest();
 
         $job = new ExecuteFactoryRequest($request->id);
-        $request->claimForExecution($job->workspaceId);
 
-        $job->failed(new TimeoutExceededException('timed out'));
+        // The worker's alarm goes off during the checkout, in the process that
+        // is doing it, and calls back on a fresh copy of the message.
+        $this->workspaces->afterCheckout = fn () => unserialize(serialize($job))->failed(new TimeoutExceededException('timed out'));
+
+        try {
+            app()->call([$job, 'handle']);
+        } catch (\Throwable) {
+            // A real worker is killed at this point and writes nothing more.
+        }
 
         $request->refresh();
 
@@ -732,6 +740,25 @@ class ExecuteFactoryRequestTest extends TestCase
 
         // Still accepted, still the same strategy.
         $this->assertTrue($request->qualification_result['accepted']);
+    }
+
+    /**
+     * The same message delivered again while its first delivery is still
+     * working, or after that worker died. It carries every identifier the
+     * first one does, so they prove nothing.
+     */
+    public function test_a_redelivery_that_exhausts_its_attempts_changes_nothing(): void
+    {
+        $request = $this->qualifiedRequest();
+        $job = new ExecuteFactoryRequest($request->id);
+        $request->claimForExecution($job->workspaceId);
+        $before = $request->getAttributes();
+
+        foreach ([new MaxAttemptsExceededException('again'), new TimeoutExceededException('late'), null] as $exception) {
+            unserialize(serialize($job))->failed($exception);
+        }
+
+        $this->assertSame($before, $request->refresh()->getAttributes());
     }
 
     /**
@@ -767,7 +794,7 @@ class ExecuteFactoryRequestTest extends TestCase
     |--------------------------------------------------------------------------
     */
 
-    public function test_it_runs_no_strategy_and_invokes_no_ai(): void
+    public function test_a_strategy_that_is_not_implemented_is_left_prepared_and_invokes_no_ai(): void
     {
         Queue::fake();
         RequestQualificationAgent::fake([]);

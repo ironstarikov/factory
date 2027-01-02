@@ -31,7 +31,7 @@ use Throwable;
  *     container whose execution state nobody could establish does not get
  *     another instruction stacked on whatever is in it, and a running
  *     strategy's workspace takes work only from that strategy, within its
- *     limits;
+ *     limits — and every provider it could use is simulated or authorised;
  *  2. the durable record is created — **before** anything external happens, so
  *     that a Factory killed at any later point leaves behind a row naming the
  *     workspace, the selection, the instruction and the native message
@@ -103,6 +103,7 @@ class EngineeringOperation
         private readonly EvidenceRecovery $recovery,
         private readonly EvidenceReconciliation $reconciliation,
         private readonly Publishing $publishing,
+        private readonly ProviderAuthorisation $authorisation,
     ) {}
 
     /**
@@ -119,7 +120,7 @@ class EngineeringOperation
      *
      * @throws StrategyConstraintReached A strategy execution that may begin no more work. Nothing was begun either.
      * @throws OpenCodeException A refusal to begin at all: no prepared workspace, a held workspace, an unresolved
-     *                           invocation, somebody else's workspace, an unauthorised selection, or a record that could not be written. None of
+     *                           invocation, somebody else's workspace, an unauthorised selection or provider, or a record that could not be written. None of
      *                           them is an outcome, and in every one of them nothing has been installed, started or
      *                           submitted.
      */
@@ -157,6 +158,10 @@ class EngineeringOperation
         $alreadyAdmitted = $strategy?->admit($publish) ?? 0;
 
         $selection = $this->invocation->authorise($agent, $model, $variant);
+
+        // Before any credential is read, and for every caller: what may cost
+        // money is the administrator's decision and not a strategy's.
+        $this->authorisation->require($selection);
 
         // The only place a repository credential is read for an invocation.
         $publishing = $publish ? $this->publishing->authorise($request, $prepared) : null;
@@ -355,6 +360,10 @@ class EngineeringOperation
                 $reason = 'preparing the runtime left the strategy execution too little time for the work and for '
                     .'stopping it properly, so no session was created and no prompt was submitted';
             } else {
+                // Asked again of the document readiness was just verified
+                // against, which may not be the one that was authorised.
+                $this->authorisation->require($selection);
+
                 // Before the session as well as before the prompt: the
                 // runtime replays nothing, so what is not being listened for
                 // when it happens is not evidence later.

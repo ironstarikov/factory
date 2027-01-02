@@ -504,8 +504,8 @@ class FactoryRequest extends Model
      *
      * The absent execution identifier is checked as well as the status, so a
      * request put back to `prepared` by hand is still not executed twice. The
-     * strategy is checked because the caller resolved an implementation from
-     * this copy of it.
+     * strategy and the workspace are checked because the caller resolved an
+     * implementation, and took the workspace's locks, from this copy of them.
      *
      * So is that the repository still takes work, and that no engineering
      * invocation in the workspace is unresolved. An identifier another request
@@ -520,6 +520,7 @@ class FactoryRequest extends Model
                     ->whereKey($this->getKey())
                     ->where('status', FactoryRequestStatus::Prepared->value)
                     ->where('strategy', $this->strategy)
+                    ->where('workspace_id', $this->workspace_id)
                     ->whereNotNull('workspace_prepared_at')
                     ->whereNull('strategy_execution_id')
                     ->update([

@@ -1388,31 +1388,41 @@ class OpenCodeException extends RuntimeException
         ));
     }
 
-    /** @param  array<int, string>  $simulated */
-    public static function engineeringNotSimulated(string $provider, array $simulated): self
+    /**
+     * @param  array<int, string>  $providers
+     * @param  array<int, string>  $simulated
+     */
+    public static function engineeringNotSimulated(array $providers, array $simulated): self
     {
         return self::because('engineering_not_simulated', sprintf(
-            'The provider [%s] is not one of this installation\'s simulated providers (%s), and this command records '
-                .'nothing durably, so work submitted here against a real provider could not be accounted for. Use '
+            'This invocation could use %s, not among this installation\'s simulated providers (%s), and this command '
+                .'records nothing durably, so work submitted here against a real provider could not be accounted for. Use '
                 .'"factory:opencode:invoke", which accepts a real provider the administrator has authorised. Nothing '
                 .'was submitted.',
-            $provider,
+            self::listed($providers),
             self::listed($simulated),
         ));
     }
 
     /**
+     * @param  array<int, string>  $providers  What the invocation could reach without permission.
      * @param  array<int, string>  $authorised
      * @param  array<int, string>  $simulated
      */
-    public static function engineeringProviderNotAuthorised(string $provider, array $authorised, array $simulated): self
-    {
+    public static function engineeringProviderNotAuthorised(
+        array $providers,
+        string $agent,
+        array $authorised,
+        array $simulated,
+    ): self {
         return self::because('engineering_provider_not_authorised', sprintf(
-            'The provider [%s] is not authorised for real engineering work. Authorised real providers: %s. Simulated '
-                .'providers: %s. A real provider may cost money and nothing limits what one invocation spends, so the '
-                .'administrator names it in FACTORY_OPENCODE_AUTHORISED_PROVIDERS. Nothing was recorded, started or '
-                .'submitted.',
-            $provider,
+            'An invocation of agent [%s] could use %s, which is not authorised for real engineering work. That counts '
+                .'the providers of its subagents, of the default and small models, and of anything else the approved '
+                .'configuration leaves usable. Authorised real providers: %s. Simulated providers: %s. A real '
+                .'provider may cost money and nothing limits what one invocation spends, so the administrator names '
+                .'it in FACTORY_OPENCODE_AUTHORISED_PROVIDERS. No instruction was submitted.',
+            $agent,
+            self::listed($providers),
             self::listed($authorised),
             self::listed($simulated),
         ));
