@@ -6,7 +6,6 @@ use App\Enums\EngineeringInvocationState;
 use App\Enums\FactoryRequestStatus;
 use App\Enums\QualificationStrategy;
 use App\Enums\StrategyOutcome;
-use App\Execution\ImplementFeature;
 use App\Execution\MonotonicClock;
 use App\Execution\StrategyExecution;
 use App\Execution\StrategyExecutor;
@@ -14,6 +13,7 @@ use App\Execution\StrategyResolver;
 use App\Execution\StrategyResult;
 use App\Models\EngineeringInvocation;
 use App\Models\FactoryRequest;
+use App\Models\Repository;
 use App\OpenCode\CollectionOutcome;
 use App\OpenCode\EngineeringOperation;
 use App\OpenCode\EventJournal;
@@ -40,6 +40,8 @@ use App\Workspaces\WorkspaceManager;
 use Closure;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Schema;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Concerns\InspectsCandidates;
@@ -1164,23 +1166,51 @@ class DurableEngineeringInvocationTest extends TestCase
         $this->assertArrayNotHasKey('conclusion_retrieval', $this->recorded($outcome)->measurements['phases']);
     }
 
-    /** Everything between the strategy and the container is real here. */
-    public function test_a_feature_is_implemented_and_reviewed_through_the_runtime_in_two_sessions(): void
+    /**
+     * Everything between the strategy and the container is real here, and so is
+     * everything between it and the GitHub CLI.
+     */
+    public function test_a_feature_is_implemented_reviewed_and_published_through_the_runtime_in_three_sessions(): void
     {
         $review = 'ses_factoryreview00000000001';
+        $delivery = 'ses_factorydelivery000000001';
+        $token = 'github_pat_SYNTHETICcanary0123456789abcdef';
+        $published = null;
         $checkout = $this->workspace->repositoryPath;
         $this->request->update(['strategy' => QualificationStrategy::ImplementFeature->value]);
         $this->fakeDevContainerTooling($this->workspace, [
             'docker' => fn (array $arguments) => $this->inspectOnHost($arguments, $checkout) ?? $this->answerContainer($arguments),
         ]);
-        $this->app->bind(StrategyResolver::class, fn ($app) => new StrategyResolver($app, [
-            QualificationStrategy::ImplementFeature->value => ImplementFeature::class,
-        ]));
+        config()->set('factory.strategy.implement_feature.mode', 'pull_request');
+        $repository = Repository::factory()->enabled()->verified()->create([
+            'id' => $this->workspace->repositoryId, 'access_token' => $token,
+        ]);
+        DB::table('factory_requests')->where('id', $this->request->id)->update(['repository_id' => $repository->id]);
+        Process::fake(["'gh' *" => function ($process) use ($repository, &$published) {
+            $path = (string) last($this->record($process));
 
+            return Process::result((string) json_encode(match (true) {
+                str_contains($path, '/pulls?') => $published === null ? [] : [[
+                    'number' => 7, 'state' => 'open', 'merged_at' => null, 'base' => ['ref' => 'main'],
+                    'head' => ['ref' => $this->workspace->branch, 'sha' => $published, 'repo' => ['full_name' => $repository->name]],
+                ]],
+                str_contains($path, '/matching-refs/') => $published === null ? [] : [
+                    ['ref' => 'refs/heads/'.$this->workspace->branch, 'object' => ['sha' => $published]],
+                ],
+                default => [
+                    'id' => (int) $repository->github_id, 'full_name' => $repository->name,
+                    'clone_url' => $repository->clone_url, 'default_branch' => 'main',
+                ],
+            }));
+        }]);
+
+        $holding = fn (): int => count(array_filter($this->invocations, fn (array $process): bool => $process['arguments'][0] === 'docker'
+            && str_contains(implode("\n", array_map(strval(...), (array) $process['environment'])).$process['input'], $token)));
+        $heldBefore = [];
         $prompts = [];
         $this->collecting();
         $drain = $this->duringRequests;
-        $this->duringRequests = function (string $method, string $path) use ($drain, $checkout, &$prompts): void {
+        $this->duringRequests = function (string $method, string $path) use ($drain, $checkout, $holding, &$heldBefore, &$published, &$prompts): void {
             $drain($method, $path);
 
             if ($method !== 'POST' || ! str_ends_with($path, '/prompt')) {
@@ -1188,6 +1218,17 @@ class DurableEngineeringInvocationTest extends TestCase
             }
 
             $prompts[] = $path;
+            $heldBefore[] = $holding();
+
+            if (count($prompts) === 3) {
+                $published = $this->inGit($checkout, 'rev-parse', 'HEAD');
+                $this->fakeContainer['responses'][substr($path, 0, -strlen('/prompt')).'/message'] = $this->conversation([
+                    $this->finalMessage([], ['id' => 'msg_final3']),
+                ]);
+
+                return;
+            }
+
             $commit = count($prompts) === 1 ? $this->commitChange($checkout) : $this->inGit($checkout, 'rev-parse', 'HEAD');
             $checks = [['check' => 'The tests', 'outcome' => 'passed', 'detail' => 'They pass.']];
             $this->fakeContainer['responses'][substr($path, 0, -strlen('/prompt')).'/message'] = $this->conversation([
@@ -1202,7 +1243,7 @@ class DurableEngineeringInvocationTest extends TestCase
 
         $used = ['cost' => 0.01, 'tokens' => self::USED];
         $this->serve([
-            'POST /api/session' => [$this->answer($this->sessionObject($used)), $this->answer($this->sessionObject(['id' => $review] + $used))],
+            'POST /api/session' => [$this->answer($this->sessionObject($used)), $this->answer($this->sessionObject(['id' => $review] + $used)), $this->answer($this->sessionObject(['id' => $delivery] + $used))],
             '/api/session' => $this->answer([$this->sessionObject($used)]),
             '/api/session/'.self::SESSION => $this->answer($this->sessionObject($used)),
             '/api/session/'.$review => $this->answer($this->sessionObject(['id' => $review] + $used)),
@@ -1210,15 +1251,27 @@ class DurableEngineeringInvocationTest extends TestCase
             'POST /api/session/'.$review.'/agent' => ['status' => 204, 'body' => ''],
             'POST /api/session/'.$review.'/model' => ['status' => 204, 'body' => ''],
             '/api/session/'.$review.'/form' => $this->answer([]),
+            '/api/session/'.$delivery => $this->answer($this->sessionObject(['id' => $delivery] + $used)),
+            'POST /api/session/'.$delivery.'/prompt' => $this->answer(['id' => 'msg_y', 'type' => 'user', 'time' => ['created' => self::PROMPTED_AT]]),
+            'POST /api/session/'.$delivery.'/agent' => ['status' => 204, 'body' => ''],
+            'POST /api/session/'.$delivery.'/model' => ['status' => 204, 'body' => ''],
+            '/api/session/'.$delivery.'/form' => $this->answer([]),
         ], 'graceful');
 
         $result = app(StrategyExecutor::class)->execute($this->request);
 
-        $this->assertSame('candidate_accepted', $result->terminationReason, $result->toJson());
+        $this->assertSame('candidate_delivered', $result->terminationReason, $result->toJson());
         $this->assertSame(StrategyOutcome::Completed, $result->outcome);
-        $this->assertSame(['/api/session/'.self::SESSION.'/prompt', '/api/session/'.$review.'/prompt'], $prompts);
-        $this->assertSame([false, false], $this->request->engineeringInvocations()->pluck('publishing')->all());
-        $this->assertCount(2, $result->engineeringInvocationIds);
+        $this->assertSame([
+            '/api/session/'.self::SESSION.'/prompt', '/api/session/'.$review.'/prompt', '/api/session/'.$delivery.'/prompt',
+        ], $prompts);
+        $this->assertSame([false, false, true], $this->request->engineeringInvocations()->reorder('id')->pluck('publishing')->all());
+        $this->assertCount(3, $result->engineeringInvocationIds);
+        $this->assertSame('https://github.com/'.$repository->name.'/pull/7', $result->deliverables[1]['url']);
+
+        // No container is given the credential until the change has been accepted.
+        $this->assertSame([0, 0, 1], $heldBefore);
+        $this->assertStringNotContainsString($token, $result->toJson());
     }
 
     /*

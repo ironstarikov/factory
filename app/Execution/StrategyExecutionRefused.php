@@ -20,6 +20,9 @@ class StrategyExecutionRefused extends RuntimeException
 
     public const STRATEGY_NOT_IMPLEMENTED = 'strategy_not_implemented';
 
+    /** The administrator has switched it off. */
+    public const STRATEGY_DISABLED = 'strategy_disabled';
+
     public const NOT_CLAIMED = 'not_claimed';
 
     public const INVALID_IDENTITY = 'invalid_identity';
@@ -59,6 +62,13 @@ class StrategyExecutionRefused extends RuntimeException
         return new self(self::STRATEGY_NOT_IMPLEMENTED, sprintf(
             'The Factory recognises strategy [%s] and has no implementation that can execute it.',
             $strategy->value,
+        ));
+    }
+
+    public static function disabled(QualificationStrategy $strategy): self
+    {
+        return new self(self::STRATEGY_DISABLED, sprintf(
+            'Strategy [%s] is implemented, and the administrator has not enabled it.', $strategy->value,
         ));
     }
 

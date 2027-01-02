@@ -2,8 +2,10 @@
 
 namespace App\Console\Commands;
 
+use App\Enums\FeatureDelivery;
 use App\Enums\QualificationStrategy;
 use App\Execution\ExecutionTimeouts;
+use App\Execution\ImplementFeaturePolicy;
 use App\Execution\StrategyConstraints;
 use App\Execution\StrategyExecutionRefused;
 use App\OpenCode\DistributionTarget;
@@ -439,6 +441,7 @@ class FactoryDoctor extends Command
         $this->checkQualificationTimeouts();
         $this->checkExecutionTimeouts();
         $this->checkStrategyConstraints();
+        $this->checkFeatureDelivery();
         $this->reportProviderAuthorisation();
         $this->checkAiProvider();
     }
@@ -580,6 +583,42 @@ class FactoryDoctor extends Command
         if ($tooShort !== []) {
             $this->reportNote('Strategies with too little time for any engineering invocation', implode(', ', $tooShort));
         }
+    }
+
+    /**
+     * That what the administrator asks of ImplementFeature can be done.
+     *
+     * Switched off is the ordinary state of a host and not a problem.
+     */
+    private function checkFeatureDelivery(): void
+    {
+        try {
+            $policy = ImplementFeaturePolicy::configured();
+            $invocations = StrategyConstraints::for(QualificationStrategy::ImplementFeature->value)->maximumInvocations;
+        } catch (StrategyExecutionRefused $refusal) {
+            $this->reportFail('ImplementFeature', $refusal->getMessage());
+
+            return;
+        }
+
+        if ($policy->delivery === FeatureDelivery::Disabled) {
+            $this->reportNote('ImplementFeature', 'disabled, so its requests stop at "prepared"');
+
+            return;
+        }
+
+        if ($invocations < $policy->ordinaryInvocations()) {
+            $this->reportFail('ImplementFeature', sprintf(
+                'The [%s] mode takes at least %d invocations, and an execution may make %d.',
+                $policy->delivery->value, $policy->ordinaryInvocations(), $invocations,
+            ));
+
+            return;
+        }
+
+        $this->reportPass('ImplementFeature', sprintf(
+            '%s, with at most %d corrections', $policy->delivery->value, $policy->maximumCorrections,
+        ));
     }
 
     /**

@@ -16,7 +16,8 @@ abstract class TestCase extends BaseTestCase
      * into a credential, and stands in for the synthetic one a fixture provides.
      * A test that wants a credential supplies its own after this.
      *
-     * The same goes for what qualifies, which real providers may be paid, and for the timeouts
+     * The same goes for what qualifies, which real providers may be paid, whether
+     * features are implemented and published, and for the timeouts
      * without which no strategy is executed from the queue.
      */
     protected function refreshApplication(): void
@@ -32,6 +33,8 @@ abstract class TestCase extends BaseTestCase
 
         config()->set([
             'factory.opencode.invocation.authorised_providers' => [],
+            'factory.strategy.implement_feature.mode' => 'disabled',
+            'factory.strategy.implement_feature.maximum_corrections' => 1,
             'factory.execution.job_timeout' => 19800,
             'queue.connections.database.retry_after' => 20400,
             'factory.qualification.lease' => 21600,

@@ -33,7 +33,7 @@ use Throwable;
  * repository's source at the effective reference qualification was admitted
  * against, provisions the development environment that checkout declares, and
  * records the result on the request. Then, if the Factory has an
- * implementation of the strategy, it hands the request to
+ * implementation of the strategy that is enabled, it hands the request to
  * {@see StrategyExecutor}. A strategy the Factory only recognises leaves the
  * request `prepared`: it has an environment, and nothing has been attempted in
  * it. This job grants no permission to publish and holds no methodology.
@@ -165,9 +165,9 @@ class ExecuteFactoryRequest implements ShouldQueue
             return;
         }
 
-        $executable = $strategies->implements($request->strategy);
+        $unavailable = $strategies->unavailable($request->strategy);
 
-        if ($executable && ! $this->timeoutsPermitExecution($request)) {
+        if ($unavailable === null && ! $this->configurationPermitsExecution($request, $strategies)) {
             return;
         }
 
@@ -198,11 +198,11 @@ class ExecuteFactoryRequest implements ShouldQueue
             return;
         }
 
-        if (! $executable) {
-            Log::info('Left a factory request prepared: its strategy has no implementation to execute.', [
+        if ($unavailable !== null) {
+            Log::info('Left a factory request prepared: its strategy is not one the Factory executes.', [
                 'factory_request_id' => $request->id,
                 'strategy' => $request->strategy,
-                'reason' => StrategyExecutionRefused::STRATEGY_NOT_IMPLEMENTED,
+                'reason' => $unavailable,
             ]);
 
             return;
@@ -212,14 +212,17 @@ class ExecuteFactoryRequest implements ShouldQueue
     }
 
     /**
-     * Whether this attempt has time for the strategy, and the queue would wait for it.
+     * Whether the strategy's own settings are usable, this attempt has time for
+     * it, and the queue would wait for that.
      *
      * Asked before anything is claimed, so a refused request stays `qualified`
      * and can be dispatched again once the configuration is put right.
      */
-    private function timeoutsPermitExecution(FactoryRequest $request): bool
+    private function configurationPermitsExecution(FactoryRequest $request, StrategyResolver $strategies): bool
     {
         try {
+            $strategies->resolve($request->strategy);
+
             $problem = ExecutionTimeouts::for(
                 (string) $request->strategy, $this->timeout, $this->job?->getConnectionName(),
             )->problem();

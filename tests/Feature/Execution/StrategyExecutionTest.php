@@ -60,12 +60,14 @@ class StrategyExecutionTest extends TestCase
     |--------------------------------------------------------------------------
     */
 
-    public function test_no_recognised_strategy_has_a_production_implementation_yet(): void
+    public function test_no_recognised_strategy_is_executed_by_default(): void
     {
         foreach (QualificationStrategy::cases() as $strategy) {
             $request = $this->preparedRequest($strategy);
 
-            $this->assertRefused(StrategyExecutionRefused::STRATEGY_NOT_IMPLEMENTED, $request);
+            $this->assertRefused($strategy === QualificationStrategy::ImplementFeature
+                ? StrategyExecutionRefused::STRATEGY_DISABLED
+                : StrategyExecutionRefused::STRATEGY_NOT_IMPLEMENTED, $request);
         }
     }
 

@@ -158,6 +158,51 @@ class QueuedStrategyExecutionTest extends TestCase
         )->once();
     }
 
+    public function test_a_feature_is_prepared_and_not_executed_while_that_is_switched_off(): void
+    {
+        Log::spy();
+
+        $request = $this->work($this->qualifiedRequest(QualificationStrategy::ImplementFeature));
+
+        $this->assertSame(FactoryRequestStatus::Prepared, $request->status);
+        $this->assertNull($request->strategy_execution_id);
+        $this->assertNothingFailed();
+        Log::shouldHaveReceived('info')->withArgs(
+            fn (string $message, array $context): bool => ($context['reason'] ?? null) === 'strategy_disabled',
+        )->once();
+
+        // Switching it on is for what is prepared from then on.
+        $this->assertSame(
+            FactoryRequestStatus::Prepared, $this->work($request, ['factory.strategy.implement_feature.mode' => 'local'])->status,
+        );
+        $this->assertNull($request->strategy_execution_id);
+    }
+
+    /** @param  array<string, mixed>  $settings */
+    #[DataProvider('unusableFeatureSettings')]
+    public function test_a_feature_is_not_even_prepared_under_settings_nobody_can_act_on(array $settings): void
+    {
+        $request = $this->work($this->qualifiedRequest(QualificationStrategy::ImplementFeature), $settings);
+
+        $this->assertSame(FactoryRequestStatus::Qualified, $request->status);
+        $this->assertSame([], $this->workspaces->checkouts);
+        $this->assertFailedOnceWith(StrategyExecutionRefused::class);
+    }
+
+    public static function unusableFeatureSettings(): array
+    {
+        $mode = 'factory.strategy.implement_feature.mode';
+        $corrections = 'factory.strategy.implement_feature.maximum_corrections';
+
+        return [
+            'a misspelt mode' => [[$mode => 'pull-request']],
+            'no mode' => [[$mode => null]],
+            'a negative number of corrections' => [[$mode => 'local', $corrections => '-1']],
+            'corrections that are not a number' => [[$mode => 'local', $corrections => 'some']],
+            'no number of corrections' => [[$mode => 'local', $corrections => null]],
+        ];
+    }
+
     public function test_a_request_already_prepared_is_not_executed_when_its_strategy_gets_an_implementation(): void
     {
         $request = $this->work($this->qualifiedRequest());

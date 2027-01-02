@@ -35,9 +35,9 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 economic accounting | **Implemented** |
 | OpenCode 2 publishing capabilities | **Implemented** |
 | Strategy execution foundation | **Implemented** |
-| Queued strategy execution | **Implemented** — no strategy is enabled, so every request still stops at `prepared` |
-| `ImplementFeature`, up to a reviewed local candidate | **Implemented, not enabled** |
-| Correction, remote delivery and the other engineering strategies | Not implemented |
+| Queued strategy execution | **Implemented** — no strategy is enabled by default, so every request still stops at `prepared` |
+| `ImplementFeature`, with correction and verified delivery | **Implemented, disabled by default**, and not yet exercised live |
+| The other engineering strategies | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
 
@@ -1243,7 +1243,7 @@ Without that flag these tests skip themselves. There is no benchmarking framewor
 
 `App\Jobs\ExecuteFactoryRequest` is where qualified work arrives and acquires somewhere to work. It claims the request, checks out its registered repository at the effective reference the request was admitted against, provisions the development environment that checkout declares, and records the result. Then, in the same job, it hands the request to [strategy execution](#strategy-execution).
 
-**A strategy the Factory has not implemented leaves the request `prepared`.** That is every strategy today. The reason is logged (`strategy_not_implemented`), the job succeeds, and nothing is executed later by itself: a request prepared before an implementation existed is not picked up when one does.
+**A strategy the Factory has not implemented, or that is switched off, leaves the request `prepared`.** By default that is every strategy. The reason is logged (`strategy_not_implemented` or `strategy_disabled`), the job succeeds, and nothing is executed later by itself: a request prepared before an implementation existed or was enabled is not picked up when it is.
 
 It takes nothing but a request ID, and is independently dispatchable and testable:
 
@@ -1257,7 +1257,7 @@ ExecuteFactoryRequest::dispatch($factoryRequest->id);
 
 The order is the design. Everything cheap and reversible happens before anything expensive and external.
 
-1. **Eligibility.** The request exists, is `qualified`, carries a supported strategy, and carries a decision that is an acceptance. A delivery failing any of these is logged and acknowledged — redelivery cannot make them true. If the strategy can be executed, its limits and the [timeouts](#timeouts) have to allow it, or the job fails here.
+1. **Eligibility.** The request exists, is `qualified`, carries a supported strategy, and carries a decision that is an acceptance. A delivery failing any of these is logged and acknowledged — redelivery cannot make them true. If the strategy can be executed, its settings, its limits and the [timeouts](#timeouts) have to allow it, or the job fails here.
 2. **Claim**, atomically. One conditional `UPDATE` moves the request to `preparing`, records `execution_received_at` and reserves a `workspace_id`. Nothing external has happened yet; not even a directory exists.
 3. **Preflight the repository**, from persisted registry facts alone: the association exists, the registration is enabled, it has a recorded successful verification, it has a stored credential, and the persisted effective reference is syntactically valid. No GitHub call, no clone, no credential decryption, no AI.
 4. **Record the workspace location** — derived from the identifier and the configured root — *before* the workspace exists.
@@ -1356,7 +1356,7 @@ Administrative disabling is a gate on *beginning* work, not a kill switch: a rep
 
 ## Strategy execution
 
-The foundation an engineering strategy runs on. `ExecuteFactoryRequest` calls it for the request it has just prepared. **No strategy is enabled yet**, so today it is never called. One is [implemented](#implementfeature).
+The foundation an engineering strategy runs on. `ExecuteFactoryRequest` calls it for the request it has just prepared. **No strategy is enabled by default.** One is [implemented](#implementfeature).
 
 ```php
 $result = app(StrategyExecutor::class)->execute($request);                 // App\Execution
@@ -1398,7 +1398,7 @@ Implementations are resolved from the container, so collaborators are constructo
 
 ### Resolution
 
-`QualificationStrategy` says what the Factory can **recognise**. `App\Execution\StrategyResolver` holds an explicit list of what it can **execute**, currently empty: [`ImplementFeature`](#implementfeature) exists and is not in it. A recognised strategy without an implementation is refused by name (`strategy_not_implemented`), an unknown identifier is refused as `unrecognised_strategy`, and neither falls back to anything. Resolution happens before the claim, so a refused request stays `prepared` and can be executed once an implementation exists.
+`QualificationStrategy` says what the Factory can **recognise**. `App\Execution\StrategyResolver` holds an explicit list of what it can **execute**, which is [`ImplementFeature`](#implementfeature) alone. A recognised strategy without an implementation is refused by name (`strategy_not_implemented`), one that is switched off as `strategy_disabled`, an unknown identifier is refused as `unrecognised_strategy`, and none of them falls back to anything. Resolution happens before the claim, so a refused request stays `prepared`.
 
 Qualification and preparation are unchanged: a request is still accepted and prepared for a strategy that cannot be executed yet.
 
@@ -1475,7 +1475,7 @@ Nothing is cleared, retried or recovered. Every invocation the execution made is
 ### What a strategy is not given
 
 - **Permission to spend.** Every provider an invocation could use has to be [authorised](#authorising-a-real-provider) or simulated, or the invocation is refused.
-- **Permission to publish.** That is given to one invocation at a time, and neither the queue nor the choice of strategy gives it.
+- **Permission to publish.** That is given to one invocation at a time. Neither the queue, nor the choice of strategy, nor anything in a request gives it; `ImplementFeature` gives it to its last invocation in the [mode](#implementfeature) that asks for it.
 - **An earlier end.** Disabling a repository refuses an execution that has not begun and does not stop one that has.
 
 ### Strategy result
@@ -1517,28 +1517,57 @@ It changes nothing about how the invocation is judged, recorded or accounted for
 
 ## ImplementFeature
 
-`App\Execution\ImplementFeature` implements one requested change and has it reviewed. What it accepts is a **commit on the workspace's local branch**. It does not publish, correct or retry.
+`App\Execution\ImplementFeature` implements one requested change, has it reviewed, and delivers what was accepted if the administrator asks for that. What it accepts is **one commit**, and what it delivers is that commit or nothing.
 
-**It is not enabled.** `StrategyResolver` does not list it, so an `ImplementFeature` request still stops at `prepared` until correction and delivery exist.
+**It is disabled by default.** The administrator chooses what it does:
+
+| `FACTORY_IMPLEMENT_FEATURE_MODE` | What happens | `completed` means |
+| --- | --- | --- |
+| `disabled` (default) | Requests are qualified and prepared, and stop there | — |
+| `local` | An accepted commit in the Factory's workspace. Nothing is published | The commit was accepted |
+| `pull_request` | The accepted commit is published as a pull request | The commit was accepted **and** GitHub was seen to hold it in an open pull request |
+
+The mode is the only thing that authorises publishing. A request, its qualification, the repository's registration and the providers that may be paid have no part in it. Any other value refuses the execution before anything is prepared, and the request stays `qualified`. Enabling a mode executes what is prepared from then on. Requests that were already `prepared` are not picked up.
+
+### The workflow
 
 1. **Inspect the checkout.** It has to be at the commit and branch it was prepared on.
-2. **Engineering**, in a new session: explore, plan, implement, test, review, commit locally, and report.
+2. **Engineering**: explore, plan, implement, test, review, commit locally, and report.
 3. **Inspect what is there**, whatever the report says.
-4. **Review**, in another new session. The reviewer gets the original request and the two commits, and is not told what the engineer reported.
+4. **Review.** The reviewer gets the original request and the two commits, and is not told what the engineer reported.
 5. **Inspect again**, and decide.
+6. **Correct**, if the review requires changes, names something to act on and the allowance permits it. Then steps 3 to 5 again, for the whole change.
+7. **Deliver**, in the `pull_request` mode: inspect once more, publish, inspect again, and compare what GitHub holds with what was accepted.
 
-The instructions are in `resources/strategies/implement-feature`. The request goes into them verbatim and its context as JSON; no model rewrites either. Publishing is disabled for both invocations.
+Every invocation has a new session. Only the one in step 7 may publish, and no container holds the repository credential before it.
+
+| Path | `local` | `pull_request` |
+| --- | --- | --- |
+| Accepted at the first review | 2 invocations | 3 |
+| Each correction | 2 more | 2 more |
+| The most, with the default allowance | 4 | 5 |
+
+The instructions are in `resources/strategies/implement-feature`. The request goes into them verbatim and its context as JSON; no model rewrites either.
 
 | Setting | Default |
 | --- | --- |
-| `FACTORY_IMPLEMENT_FEATURE_AGENT`, `FACTORY_IMPLEMENT_FEATURE_MODEL` | `factory-primary`, with its own model |
+| `FACTORY_IMPLEMENT_FEATURE_MAXIMUM_CORRECTIONS` | `1`. `0` disables correction |
+| `FACTORY_IMPLEMENT_FEATURE_AGENT`, `FACTORY_IMPLEMENT_FEATURE_MODEL` | `factory-primary`, with its own model. Also corrects and delivers |
 | `FACTORY_IMPLEMENT_FEATURE_REVIEW_AGENT`, `FACTORY_IMPLEMENT_FEATURE_REVIEW_MODEL` | `factory-primary`, with its own model |
 
-Both have to be **primary** agents of the OpenCode configuration. `factory-reviewer` is a subagent and cannot be selected.
+Both have to be **primary** agents of the OpenCode configuration. `factory-reviewer` is a subagent and cannot be selected. The [limits](#limits) hold for the whole execution, and `factory:doctor` checks that they allow the mode at least its ordinary path.
+
+### Correction
+
+Only a usable review that says `changes_required` and has a blocking finding or an unresolved requirement is corrected. An inconclusive or malformed review, a failed or uncertain invocation and a candidate that changed end the execution as they always did.
+
+The engineer is given the original request, the source and candidate commits, the reviewer's objections and the previous engineer's report. Minor findings are left out. It commits on top of the candidate.
+
+The next reviewer judges the whole change from the source commit again. It is told what was found before, as something more to verify. An acceptance has to name the new commit; `reviews` in the result lists every verdict with the commit it was about.
 
 ### What acceptance takes
 
-All of it:
+All of it, of the same revision:
 
 | Established by | What |
 | --- | --- |
@@ -1550,15 +1579,41 @@ All of it:
 
 The result keeps these apart as `observed`, `reported_by_engineer` and `reported_by_reviewer`. Callers get verdicts, counts and commits, in the Factory's own words. Findings, summaries and limitations as the agents wrote them are in `diagnostics`, which the API does not serve.
 
+### What delivery takes
+
+Publishing uses the [publishing capability](#publishing-capabilities--opencode-2) as it is, including who pushes, how the credential travels and how GitHub is asked afterwards. The agent is given the commits and the branch, and not the request or the findings; it describes the change from the diff.
+
+An invocation that succeeded and a publication that was `verified` are not enough, because the second only says that something changed. All of this has to hold:
+
+- the invocation completed, was recorded, its server was confirmed stopped and the credential is accounted for;
+- the checkout is exactly as it was accepted;
+- the repository and the branch are the ones that were authorised, and the branch is at the accepted commit;
+- there is a pull request from it that is open, at the accepted commit, and to the authorised base.
+
+`acceptance_evidence.delivery` says how that went, separately from the acceptance:
+
+| `outcome` | Meaning |
+| --- | --- |
+| `not_required` | The mode does not publish. |
+| `not_attempted` | Nothing was accepted, or something prevented the publishing invocation from beginning. |
+| `delivered` | All of the above. |
+| `not_delivered` | It is known not to be delivered. `remote_state` is `incomplete`, `incorrect`, or `as_accepted` when something other than GitHub was wrong, and `problems` names what was. |
+| `not_established` | GitHub could not be asked, or it is uncertain what the publishing invocation did. |
+
+**What was accepted stays accepted.** When delivery fails, the candidate is still offered with `accepted: true`, and the objective is not completed. Its `published` is `null` when nobody knows. Nothing is retried, and no branch or pull request is deleted, closed or reverted: what is there is evidence.
+
+**This detects an incorrect delivery and does not prevent one.** An agent with the credential can attempt whatever the PAT and the repository's rules allow; see [what the policies do](#what-the-policies-do-and-what-they-do-not).
+
 ### How else it ends
 
 | Outcome | `termination_reason` |
 | --- | --- |
-| `unsuccessful` | `candidate_not_valid`, `objective_not_achieved`, `verification_failed`, `review_requires_changes`, `review_inconclusive`, `review_conclusion_not_usable`, `verification_not_established`, `candidate_changed_during_review`, `engineering_` or `review_conclusion_unavailable`, `engineering_` or `review_deadline_reached`, or the [limit](#limits) that was reached |
-| `failed` | `request_too_large`, `workspace_not_as_prepared`, `candidate_not_inspected`, `review_not_independent`, `engineering_` or `review_not_begun`, `engineering_` or `review_invocation_failed`, and `engineering_` or `review_conclusion_unavailable` when the runtime did not answer for it |
+| `unsuccessful`, without an acceptance | `candidate_not_valid`, `candidate_not_corrected`, `objective_not_achieved`, `verification_failed`, `review_requires_changes`, `correction_limit_reached`, `correction_too_large`, `review_inconclusive`, `review_conclusion_not_usable`, `verification_not_established`, `candidate_changed_during_review`, `…_conclusion_unavailable`, `…_deadline_reached`, or the [limit](#limits) that was reached |
+| `unsuccessful`, with one | `candidate_changed_before_delivery`, `candidate_changed_during_delivery`, `delivery_incomplete`, `delivery_incorrect`, `delivery_deadline_reached`, or the [limit](#limits) that was reached |
+| `failed` | `request_too_large`, `workspace_not_as_prepared`, `candidate_not_inspected`, `review_not_independent`, `delivery_not_verified`, `…_not_begun`, `…_invocation_failed`, and `…_conclusion_unavailable` when the runtime did not answer for it |
 | `interrupted` | `engineering_unresolved` |
 
-The checkout, its commits and everything established up to then are kept in every case.
+`…` is `engineering`, `correction`, `review` or, except for a conclusion, `delivery`. The checkout, its commits and everything established up to then are kept in every case.
 
 ### What it does not establish
 
@@ -1566,8 +1621,20 @@ The checkout, its commits and everything established up to then are kept in ever
 - **Which command supports which check.** That some command exited zero is observed. That it was the test suite is the agent's word; the Factory does not run the suite again.
 - **That nobody cheated.** Git is asked inside the container, because a checkout an agent could configure can make Git run commands, and on the host they would run as the Factory. An agent that set out to falsify Git's answers there could. Telling the reviewer not to change anything is an instruction, and the last inspection is what detects that it did. Neither is a sandbox.
 - **What is in files preparation left uncommitted, or that Git ignores.** The first are compared by name, the second not at all.
-- **A request above `FACTORY_OPENCODE_MAX_PROMPT_BYTES`** (64 KiB with the instructions) is refused rather than shortened, although intake accepts far larger ones.
+- **What GitHub holds later, or elsewhere.** It is asked once, about this branch, and answers with one pull request: the newest that is open. A second one from the same branch, or one opened in another repository, is not noticed.
+- **What a pull request says.** Its title and body are the agent's and are not checked.
+- **A request above `FACTORY_OPENCODE_MAX_PROMPT_BYTES`** (64 KiB with the instructions) is refused rather than shortened, although intake accepts far larger ones. Findings that do not fit end the execution as `correction_too_large`.
 - A Factory process that dies loses a conclusion that was not yet recorded. The commit, the invocation and its evidence remain.
+
+### Before live acceptance
+
+`ImplementFeature` has not been run with a paid provider or against GitHub. Before it is:
+
+1. Authorise the run, and its [providers](#authorising-a-real-provider), explicitly.
+2. Register a disposable repository whose Dev Container has Git, its HTTPS transport, the development user's toolchain and, for `pull_request`, `gh`.
+3. Scope its PAT to that one repository and protect its default branch.
+4. Set an expenditure threshold for the run. A model without a declared price makes the cost unknown, and nothing is admitted after the first invocation then.
+5. Run the `local` mode first, then `pull_request`, and read `factory:doctor` after each change of mode. Restart the workers so that they see it.
 
 ## Implementation scope
 
@@ -7536,8 +7603,9 @@ merges nothing and retries nothing itself.
 php artisan factory:opencode:invoke <request> --agent=factory-primary --file=task.txt --publish
 ```
 
-In code it is the `publish` argument of `EngineeringOperation::invoke()`. There is
-no configuration switch, and no prompt text has any effect. The decision is
+In code it is the `publish` argument of `EngineeringOperation::invoke()`. The
+caller decides for each invocation: a person with `--publish`, or
+[`ImplementFeature`](#implementfeature) in its `pull_request` mode. No prompt text has any effect. The decision is
 recorded on the invocation (`publishing`) before anything happens.
 
 Authorisation is refused, with no record and no container command, unless:

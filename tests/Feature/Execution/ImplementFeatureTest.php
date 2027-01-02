@@ -5,10 +5,10 @@ namespace Tests\Feature\Execution;
 use App\Enums\EngineeringInvocationState;
 use App\Enums\FactoryRequestStatus;
 use App\Enums\QualificationStrategy;
-use App\Execution\ImplementFeature;
 use App\Execution\StrategyExecution;
 use App\Execution\StrategyExecutor;
 use App\Execution\StrategyResolver;
+use App\GitHub\PullRequest;
 use App\Jobs\ExecuteFactoryRequest;
 use App\Models\FactoryRequest;
 use App\OpenCode\EngineeringOperation;
@@ -19,6 +19,9 @@ use App\OpenCode\InvocationConclusion;
 use App\OpenCode\InvocationOutcome;
 use App\OpenCode\OpenCodeException;
 use App\OpenCode\PromptSubmission;
+use App\OpenCode\Publication;
+use App\OpenCode\PublishingGrant;
+use App\OpenCode\RemoteWork;
 use App\OpenCode\ServerShutdown;
 use App\OpenCode\SupervisedExecution;
 use Closure;
@@ -37,17 +40,27 @@ use Tests\Doubles\ScriptedEngineering;
 use Tests\TestCase;
 
 /**
- * Implementing a feature: what is asked of whom, and what it takes to accept
- * what comes back.
+ * Implementing a feature: what is asked of whom, what it takes to accept what
+ * comes back, and what it takes to say that it was delivered.
  *
- * The agents are scripted. Their work is real commits in a real checkout, and
- * the executor, the limits, the evidence and the inspection are the real ones.
+ * The agents are scripted, and so is GitHub. Their work is real commits in a
+ * real checkout, and the executor, the limits, the evidence and the inspection
+ * are the real ones.
  */
 class ImplementFeatureTest extends TestCase
 {
     use InspectsCandidates, InspectsTheDatabaseQueue, PreparesInvocationEvidence, PreparesWorkspacesForExecution, RefreshDatabase;
 
     private const REQUEST = "Export invoices as CSV.\n\nKeep {{candidate}} and \"quotes\" — exactly.";
+
+    private const REJECTION = [
+        'verdict' => 'changes_required',
+        'findings' => [
+            ['severity' => 'blocking', 'location' => 'app.txt:1', 'problem' => 'canary-problem {{candidate}}', 'action' => 'canary-action'],
+            ['severity' => 'minor', 'location' => null, 'problem' => 'canary-minor', 'action' => 'canary-later'],
+        ],
+        'unresolved_requirements' => ['canary-missing'],
+    ];
 
     private ScriptedEngineering $engineering;
 
@@ -58,6 +71,12 @@ class ImplementFeatureTest extends TestCase
 
     /** What the reviewer does to it, which should be nothing. */
     private Closure $duringReview;
+
+    /** What the publishing agent does to it, which should be nothing. */
+    private Closure $duringDelivery;
+
+    /** What GitHub holds afterwards, or null when it does not answer. @var Closure(string): ?RemoteWork */
+    private Closure $remote;
 
     protected function setUp(): void
     {
@@ -70,15 +89,15 @@ class ImplementFeatureTest extends TestCase
 
             return $this->createCheckout($path, $branch);
         };
-        $this->work = fn () => $this->commitChange($this->checkout);
+        $this->work = fn () => $this->commitChange($this->checkout, 'work '.count($this->engineering->asked));
         $this->duringReview = fn () => null;
+        $this->duringDelivery = fn () => null;
+        $this->remote = fn (string $commit) => new RemoteWork($commit, $this->pullRequest($commit));
 
         Process::preventStrayProcesses();
         Process::fake(["'docker' *" => fn ($process) => $this->inspectOnHost($process->command, $this->checkout)]);
 
-        $this->app->bind(StrategyResolver::class, fn ($app) => new StrategyResolver($app, [
-            QualificationStrategy::ImplementFeature->value => ImplementFeature::class,
-        ]));
+        config()->set('factory.strategy.implement_feature.mode', 'local');
         $this->agents();
     }
 
@@ -126,6 +145,9 @@ class ImplementFeatureTest extends TestCase
                 'findings' => ['blocking' => 0, 'minor' => 1],
                 'unresolved_requirements' => 0,
             ],
+            'corrections' => ['allowed' => 1, 'made' => 0],
+            'reviews' => [['commit' => $commit, 'verdict' => 'accepted', 'findings' => ['blocking' => 0, 'minor' => 1]]],
+            'delivery' => ['required' => 'local', 'outcome' => 'not_required'],
         ], $result['acceptance_evidence']);
         $this->assertSame([[
             'type' => 'local_candidate', 'branch' => $request->workingBranch(), 'commit' => $commit,
@@ -144,9 +166,9 @@ class ImplementFeatureTest extends TestCase
 
     public function test_both_agents_are_given_the_request_as_it_was_submitted_and_neither_may_publish(): void
     {
-        config()->set('factory.strategy.implement_feature', [
-            'engineering' => ['agent' => 'builder', 'model' => 'sim/strong'],
-            'review' => ['agent' => 'critic', 'model' => null],
+        config()->set([
+            'factory.strategy.implement_feature.engineering' => ['agent' => 'builder', 'model' => 'sim/strong'],
+            'factory.strategy.implement_feature.review' => ['agent' => 'critic', 'model' => null],
         ]);
 
         $request = $this->executed();
@@ -302,7 +324,10 @@ class ImplementFeatureTest extends TestCase
         $blocking = [['severity' => 'blocking', 'location' => 'app.txt:1', 'problem' => 'It loses data.', 'action' => 'Keep it.']];
 
         return [
-            'changes required' => [['verdict' => 'changes_required', 'findings' => $blocking], 'unsuccessful', 'review_requires_changes'],
+            // Something failed, and nobody said what to do about it.
+            'changes required for nothing in particular' => [
+                ['verdict' => 'changes_required', 'verification' => [['check' => 'tests', 'outcome' => 'failed']]], 'unsuccessful', 'review_requires_changes',
+            ],
             'inconclusive' => [['verdict' => 'inconclusive'], 'unsuccessful', 'review_inconclusive'],
             'none' => [InvocationConclusion::MISSING, 'unsuccessful', 'review_conclusion_unavailable'],
             'from somebody else' => [InvocationConclusion::NOT_ATTRIBUTABLE, 'unsuccessful', 'review_conclusion_unavailable'],
@@ -331,6 +356,421 @@ class ImplementFeatureTest extends TestCase
         $this->agents(reviewOutcome: ['session' => 'ses_1']);
 
         $this->assertEnded($this->executed(), 'failed', 'review_not_independent', invocations: 2);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Correction
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_a_rejected_candidate_is_corrected_and_reviewed_again_as_a_whole(): void
+    {
+        $this->agents(reviewer: self::REJECTION, then: [4 => []]);
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, 'completed', 'candidate_accepted', invocations: 4);
+        [$first, $second] = [$this->inGit($this->checkout, 'rev-parse', 'HEAD~1'), $this->candidateCommit()];
+        $evidence = $request->strategy_result['acceptance_evidence'];
+        $this->assertSame(['allowed' => 1, 'made' => 1], $evidence['corrections']);
+        $this->assertSame([[$first, 'changes_required'], [$second, 'accepted']], array_map(
+            fn (array $review): array => [$review['commit'], $review['verdict']], $evidence['reviews'],
+        ));
+        $this->assertSame([$second, 2], [$evidence['observed']['candidate_commit'], $evidence['observed']['commits']]);
+        $this->assertSame([$second, true], [
+            $request->strategy_result['deliverables'][0]['commit'], $request->strategy_result['deliverables'][0]['accepted'],
+        ]);
+        $this->assertSame([], $request->strategy_result['unresolved_requirements']);
+
+        // Nobody continues a session, and nobody may publish.
+        $this->assertSame([null, null, null, null], array_column($this->engineering->asked, 'sessionId'));
+        $this->assertSame([false, false, false, false], array_column($this->engineering->asked, 'publish'));
+
+        [, , $correction, $review] = array_column($this->engineering->asked, 'prompt');
+
+        foreach ([self::REQUEST, $request->source_commit, $first, 'canary-problem {{candidate}}', 'canary-action', 'canary-missing', 'canary-engineer-summary'] as $given) {
+            $this->assertStringContainsString($given, $correction);
+        }
+
+        // It is asked about everything since the source, and told what was found before.
+        $this->assertStringContainsString("git diff {$request->source_commit} {$second}", $review);
+        $this->assertStringContainsString('canary-problem {{candidate}}', $review);
+        $this->assertStringContainsString($first, $review);
+        $this->assertStringNotContainsString('canary-engineer', $review);
+        $this->assertStringNotContainsString('canary-minor', $correction.$review);
+        $this->assertStringNotContainsString('earlier-findings', $this->engineering->asked[1]['prompt']);
+    }
+
+    #[DataProvider('correctionAllowances')]
+    public function test_a_candidate_that_keeps_being_rejected_is_corrected_as_often_as_is_allowed(
+        int|string $allowed, int $made, string $reason,
+    ): void {
+        config()->set('factory.strategy.implement_feature.maximum_corrections', $allowed);
+        $this->agents(reviewer: self::REJECTION);
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, 'unsuccessful', $reason, invocations: 2 + 2 * $made);
+        $this->assertSame(['allowed' => (int) $allowed, 'made' => $made], $request->strategy_result['acceptance_evidence']['corrections']);
+        $this->assertCount($made + 1, $request->strategy_result['acceptance_evidence']['reviews']);
+        $this->assertSame([$this->candidateCommit(), false], [
+            $request->strategy_result['deliverables'][0]['commit'], $request->strategy_result['deliverables'][0]['accepted'],
+        ]);
+    }
+
+    public static function correctionAllowances(): array
+    {
+        return [
+            'never' => ['0', 0, 'review_requires_changes'],
+            'once' => [1, 1, 'correction_limit_reached'],
+            'twice' => ['2', 2, 'correction_limit_reached'],
+        ];
+    }
+
+    /** @param  array<string, mixed>  $turn */
+    #[DataProvider('correctionsThatComeToNothing')]
+    public function test_a_correction_that_cannot_be_relied_on_is_not_reviewed_and_loses_nothing(
+        Closure $work, array $turn, string $outcome, string $reason,
+    ): void {
+        $this->work = function () use ($work): void {
+            count($this->engineering->asked) === 1
+                ? $this->commitChange($this->checkout)
+                : $work->bindTo($this, self::class)();
+        };
+        $this->agents(reviewer: self::REJECTION, then: [3 => $turn]);
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, $outcome, $reason, invocations: 3);
+        $evidence = $request->strategy_result['acceptance_evidence'];
+        $this->assertSame(['allowed' => 1, 'made' => 1], $evidence['corrections']);
+        $this->assertSame('changes_required', $evidence['reviews'][0]['verdict']);
+        $this->assertSame('canary-problem {{candidate}}', $request->strategy_result['diagnostics']['revisions'][0]['review']['report']['findings'][0]['problem']);
+        $this->assertNotContains(true, array_column($request->strategy_result['deliverables'], 'accepted'));
+    }
+
+    public static function correctionsThatComeToNothing(): array
+    {
+        $commit = fn () => $this->commitChange($this->checkout, 'corrected');
+
+        return [
+            'nothing was corrected' => [function () {}, [], 'unsuccessful', 'candidate_not_corrected'],
+            'it was left uncommitted' => [
+                fn () => file_put_contents($this->checkout.'/app.txt', 'more'), [], 'unsuccessful', 'candidate_not_valid',
+            ],
+            'it reports a failed check' => [
+                $commit, ['conclusion' => ['verification' => [['check' => 'tests', 'outcome' => 'failed']]]], 'unsuccessful', 'verification_failed',
+            ],
+            'it reports nothing' => [
+                $commit, ['conclusion' => InvocationConclusion::MISSING], 'unsuccessful', 'correction_conclusion_unavailable',
+            ],
+            'it failed' => [$commit, ['state' => ExecutionOutcome::FAILED], 'failed', 'correction_invocation_failed'],
+            'nobody knows what it did' => [
+                $commit, ['submission' => PromptSubmission::UNCERTAIN], 'interrupted', 'engineering_unresolved',
+            ],
+        ];
+    }
+
+    public function test_an_acceptance_of_the_earlier_revision_does_not_accept_the_corrected_one(): void
+    {
+        $this->agents(reviewer: self::REJECTION, then: [4 => ['conclusion' => fn () => [
+            'candidate_commit' => $this->inGit($this->checkout, 'rev-parse', 'HEAD~1'),
+        ]]]);
+
+        $this->assertEnded($this->executed(), 'unsuccessful', 'review_conclusion_not_usable', invocations: 4);
+    }
+
+    public function test_a_second_review_in_any_earlier_session_is_not_an_independent_one(): void
+    {
+        $this->agents(reviewer: self::REJECTION, then: [4 => ['session' => 'ses_2']]);
+
+        $this->assertEnded($this->executed(), 'failed', 'review_not_independent', invocations: 4);
+    }
+
+    public function test_findings_too_large_to_be_passed_on_end_it_with_the_review_kept(): void
+    {
+        config()->set('factory.opencode.invocation.max_prompt_bytes', 12000);
+        $this->agents(reviewer: ['unresolved_requirements' => [str_repeat('x', 9000)]] + self::REJECTION);
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, 'unsuccessful', 'correction_too_large', invocations: 2);
+        $this->assertSame('changes_required', $request->strategy_result['acceptance_evidence']['reported_by_reviewer']['verdict']);
+    }
+
+    /** @param  array<string, mixed>  $limits */
+    #[DataProvider('limitsDuringCorrection')]
+    public function test_a_limit_that_prevents_a_correction_or_its_review_keeps_what_was_established(
+        array $limits, string $reason, int $invocations, ?string $verdict,
+    ): void {
+        config()->set($limits);
+        $this->agents(reviewer: self::REJECTION);
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, 'unsuccessful', $reason, invocations: $invocations);
+        $evidence = $request->strategy_result['acceptance_evidence'];
+        $this->assertSame($this->candidateCommit(), $evidence['observed']['candidate_commit']);
+        // The verdict on the first revision is not shown as one on the second.
+        $this->assertSame($verdict, $evidence['reported_by_reviewer']['verdict'] ?? null);
+        $this->assertCount(1, $evidence['reviews']);
+        $this->assertFalse($request->strategy_result['deliverables'][0]['accepted']);
+    }
+
+    public static function limitsDuringCorrection(): array
+    {
+        $invocations = 'factory.strategy.limits.maximum_invocations';
+        $expenditure = 'factory.strategy.limits.expenditure_threshold';
+
+        return [
+            'no invocation for the correction' => [[$invocations => 2], 'invocation_limit_reached', 2, 'changes_required'],
+            'no money for the correction' => [[$expenditure => '0.2'], 'expenditure_threshold_reached', 2, 'changes_required'],
+            'no invocation for the second review' => [[$invocations => 3], 'invocation_limit_reached', 3, null],
+            'no money for the second review' => [[$expenditure => '0.3'], 'expenditure_threshold_reached', 3, null],
+        ];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Delivery
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_a_corrected_change_is_taken_from_the_queue_to_a_verified_pull_request(): void
+    {
+        config()->set([
+            'factory.intake.token' => 'test-token',
+            'factory.strategy.implement_feature.mode' => 'pull_request',
+            'factory.strategy.implement_feature.engineering' => ['agent' => 'builder', 'model' => 'sim/modest'],
+        ]);
+        $this->agents(reviewer: self::REJECTION, then: [4 => []]);
+        $request = $this->qualifiedRequest();
+
+        ExecuteFactoryRequest::dispatch($request->id);
+        $this->workTheQueue();
+
+        $request->refresh();
+        $commit = $this->candidateCommit();
+        $this->assertEnded($request, 'completed', 'candidate_delivered', invocations: 5);
+        $this->assertSame(0, DB::table('failed_jobs')->count());
+
+        // Permission comes with the last invocation, and after the acceptance.
+        $this->assertSame([false, false, false, false, true], array_column($this->engineering->asked, 'publish'));
+        $delivery = last($this->engineering->asked);
+        $this->assertSame(['builder', 'sim/modest', null], [$delivery['agent'], $delivery['model'], $delivery['sessionId']]);
+        $this->assertStringContainsString($commit, $delivery['prompt']);
+
+        foreach (['Export invoices', 'canary', '{{', $this->executionWorkspaceRoot] as $unnecessary) {
+            $this->assertStringNotContainsString($unnecessary, $delivery['prompt']);
+        }
+
+        $response = $this->getJson("/api/factory-requests/{$request->id}", ['Authorization' => 'Bearer test-token'])->assertOk();
+        $url = 'https://github.com/'.$request->repository->name.'/pull/7';
+        $this->assertSame([
+            'required' => 'pull_request', 'outcome' => 'delivered', 'candidate_unchanged' => true,
+            'remote_state' => 'as_accepted', 'problems' => [], 'branch' => $request->workingBranch(), 'commit' => $commit,
+            'pull_request' => ['number' => 7, 'url' => $url, 'state' => 'open', 'commit' => $commit],
+        ], $response->json('strategy_result.acceptance_evidence.delivery'));
+        $this->assertSame([
+            ['type' => 'local_candidate', 'branch' => $request->workingBranch(), 'commit' => $commit, 'accepted' => true, 'published' => true],
+            ['type' => 'pull_request', 'number' => 7, 'url' => $url, 'branch' => $request->workingBranch(), 'commit' => $commit],
+        ], $response->json('strategy_result.deliverables'));
+
+        foreach (['canary', 'ses_', 'vscode', $this->executionWorkspaceRoot] as $internal) {
+            $this->assertStringNotContainsString($internal, $response->getContent());
+        }
+    }
+
+    /** @param  array<int, string>  $problems */
+    #[DataProvider('remotesThatAreNotWhatWasAccepted')]
+    public function test_only_the_accepted_commit_in_an_open_pull_request_is_a_delivery(
+        Closure $remote, string $reason, string $state, array $problems, bool $published,
+    ): void {
+        config()->set('factory.strategy.implement_feature.mode', 'pull_request');
+        $this->remote = $remote->bindTo($this, self::class);
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, 'unsuccessful', $reason, invocations: 3);
+        $delivery = $request->strategy_result['acceptance_evidence']['delivery'];
+        $this->assertSame(['not_delivered', $state, $problems], [$delivery['outcome'], $delivery['remote_state'], $delivery['problems']]);
+        // What was accepted still is, and is all that is offered.
+        $this->assertCount(1, $request->strategy_result['deliverables']);
+        $this->assertSame([$this->candidateCommit(), true, $published], [
+            $request->strategy_result['deliverables'][0]['commit'],
+            $request->strategy_result['deliverables'][0]['accepted'],
+            $request->strategy_result['deliverables'][0]['published'],
+        ]);
+        $this->assertNotSame([], $request->strategy_result['unresolved_requirements']);
+        $this->assertSame('main', $request->strategy_result['diagnostics']['delivery']['publication']['base']);
+    }
+
+    public static function remotesThatAreNotWhatWasAccepted(): array
+    {
+        $other = str_repeat('a', 40);
+
+        return [
+            'nothing was published' => [
+                fn () => new RemoteWork, 'delivery_incomplete', 'incomplete', ['branch_not_published', 'pull_request_missing'], false,
+            ],
+            'a branch and no pull request' => [
+                fn (string $commit) => new RemoteWork($commit), 'delivery_incomplete', 'incomplete', ['pull_request_missing'], true,
+            ],
+            'the branch is at another commit' => [
+                fn (string $commit) => new RemoteWork($other, $this->pullRequest($commit)),
+                'delivery_incorrect', 'incorrect', ['branch_at_another_commit'], false,
+            ],
+            'the pull request is at another commit' => [
+                fn (string $commit) => new RemoteWork($commit, $this->pullRequest($other)),
+                'delivery_incorrect', 'incorrect', ['pull_request_at_another_commit'], true,
+            ],
+            'the pull request is to another branch' => [
+                fn (string $commit) => new RemoteWork($commit, $this->pullRequest($commit, base: 'canary-base')),
+                'delivery_incorrect', 'incorrect', ['pull_request_to_another_branch'], true,
+            ],
+            'the pull request was closed' => [
+                fn (string $commit) => new RemoteWork($commit, $this->pullRequest($commit, state: 'closed')),
+                'delivery_incorrect', 'incorrect', ['pull_request_not_open'], true,
+            ],
+            'the pull request was merged' => [
+                fn (string $commit) => new RemoteWork($commit, $this->pullRequest($commit, state: 'merged')),
+                'delivery_incorrect', 'incorrect', ['pull_request_not_open'], true,
+            ],
+        ];
+    }
+
+    public function test_a_remote_that_could_not_be_asked_is_neither_a_delivery_nor_a_failed_one(): void
+    {
+        config()->set('factory.strategy.implement_feature.mode', 'pull_request');
+        $this->remote = fn () => null;
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, 'failed', 'delivery_not_verified', invocations: 3);
+        $this->assertSame([
+            'required' => 'pull_request', 'outcome' => 'not_established', 'candidate_unchanged' => true,
+            'remote_state' => 'not_verified', 'problems' => [],
+        ], $request->strategy_result['acceptance_evidence']['delivery']);
+        $this->assertNull($request->strategy_result['deliverables'][0]['published']);
+        $this->assertTrue($request->strategy_result['deliverables'][0]['accepted']);
+    }
+
+    public function test_a_candidate_changed_while_it_was_published_is_not_delivered_even_if_the_right_one_was(): void
+    {
+        config()->set('factory.strategy.implement_feature.mode', 'pull_request');
+        $this->duringDelivery = fn () => $this->commitChange($this->checkout, 'one more thing');
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, 'unsuccessful', 'candidate_changed_during_delivery', invocations: 3);
+        $delivery = $request->strategy_result['acceptance_evidence']['delivery'];
+        $this->assertSame(['not_delivered', false, 'as_accepted'], [
+            $delivery['outcome'], $delivery['candidate_unchanged'], $delivery['remote_state'],
+        ]);
+        // The commit that was accepted, and not the one that followed it.
+        $this->assertSame($this->inGit($this->checkout, 'rev-parse', 'HEAD~1'), $request->strategy_result['deliverables'][0]['commit']);
+    }
+
+    public function test_a_candidate_that_changed_after_its_acceptance_is_not_published(): void
+    {
+        config()->set('factory.strategy.implement_feature.mode', 'pull_request');
+        $inspections = 0;
+        Process::fake(["'docker' *" => function ($process) use (&$inspections) {
+            // The fourth looks at it immediately before it would be delivered.
+            if (++$inspections === 4) {
+                $this->commitChange($this->checkout, 'somebody else');
+            }
+
+            return $this->inspectOnHost($process->command, $this->checkout);
+        }]);
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, 'unsuccessful', 'candidate_changed_before_delivery', invocations: 2);
+        $this->assertSame('not_attempted', $request->strategy_result['acceptance_evidence']['delivery']['outcome']);
+        $this->assertTrue($request->strategy_result['deliverables'][0]['accepted']);
+    }
+
+    /** @param  array<string, mixed>  $ending */
+    #[DataProvider('deliveriesThatDidNotEndWell')]
+    public function test_a_publishing_invocation_that_did_not_end_well_delivers_nothing_whatever_github_holds(
+        array $ending, string $outcome, string $reason, string $delivery, int $invocations = 3,
+    ): void {
+        Exceptions::fake();
+        config()->set('factory.strategy.implement_feature.mode', 'pull_request');
+        $this->agents(then: [3 => $ending]);
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, $outcome, $reason, invocations: $invocations);
+        $this->assertSame($delivery, $request->strategy_result['acceptance_evidence']['delivery']['outcome']);
+        $this->assertCount(1, $request->strategy_result['deliverables']);
+        $this->assertTrue($request->strategy_result['deliverables'][0]['accepted']);
+        $this->assertStringNotContainsString('canary-refusal', json_encode($request->strategy_result));
+    }
+
+    public static function deliveriesThatDidNotEndWell(): array
+    {
+        return [
+            'it failed' => [['state' => ExecutionOutcome::FAILED], 'failed', 'delivery_invocation_failed', 'not_delivered'],
+            'it ran out of time' => [
+                ['state' => ExecutionOutcome::TIMEOUT, 'interrupted' => true], 'unsuccessful', 'delivery_deadline_reached', 'not_delivered',
+            ],
+            'it was not recorded' => [['recorded' => false], 'failed', 'delivery_invocation_failed', 'not_delivered'],
+            'nobody knows whether it was submitted' => [
+                ['submission' => PromptSubmission::UNCERTAIN], 'interrupted', 'engineering_unresolved', 'not_established',
+            ],
+            'its server was not confirmed stopped' => [
+                ['stopped' => false], 'interrupted', 'engineering_unresolved', 'not_established',
+            ],
+            'it may have left the credential behind' => [
+                ['residue' => Publication::RESIDUE_UNKNOWN], 'interrupted', 'engineering_unresolved', 'not_established',
+            ],
+            'it was refused' => [
+                ['refused' => OpenCodeException::publishingNotAuthorised('canary-refusal')], 'failed', 'delivery_not_begun', 'not_attempted', 2,
+            ],
+        ];
+    }
+
+    /** @param  array<string, mixed>  $limits */
+    #[DataProvider('limitsBeforeTheDelivery')]
+    public function test_a_limit_that_prevents_the_delivery_keeps_the_acceptance(array $limits, string $reason): void
+    {
+        config()->set($limits + ['factory.strategy.implement_feature.mode' => 'pull_request']);
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, 'unsuccessful', $reason, invocations: 2);
+        $this->assertSame('accepted', $request->strategy_result['acceptance_evidence']['reported_by_reviewer']['verdict']);
+        $this->assertSame('not_attempted', $request->strategy_result['acceptance_evidence']['delivery']['outcome']);
+        $this->assertSame([$this->candidateCommit(), true, false], [
+            $request->strategy_result['deliverables'][0]['commit'],
+            $request->strategy_result['deliverables'][0]['accepted'],
+            $request->strategy_result['deliverables'][0]['published'],
+        ]);
+    }
+
+    public static function limitsBeforeTheDelivery(): array
+    {
+        return [
+            'invocations' => [['factory.strategy.limits.maximum_invocations' => 2], 'invocation_limit_reached'],
+            'expenditure' => [['factory.strategy.limits.expenditure_threshold' => '0.2'], 'expenditure_threshold_reached'],
+        ];
+    }
+
+    public function test_nothing_is_published_that_was_not_accepted(): void
+    {
+        config()->set('factory.strategy.implement_feature.mode', 'pull_request');
+        $this->agents(reviewer: ['verdict' => 'inconclusive']);
+
+        $request = $this->executed();
+
+        $this->assertEnded($request, 'unsuccessful', 'review_inconclusive', invocations: 2);
+        $this->assertSame([false, false], array_column($this->engineering->asked, 'publish'));
+        $this->assertSame(
+            ['required' => 'pull_request', 'outcome' => 'not_attempted'], $request->strategy_result['acceptance_evidence']['delivery'],
+        );
     }
 
     /*
@@ -383,7 +823,7 @@ class ImplementFeatureTest extends TestCase
 
         $this->assertEnded($request, 'unsuccessful', $reason, invocations: 1);
         $this->assertSame($this->candidateCommit(), $request->strategy_result['deliverables'][0]['commit']);
-        $this->assertSame('canary-engineer-summary', $request->strategy_result['diagnostics']['engineering']['report']['summary']);
+        $this->assertSame('canary-engineer-summary', $request->strategy_result['diagnostics']['revisions'][0]['engineering']['report']['summary']);
     }
 
     public static function limitsBeforeTheReview(): array
@@ -423,13 +863,14 @@ class ImplementFeatureTest extends TestCase
     public function test_what_agents_wrote_is_kept_for_an_administrator_and_not_served(): void
     {
         config()->set('factory.intake.token', 'test-token');
+        config()->set('factory.strategy.implement_feature.maximum_corrections', 0);
         $this->agents(reviewer: ['verdict' => 'changes_required', 'findings' => [[
             'severity' => 'blocking', 'location' => 'canary-location', 'problem' => 'canary-problem', 'action' => 'canary-action',
         ]], 'unasked' => 'canary-unasked']);
 
         $request = $this->executed();
 
-        $this->assertSame('canary-problem', $request->strategy_result['diagnostics']['review']['report']['findings'][0]['problem']);
+        $this->assertSame('canary-problem', $request->strategy_result['diagnostics']['revisions'][0]['review']['report']['findings'][0]['problem']);
         $this->assertStringNotContainsString('canary-unasked', json_encode($request->strategy_result));
 
         $response = $this->getJson("/api/factory-requests/{$request->id}", ['Authorization' => 'Bearer test-token'])->assertOk();
@@ -464,6 +905,8 @@ class ImplementFeatureTest extends TestCase
      * @param  array<string, mixed>|string  $reviewer
      * @param  array<string, mixed>  $engineerOutcome  How its invocation ended.
      * @param  array<string, mixed>  $reviewOutcome
+     * @param  array<int, array<string, mixed>>  $then  What one invocation does differently from others of its kind, by its
+     *                                                  number: how it ended, and its "conclusion". Empty for one that goes well.
      */
     private function agents(
         array|string $engineer = [],
@@ -471,16 +914,27 @@ class ImplementFeatureTest extends TestCase
         array $engineerOutcome = [],
         array $reviewOutcome = [],
         int $commands = 2,
+        array $then = [],
     ): void {
-        $this->engineering = new ScriptedEngineering(function (int $number, FactoryRequest $request, StrategyExecution $execution) use ($engineer, $reviewer, $engineerOutcome, $reviewOutcome, $commands) {
-            ($number === 1 ? $this->work : $this->duringReview)();
+        $this->engineering = new ScriptedEngineering(function (int $number, FactoryRequest $request, StrategyExecution $execution) use ($engineer, $reviewer, $engineerOutcome, $reviewOutcome, $commands, $then) {
+            $session = ['session' => 'ses_'.$number];
 
-            $different = $number === 1 ? $engineer : $reviewer;
+            if (last($this->engineering->asked)['publish']) {
+                $accepted = $this->candidateCommit();
+                ($this->duringDelivery)();
+
+                return $this->outcome($request, $execution, null, ($then[$number] ?? []) + $session, $this->publication($request, $accepted, $then[$number] ?? []));
+            }
+
+            $engineers = $number % 2 === 1;
+            ($engineers ? $this->work : $this->duringReview)();
+
+            $different = isset($then[$number]) ? value($then[$number]['conclusion'] ?? []) : ($engineers ? $engineer : $reviewer);
             $conclusion = is_string($different)
                 ? InvocationConclusion::unavailable($different, $commands)
-                : InvocationConclusion::reported(array_replace($number === 1 ? $this->engineered() : $this->reviewed(), $different), $commands);
+                : InvocationConclusion::reported(array_replace($engineers ? $this->engineered() : $this->reviewed(), $different), $commands);
 
-            return $this->outcome($request, $execution, $conclusion, ($number === 1 ? $engineerOutcome : $reviewOutcome) + ['session' => 'ses_'.$number]);
+            return $this->outcome($request, $execution, $conclusion, ($then[$number] ?? ($engineers ? $engineerOutcome : $reviewOutcome)) + $session);
         });
         $this->app->instance(EngineeringOperation::class, $this->engineering);
     }
@@ -518,8 +972,13 @@ class ImplementFeatureTest extends TestCase
      *
      * @param  array<string, mixed>  $ending
      */
-    private function outcome(FactoryRequest $request, StrategyExecution $execution, InvocationConclusion $conclusion, array $ending): InvocationOutcome
-    {
+    private function outcome(
+        FactoryRequest $request,
+        StrategyExecution $execution,
+        ?InvocationConclusion $conclusion,
+        array $ending,
+        ?Publication $publication = null,
+    ): InvocationOutcome {
         if (isset($ending['refused'])) {
             array_pop($this->engineering->asked);
 
@@ -547,6 +1006,8 @@ class ImplementFeatureTest extends TestCase
             'submission_outcome' => $submission,
             'shutdown_confirmed' => $stopped,
             'execution' => ['may_still_be_running' => false],
+            'publishing' => $publication !== null,
+            'publication' => $publication?->toArray(),
             'configuration_snapshot' => ['pricing' => [
                 'currency' => 'USD', 'per_tokens' => 1_000_000,
                 'models' => ['sim' => ['primary' => ['cost' => [['input' => 1, 'output' => 2]], 'supported' => true]]],
@@ -574,9 +1035,39 @@ class ImplementFeatureTest extends TestCase
             ),
             shutdown: $stopped ? new ServerShutdown($request->workspace_id, 'container', 1, true, true, false, false, 1) : null,
             serverStarted: true,
+            publication: $publication,
             conclusion: $state === ExecutionOutcome::COMPLETED ? $conclusion : null,
             recorded: $recorded,
         );
+    }
+
+    /**
+     * What is recorded about GitHub after a publishing invocation.
+     *
+     * @param  array<string, mixed>  $ending
+     */
+    private function publication(FactoryRequest $request, string $accepted, array $ending): Publication
+    {
+        $after = ($this->remote)($accepted);
+
+        return new Publication(
+            grant: new PublishingGrant(
+                repositoryId: $request->repository_id, repository: $request->repository->name,
+                cloneUrl: $request->repository->clone_url, branch: $request->workingBranch(), base: 'main',
+                token: 'canary-token', before: new RemoteWork,
+            ),
+            after: $after,
+            reported: ['push' => 'succeeded', 'pull_request' => 'succeeded'],
+            residue: ['state' => $ending['residue'] ?? Publication::RESIDUE_NONE_FOUND, 'found' => [], 'unsearched' => [], 'because' => null],
+            because: $after === null ? 'canary-unavailable' : null,
+        );
+    }
+
+    private function pullRequest(string $commit, string $state = 'open', string $base = 'main'): PullRequest
+    {
+        $repository = FactoryRequest::query()->whereNotNull('strategy_execution_id')->sole()->repository->name;
+
+        return new PullRequest(7, $state, $base, $commit, 'https://github.com/'.$repository.'/pull/7');
     }
 
     private function qualifiedRequest(): FactoryRequest

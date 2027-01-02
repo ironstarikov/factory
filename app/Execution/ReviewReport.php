@@ -90,6 +90,30 @@ final readonly class ReviewReport
         };
     }
 
+    /** Whether it names something that somebody could go and correct. A check that failed says that, and not what. */
+    public function actionable(): bool
+    {
+        return $this->count(self::BLOCKING) > 0 || $this->unresolved !== [];
+    }
+
+    /**
+     * What stands in the way of acceptance, without what does not.
+     *
+     * @return array<string, array<int, mixed>>
+     */
+    public function objections(): array
+    {
+        return [
+            'blocking_findings' => array_values(array_filter(
+                $this->findings, fn (array $finding): bool => $finding['severity'] === self::BLOCKING,
+            )),
+            'unresolved_requirements' => $this->unresolved,
+            'failed_checks' => array_values(array_filter(
+                $this->checks->checks, fn (array $check): bool => $check['outcome'] === ReportedChecks::FAILED,
+            )),
+        ];
+    }
+
     /** @return array<string, mixed> */
     public function toArray(): array
     {

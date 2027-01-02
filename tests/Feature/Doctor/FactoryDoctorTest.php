@@ -592,6 +592,32 @@ class FactoryDoctorTest extends TestCase
             ->assertFailed();
     }
 
+    /** @param  array<string, mixed>  $settings */
+    #[DataProvider('featureDeliverySettings')]
+    public function test_what_is_asked_of_features_is_checked_against_what_an_execution_may_do(array $settings, string $line, bool $healthy): void
+    {
+        config()->set($settings);
+
+        Process::fake($this->healthyHost());
+
+        $run = $this->artisan('factory:doctor')->expectsOutputToContain($line);
+        $healthy ? $run->assertSuccessful() : $run->assertFailed();
+    }
+
+    public static function featureDeliverySettings(): array
+    {
+        $mode = 'factory.strategy.implement_feature.mode';
+
+        return [
+            'switched off' => [[], 'disabled, so its requests stop at "prepared"', true],
+            'usable' => [[$mode => 'pull_request'], 'pull_request, with at most 1 corrections', true],
+            'misspelt' => [[$mode => 'publish'], 'is not one of disabled, local, pull_request', false],
+            'too few invocations' => [
+                [$mode => 'pull_request', 'factory.strategy.limits.maximum_invocations' => 2], 'takes at least 3 invocations', false,
+            ],
+        ];
+    }
+
     /**
      * The execution job has to be able to contain the operations it runs.
      *

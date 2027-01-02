@@ -1076,7 +1076,22 @@ return [
         'minimum_work' => env('FACTORY_STRATEGY_MINIMUM_WORK', 60),
 
         /*
-        | Who implements a feature, and who then reviews it.
+        | Whether features are implemented, and what delivering one takes.
+        |
+        |   disabled      requests are still qualified and prepared, and no more
+        |   local         an accepted commit in the workspace. Nothing is published
+        |   pull_request  that commit, in an open pull request, verified on GitHub
+        |
+        | This alone authorises publishing, for the one invocation that delivers.
+        | Anything else is refused. Enabling it executes what is prepared from
+        | then on, and nothing that was prepared before.
+        |
+        | A rejection with something to act on may be corrected as many times as
+        | "maximum_corrections" says. Each costs up to two more invocations, and
+        | zero disables it.
+        |
+        | Who implements a feature, and who then reviews it. Corrections and the
+        | delivery are the engineering agent's.
         |
         | Primary agents and models the OpenCode configuration declares. A
         | model left empty is the one configured for that agent. The review is
@@ -1084,6 +1099,8 @@ return [
         | first one said, whichever agent and model it uses.
         */
         'implement_feature' => [
+            'mode' => env('FACTORY_IMPLEMENT_FEATURE_MODE', 'disabled'),
+            'maximum_corrections' => env('FACTORY_IMPLEMENT_FEATURE_MAXIMUM_CORRECTIONS', 1),
             'engineering' => [
                 'agent' => env('FACTORY_IMPLEMENT_FEATURE_AGENT', 'factory-primary'),
                 'model' => env('FACTORY_IMPLEMENT_FEATURE_MODEL'),
