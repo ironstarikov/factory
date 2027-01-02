@@ -642,14 +642,12 @@ class StrategyConstraintsTest extends TestCase
         $this->app->instance(EngineeringOperation::class, $operation);
 
         $this->executed(function (FactoryRequest $request, $workspace, StrategyExecution $execution) use ($operation) {
-            $operation->shouldReceive('invoke')->once()->withArgs(fn (...$given): bool => $given === [
-                $request, 'agent', 'prompt', 'provider/model', 'high', 'ses_1', 5000, true, 'strategy' => $execution,
-            ] || array_values($given) === [
-                $request, 'agent', 'prompt', 'provider/model', 'high', 'ses_1', 5000, true, $execution,
+            $operation->shouldReceive('invoke')->once()->withArgs(fn (...$given): bool => array_values($given) === [
+                $request, 'agent', 'prompt', 'provider/model', 'high', 'ses_1', 5000, true, $execution, true,
             ])->andThrow(new RuntimeException('asked'));
 
             try {
-                $execution->invoke('agent', 'prompt', 'provider/model', 'high', 'ses_1', 5000, publish: true);
+                $execution->invoke('agent', 'prompt', 'provider/model', 'high', 'ses_1', 5000, publish: true, conclude: true);
                 $this->fail('The operation was not asked.');
             } catch (RuntimeException $exception) {
                 $this->assertSame('asked', $exception->getMessage());

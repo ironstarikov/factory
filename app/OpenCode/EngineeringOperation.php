@@ -101,6 +101,7 @@ class EngineeringOperation
         private readonly ExecutionSupervision $supervision,
         private readonly ExecutionHolds $holds,
         private readonly EvidenceRecovery $recovery,
+        private readonly ConclusionRetrieval $conclusions,
         private readonly EvidenceReconciliation $reconciliation,
         private readonly Publishing $publishing,
         private readonly ProviderAuthorisation $authorisation,
@@ -117,6 +118,7 @@ class EngineeringOperation
      * @param  int|null  $deadlineMs  This execution's deadline, in place of the configured one.
      * @param  bool  $publish  Whether this invocation may push its workspace's branch and open a pull request. The caller's own decision, and never derived from a prompt.
      * @param  StrategyExecution|null  $strategy  The strategy execution this is performed for; null for an administrative one.
+     * @param  bool  $conclude  Whether the prompt asked for a conclusion that should be read back; see {@see ConclusionRetrieval}.
      *
      * @throws StrategyConstraintReached A strategy execution that may begin no more work. Nothing was begun either.
      * @throws OpenCodeException A refusal to begin at all: no prepared workspace, a held workspace, an unresolved
@@ -134,6 +136,7 @@ class EngineeringOperation
         ?int $deadlineMs = null,
         bool $publish = false,
         ?StrategyExecution $strategy = null,
+        bool $conclude = false,
     ): InvocationOutcome {
         $startedAt = hrtime(true);
 
@@ -177,7 +180,7 @@ class EngineeringOperation
 
         return $this->perform(
             $record, $prepared, $selection, $prompt, $messageId, $sessionId, $deadlineMs, $startedAt, $publishing,
-            $strategy,
+            $strategy, $conclude,
         );
     }
 
@@ -289,6 +292,7 @@ class EngineeringOperation
         int $startedAt,
         ?PublishingGrant $publishing,
         ?StrategyExecution $strategy,
+        bool $conclude,
     ): InvocationOutcome {
         $notes = [];
         $running = null;
@@ -300,6 +304,7 @@ class EngineeringOperation
         $collection = null;
         $collected = null;
         $persisted = null;
+        $conclusion = null;
         $reconciled = null;
         $publication = null;
         $credentialHold = null;
@@ -428,6 +433,15 @@ class EngineeringOperation
                     : $timings->measure(PhaseTimings::RECOVERY, fn () => $this->recovery->recover(
                         $prepared, $running, $submission, fn () => $collection?->drain(),
                     ));
+
+                // Only work that ran to its own end has a final message, and
+                // what it says is asked of the server that is still there.
+                if ($conclude && $supervised?->successful() === true) {
+                    $conclusion = $timings->measure(PhaseTimings::CONCLUSION, fn () => $this->conclusions->retrieve(
+                        $prepared, $running, $submission, $persisted,
+                    ));
+                    $collection?->drain();
+                }
             }
 
             // 11. The server, whenever one was started. A failure anywhere
@@ -525,6 +539,7 @@ class EngineeringOperation
             reconciliation: $reconciled,
             publication: $publication,
             credentialHold: $credentialHold,
+            conclusion: $conclusion,
             failure: $failure,
             reason: $reason,
             notes: $notes,

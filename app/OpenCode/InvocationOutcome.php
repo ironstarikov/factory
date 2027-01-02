@@ -95,6 +95,12 @@ final readonly class InvocationOutcome
         public ?Publication $publication = null,
         /** The hold placed because of that credential, when one was. */
         public ?ExecutionHold $credentialHold = null,
+        /**
+         * What the agent reported about its work, when it was asked to and
+         * the execution ended by itself. A claim, and no part of whether the
+         * invocation went well.
+         */
+        public ?InvocationConclusion $conclusion = null,
         /** The named failure that ended the invocation early, when one did. */
         public ?string $failure = null,
         /** One sentence about it, written by the Factory. */

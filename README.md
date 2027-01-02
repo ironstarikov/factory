@@ -35,8 +35,9 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 economic accounting | **Implemented** |
 | OpenCode 2 publishing capabilities | **Implemented** |
 | Strategy execution foundation | **Implemented** |
-| Queued strategy execution | **Implemented** — no strategy is, so every request still stops at `prepared` |
-| Engineering strategies (planning, execution, evaluation, completion) | Not implemented |
+| Queued strategy execution | **Implemented** — no strategy is enabled, so every request still stops at `prepared` |
+| `ImplementFeature`, up to a reviewed local candidate | **Implemented, not enabled** |
+| Correction, remote delivery and the other engineering strategies | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
 
@@ -1355,7 +1356,7 @@ Administrative disabling is a gate on *beginning* work, not a kill switch: a rep
 
 ## Strategy execution
 
-The foundation an engineering strategy runs on. `ExecuteFactoryRequest` calls it for the request it has just prepared. **No strategy is implemented yet**, so today it is never called.
+The foundation an engineering strategy runs on. `ExecuteFactoryRequest` calls it for the request it has just prepared. **No strategy is enabled yet**, so today it is never called. One is [implemented](#implementfeature).
 
 ```php
 $result = app(StrategyExecutor::class)->execute($request);                 // App\Execution
@@ -1390,14 +1391,14 @@ interface Strategy
 Implementations are resolved from the container, so collaborators are constructor dependencies. A strategy must:
 
 - establish that the environment is still running before relying on it — `prepared` is a historical record;
-- invoke engineering work with `$execution->invoke(…)`, which takes what `EngineeringOperation::invoke()` takes and returns the same outcome;
+- invoke engineering work with `$execution->invoke(…)`, which takes what `EngineeringOperation::invoke()` takes and returns the same outcome, with the agent's [conclusion](#what-an-agent-concluded) when asked to;
 - return `interrupted` for uncertainty the Factory cannot see. An engineering invocation that is not accounted for is [recorded as that anyway](#uncertain-work);
 - leave the request's lifecycle columns alone;
 - put nothing confidential in its result, because callers read it.
 
 ### Resolution
 
-`QualificationStrategy` says what the Factory can **recognise**. `App\Execution\StrategyResolver` holds an explicit list of what it can **execute**, currently empty. A recognised strategy without an implementation is refused by name (`strategy_not_implemented`), an unknown identifier is refused as `unrecognised_strategy`, and neither falls back to anything. Resolution happens before the claim, so a refused request stays `prepared` and can be executed once an implementation exists.
+`QualificationStrategy` says what the Factory can **recognise**. `App\Execution\StrategyResolver` holds an explicit list of what it can **execute**, currently empty: [`ImplementFeature`](#implementfeature) exists and is not in it. A recognised strategy without an implementation is refused by name (`strategy_not_implemented`), an unknown identifier is refused as `unrecognised_strategy`, and neither falls back to anything. Resolution happens before the claim, so a refused request stays `prepared` and can be executed once an implementation exists.
 
 Qualification and preparation are unchanged: a request is still accepted and prepared for a strategy that cannot be executed yet.
 
@@ -1498,8 +1499,75 @@ The outcome is a statement about the **objective**, and is independent of how an
 | `limitations` | yes | What the work does not cover. |
 | `unresolved_requirements` | yes | What was asked for and not achieved. |
 | `engineering_invocation_ids` | no | Every invocation recorded for the execution, and any other the strategy named. |
+| `diagnostics` | no | What is kept for an administrator and for later work on the same candidate. Text a model wrote belongs here and nowhere else. |
 
 Evidence and deliverables have no common schema, and the whitelist works on fields: it cannot tell that a strategy wrote a host path into its own summary. Keeping those out is the strategy's obligation.
+
+### What an agent concluded
+
+An invocation that completed says that the runtime finished, and nothing about the objective. A strategy that needs to know what the agent made of it asks for a report in the prompt and passes `conclude: true`. `$outcome->conclusion` then has either the JSON object the agent reported, or the reason there is none.
+
+`ConclusionRetrieval` reads it between the recovery of persisted evidence and the shutdown, with one request to the server that is still there. No model is asked to interpret anything.
+
+- **Whose it is.** The final model step of the invocation's own root session, as the evidence recovery attributed it: after this invocation's submission, in a session read in full that nobody submitted to afterwards, ended by the model itself and by the selected agent. Anything else is `conclusion_not_attributable`.
+- **What it is.** Exactly one JSON object between `<factory-conclusion>` and `</factory-conclusion>`, of at most 32 KiB. None, two, broken or oversized ones are `conclusion_missing`, `conclusion_ambiguous`, `conclusion_malformed` and `conclusion_too_large`. One that quotes a credential the server was given is `conclusion_withheld`.
+- **What is kept.** Only that object, in the caller's hands. The rest of the message is dropped, and neither the invocation record nor the evidence has any of it.
+
+It changes nothing about how the invocation is judged, recorded or accounted for. An execution that failed or was interrupted is not asked. A conclusion is a **claim**; the strategy validates its structure and decides what it is worth.
+
+## ImplementFeature
+
+`App\Execution\ImplementFeature` implements one requested change and has it reviewed. What it accepts is a **commit on the workspace's local branch**. It does not publish, correct or retry.
+
+**It is not enabled.** `StrategyResolver` does not list it, so an `ImplementFeature` request still stops at `prepared` until correction and delivery exist.
+
+1. **Inspect the checkout.** It has to be at the commit and branch it was prepared on.
+2. **Engineering**, in a new session: explore, plan, implement, test, review, commit locally, and report.
+3. **Inspect what is there**, whatever the report says.
+4. **Review**, in another new session. The reviewer gets the original request and the two commits, and is not told what the engineer reported.
+5. **Inspect again**, and decide.
+
+The instructions are in `resources/strategies/implement-feature`. The request goes into them verbatim and its context as JSON; no model rewrites either. Publishing is disabled for both invocations.
+
+| Setting | Default |
+| --- | --- |
+| `FACTORY_IMPLEMENT_FEATURE_AGENT`, `FACTORY_IMPLEMENT_FEATURE_MODEL` | `factory-primary`, with its own model |
+| `FACTORY_IMPLEMENT_FEATURE_REVIEW_AGENT`, `FACTORY_IMPLEMENT_FEATURE_REVIEW_MODEL` | `factory-primary`, with its own model |
+
+Both have to be **primary** agents of the OpenCode configuration. `factory-reviewer` is a subagent and cannot be selected.
+
+### What acceptance takes
+
+All of it:
+
+| Established by | What |
+| --- | --- |
+| The runtime and the invocation record | Both invocations completed, were recorded and their servers were confirmed stopped. The review had a session of its own. |
+| Git | The working branch is checked out, its commit descends from the source commit and changes at least one file, nothing is uncommitted that was not there before the work, and **nothing changed during the review**. |
+| The engineer's report | The objective was achieved and no check failed. |
+| The reviewer's report | It names this commit, gives evidence, says `accepted`, and has no blocking finding, failed check or unresolved requirement beside it. |
+| Either report, with the runtime | At least one check passed, in an invocation where the runtime recorded a shell command exiting zero. |
+
+The result keeps these apart as `observed`, `reported_by_engineer` and `reported_by_reviewer`. Callers get verdicts, counts and commits, in the Factory's own words. Findings, summaries and limitations as the agents wrote them are in `diagnostics`, which the API does not serve.
+
+### How else it ends
+
+| Outcome | `termination_reason` |
+| --- | --- |
+| `unsuccessful` | `candidate_not_valid`, `objective_not_achieved`, `verification_failed`, `review_requires_changes`, `review_inconclusive`, `review_conclusion_not_usable`, `verification_not_established`, `candidate_changed_during_review`, `engineering_` or `review_conclusion_unavailable`, `engineering_` or `review_deadline_reached`, or the [limit](#limits) that was reached |
+| `failed` | `request_too_large`, `workspace_not_as_prepared`, `candidate_not_inspected`, `review_not_independent`, `engineering_` or `review_not_begun`, `engineering_` or `review_invocation_failed`, and `engineering_` or `review_conclusion_unavailable` when the runtime did not answer for it |
+| `interrupted` | `engineering_unresolved` |
+
+The checkout, its commits and everything established up to then are kept in every case.
+
+### What it does not establish
+
+- **That the change is correct.** The verdict is an AI reviewer's judgement.
+- **Which command supports which check.** That some command exited zero is observed. That it was the test suite is the agent's word; the Factory does not run the suite again.
+- **That nobody cheated.** Git is asked inside the container, because a checkout an agent could configure can make Git run commands, and on the host they would run as the Factory. An agent that set out to falsify Git's answers there could. Telling the reviewer not to change anything is an instruction, and the last inspection is what detects that it did. Neither is a sandbox.
+- **What is in files preparation left uncommitted, or that Git ignores.** The first are compared by name, the second not at all.
+- **A request above `FACTORY_OPENCODE_MAX_PROMPT_BYTES`** (64 KiB with the instructions) is refused rather than shortened, although intake accepts far larger ones.
+- A Factory process that dies loses a conclusion that was not yet recorded. The commit, the invocation and its evidence remain.
 
 ## Implementation scope
 

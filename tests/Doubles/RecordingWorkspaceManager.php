@@ -54,6 +54,9 @@ class RecordingWorkspaceManager extends WorkspaceManager
     /** Raised instead of provisioning, when set. */
     public ?WorkspaceException $provisionFailure = null;
 
+    /** Puts real source in the checkout and answers its commit, for work that looks at it. @var (Closure(string, string): string)|null */
+    public ?Closure $source = null;
+
     /** Run after a successful checkout, before it returns: a window for a race. */
     public ?Closure $afterCheckout = null;
 
@@ -96,7 +99,9 @@ class RecordingWorkspaceManager extends WorkspaceManager
             path: $path,
             repositoryPath: $repositoryPath,
             reference: (string) ($reference ?? $repository->default_branch),
-            commit: $this->commitFor($id),
+            commit: $this->source === null
+                ? $this->commitFor($id)
+                : ($this->source)($repositoryPath, Workspace::branchName($id)),
             branch: Workspace::branchName($id),
         );
 

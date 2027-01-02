@@ -13,10 +13,11 @@ use JsonException;
  * branch and a commit for one that changes code, the text of a report for one
  * that does not. There is no shared schema for either.
  *
- * Everything except the invocation identifiers is **served to API callers** by
- * {@see self::sanitised()}. A strategy must therefore put no credential, host
- * path, container identity or raw subprocess output in any of it; those belong
- * in the application log and the invocation's own evidence.
+ * Everything except the invocation identifiers and the diagnostics is **served
+ * to API callers** by {@see self::sanitised()}. A strategy must therefore put no
+ * credential, host path, container identity, raw subprocess output or text a
+ * model wrote in any of it. Diagnostics are for an administrator and for later
+ * work on the same candidate, and still hold no credential.
  */
 final readonly class StrategyResult
 {
@@ -28,6 +29,7 @@ final readonly class StrategyResult
      * @param  array<int, string>  $limitations  What a reader should know the work does not cover.
      * @param  array<int, string>  $unresolvedRequirements  What was asked for and not achieved.
      * @param  array<int, string>  $engineeringInvocationIds  The durable invocations this strategy performed, if any.
+     * @param  array<array-key, mixed>  $diagnostics  What is kept and never served, such as findings in an agent's own words.
      *
      * @throws InvalidArgumentException When completion is claimed without evidence.
      * @throws JsonException When something in the result cannot be persisted.
@@ -41,6 +43,7 @@ final readonly class StrategyResult
         public array $limitations = [],
         public array $unresolvedRequirements = [],
         public array $engineeringInvocationIds = [],
+        public array $diagnostics = [],
     ) {
         if ($outcome === StrategyOutcome::Completed && $acceptanceEvidence === []) {
             throw new InvalidArgumentException(
@@ -98,6 +101,7 @@ final readonly class StrategyResult
             'limitations' => $this->limitations,
             'unresolved_requirements' => $this->unresolvedRequirements,
             'engineering_invocation_ids' => $this->engineeringInvocationIds,
+            'diagnostics' => $this->diagnostics,
         ];
     }
 
@@ -121,7 +125,8 @@ final readonly class StrategyResult
      * The part of a recorded result that may be served to a caller.
      *
      * A whitelist, like {@see ExecutionFailure::sanitised()}. Invocation
-     * identifiers are withheld: they address the Factory's internal records.
+     * identifiers are withheld because they address the Factory's internal
+     * records, and diagnostics because a model may have written them.
      *
      * @param  array<string, mixed>|null  $result
      * @return array<string, mixed>|null

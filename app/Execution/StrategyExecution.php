@@ -48,6 +48,7 @@ final class StrategyExecution
      * @param  string|null  $sessionId  An existing native session to continue.
      * @param  int|null  $deadlineMs  How long the runtime may work. Shortened when less of the execution is left.
      * @param  bool  $publish  Whether this one invocation may publish.
+     * @param  bool  $conclude  Whether the prompt asks for a conclusion, to be found on the outcome.
      *
      * @throws StrategyConstraintReached When this execution may begin no more work.
      * @throws OpenCodeException When the invocation was refused for any other reason.
@@ -60,9 +61,10 @@ final class StrategyExecution
         ?string $sessionId = null,
         ?int $deadlineMs = null,
         bool $publish = false,
+        bool $conclude = false,
     ): InvocationOutcome {
         return $this->operation->invoke(
-            $this->request, $agent, $prompt, $model, $variant, $sessionId, $deadlineMs, $publish, strategy: $this,
+            $this->request, $agent, $prompt, $model, $variant, $sessionId, $deadlineMs, $publish, $this, $conclude,
         );
     }
 

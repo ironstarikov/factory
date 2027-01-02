@@ -17,7 +17,8 @@ class StrategyResolver
     /**
      * The executable strategies, keyed by {@see QualificationStrategy} value.
      *
-     * Empty: no production strategy has been implemented yet.
+     * Empty: {@see ImplementFeature} exists, and is enabled once it can correct
+     * and deliver what it makes.
      *
      * @var array<string, class-string<Strategy>>
      */

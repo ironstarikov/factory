@@ -27,6 +27,8 @@ final class PhaseTimings
 
     public const RECOVERY = 'evidence_recovery';
 
+    public const CONCLUSION = 'conclusion_retrieval';
+
     public const SHUTDOWN = 'server_shutdown';
 
     public const MERGE = 'evidence_merge';

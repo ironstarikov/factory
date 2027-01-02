@@ -1074,6 +1074,25 @@ return [
 
         // The least working time worth beginning an invocation for, in seconds.
         'minimum_work' => env('FACTORY_STRATEGY_MINIMUM_WORK', 60),
+
+        /*
+        | Who implements a feature, and who then reviews it.
+        |
+        | Primary agents and models the OpenCode configuration declares. A
+        | model left empty is the one configured for that agent. The review is
+        | independent because it is a new session that is not told what the
+        | first one said, whichever agent and model it uses.
+        */
+        'implement_feature' => [
+            'engineering' => [
+                'agent' => env('FACTORY_IMPLEMENT_FEATURE_AGENT', 'factory-primary'),
+                'model' => env('FACTORY_IMPLEMENT_FEATURE_MODEL'),
+            ],
+            'review' => [
+                'agent' => env('FACTORY_IMPLEMENT_FEATURE_REVIEW_AGENT', 'factory-primary'),
+                'model' => env('FACTORY_IMPLEMENT_FEATURE_REVIEW_MODEL'),
+            ],
+        ],
     ],
 
     /*

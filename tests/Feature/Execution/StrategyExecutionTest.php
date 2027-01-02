@@ -249,6 +249,7 @@ class StrategyExecutionTest extends TestCase
             'limitations' => ['Existing sessions keep their old expiry.'],
             'unresolved_requirements' => ['The optional audit log entry was not added.'],
             'engineering_invocation_ids' => ['01JYQ4F6K2M8N0P3R5T7V9W1X3', '01JYQ4F6K2M8N0P3R5T7V9W1X4'],
+            'diagnostics' => [],
         ], $request->strategy_result);
         $this->assertTrue(Str::isUlid($request->strategy_execution_id));
         $this->assertSame(90, (int) $request->strategy_started_at->diffInSeconds($request->strategy_finished_at));

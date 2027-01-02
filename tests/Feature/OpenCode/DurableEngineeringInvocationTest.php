@@ -6,6 +6,7 @@ use App\Enums\EngineeringInvocationState;
 use App\Enums\FactoryRequestStatus;
 use App\Enums\QualificationStrategy;
 use App\Enums\StrategyOutcome;
+use App\Execution\ImplementFeature;
 use App\Execution\MonotonicClock;
 use App\Execution\StrategyExecution;
 use App\Execution\StrategyExecutor;
@@ -21,6 +22,7 @@ use App\OpenCode\ExecutionHold;
 use App\OpenCode\ExecutionHolds;
 use App\OpenCode\ExecutionOutcome;
 use App\OpenCode\InterruptionOutcome;
+use App\OpenCode\InvocationConclusion;
 use App\OpenCode\InvocationOutcome;
 use App\OpenCode\NativeSessions;
 use App\OpenCode\OpenCodeConfiguration;
@@ -39,6 +41,8 @@ use Closure;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Schema;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\Concerns\InspectsCandidates;
 use Tests\Concerns\PreparesDevContainerFixtures;
 use Tests\Concerns\PreparesOpenCodeFixtures;
 use Tests\Doubles\ScriptedEventFeed;
@@ -78,7 +82,7 @@ use Tests\TestCase;
  */
 class DurableEngineeringInvocationTest extends TestCase
 {
-    use PreparesDevContainerFixtures, PreparesOpenCodeFixtures, RefreshDatabase;
+    use InspectsCandidates, PreparesDevContainerFixtures, PreparesOpenCodeFixtures, RefreshDatabase;
 
     private Workspace $workspace;
 
@@ -1109,9 +1113,171 @@ class DurableEngineeringInvocationTest extends TestCase
 
     /*
     |--------------------------------------------------------------------------
+    | Conclusions
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_a_conclusion_is_read_from_the_final_message_before_the_server_is_stopped(): void
+    {
+        $outcome = $this->concludedWith([$this->finalMessage(['summary' => 'canary-summary'])]);
+
+        $this->assertTrue($outcome->successful(), $outcome->summary());
+        $this->assertSame(['summary' => 'canary-summary'], $outcome->conclusion?->content);
+        $this->assertSame(1, $outcome->conclusion->commandsSucceeded);
+
+        // It is the caller's, and neither the record nor the evidence has it.
+        $record = $this->recorded($outcome);
+        $this->assertStringNotContainsString('canary-summary', (string) json_encode($record->getAttributes()));
+        $this->assertStringNotContainsString('canary-summary', (string) file_get_contents(EvidenceRecord::pathFor((string) $record->getKey())));
+        $this->assertTrue($record->measurements['phases']['conclusion_retrieval']['finished']);
+    }
+
+    /** @param  Closure(self): array<int, array<string, mixed>>  $messages */
+    #[DataProvider('messagesThatConcludeNothing')]
+    public function test_a_report_that_is_not_this_invocations_final_word_is_not_its_conclusion(Closure $messages): void
+    {
+        $outcome = $this->concludedWith($messages($this));
+
+        $this->assertTrue($outcome->successful(), $outcome->summary());
+        $this->assertNull($outcome->conclusion?->content);
+        $this->assertSame(InvocationConclusion::NOT_ATTRIBUTABLE, $outcome->conclusion->unavailable);
+    }
+
+    public static function messagesThatConcludeNothing(): array
+    {
+        return [
+            'a step that went on' => [fn (self $test) => [$test->finalMessage(['a' => 1], ['finish' => 'tool-calls'])]],
+            'a step that was cut off' => [fn (self $test) => [$test->finalMessage(['a' => 1], ['finish' => 'length'])]],
+            'another agent' => [fn (self $test) => [$test->finalMessage(['a' => 1], ['agent' => 'factory-explorer'])]],
+            'a session somebody else submitted to' => [fn (self $test) => [
+                $test->finalMessage(['a' => 1]),
+                ['id' => 'msg_somebodyelse', 'type' => 'user', 'text' => 'And this.', 'time' => ['created' => self::PROMPTED_AT + 5]],
+            ]],
+        ];
+    }
+
+    public function test_a_conclusion_nobody_asked_for_is_not_looked_for(): void
+    {
+        $outcome = $this->invoke(['/api/session/'.self::SESSION.'/message' => $this->conversation([$this->finalMessage(['a' => 1])])]);
+
+        $this->assertNull($outcome->conclusion);
+        $this->assertArrayNotHasKey('conclusion_retrieval', $this->recorded($outcome)->measurements['phases']);
+    }
+
+    /** Everything between the strategy and the container is real here. */
+    public function test_a_feature_is_implemented_and_reviewed_through_the_runtime_in_two_sessions(): void
+    {
+        $review = 'ses_factoryreview00000000001';
+        $checkout = $this->workspace->repositoryPath;
+        $this->request->update(['strategy' => QualificationStrategy::ImplementFeature->value]);
+        $this->fakeDevContainerTooling($this->workspace, [
+            'docker' => fn (array $arguments) => $this->inspectOnHost($arguments, $checkout) ?? $this->answerContainer($arguments),
+        ]);
+        $this->app->bind(StrategyResolver::class, fn ($app) => new StrategyResolver($app, [
+            QualificationStrategy::ImplementFeature->value => ImplementFeature::class,
+        ]));
+
+        $prompts = [];
+        $this->collecting();
+        $drain = $this->duringRequests;
+        $this->duringRequests = function (string $method, string $path) use ($drain, $checkout, &$prompts): void {
+            $drain($method, $path);
+
+            if ($method !== 'POST' || ! str_ends_with($path, '/prompt')) {
+                return;
+            }
+
+            $prompts[] = $path;
+            $commit = count($prompts) === 1 ? $this->commitChange($checkout) : $this->inGit($checkout, 'rev-parse', 'HEAD');
+            $checks = [['check' => 'The tests', 'outcome' => 'passed', 'detail' => 'They pass.']];
+            $this->fakeContainer['responses'][substr($path, 0, -strlen('/prompt')).'/message'] = $this->conversation([
+                $this->finalMessage(count($prompts) === 1
+                    ? ['objective' => 'achieved', 'summary' => 'Done.', 'verification' => $checks, 'limitations' => []]
+                    : [
+                        'verdict' => 'accepted', 'candidate_commit' => $commit, 'summary' => 'Right.', 'evidence' => ['The diff.'],
+                        'verification' => $checks, 'findings' => [], 'unresolved_requirements' => [],
+                    ], ['id' => 'msg_final'.count($prompts)]),
+            ]);
+        };
+
+        $used = ['cost' => 0.01, 'tokens' => self::USED];
+        $this->serve([
+            'POST /api/session' => [$this->answer($this->sessionObject($used)), $this->answer($this->sessionObject(['id' => $review] + $used))],
+            '/api/session' => $this->answer([$this->sessionObject($used)]),
+            '/api/session/'.self::SESSION => $this->answer($this->sessionObject($used)),
+            '/api/session/'.$review => $this->answer($this->sessionObject(['id' => $review] + $used)),
+            'POST /api/session/'.$review.'/prompt' => $this->answer(['id' => 'msg_x', 'type' => 'user', 'time' => ['created' => self::PROMPTED_AT]]),
+            'POST /api/session/'.$review.'/agent' => ['status' => 204, 'body' => ''],
+            'POST /api/session/'.$review.'/model' => ['status' => 204, 'body' => ''],
+            '/api/session/'.$review.'/form' => $this->answer([]),
+        ], 'graceful');
+
+        $result = app(StrategyExecutor::class)->execute($this->request);
+
+        $this->assertSame('candidate_accepted', $result->terminationReason, $result->toJson());
+        $this->assertSame(StrategyOutcome::Completed, $result->outcome);
+        $this->assertSame(['/api/session/'.self::SESSION.'/prompt', '/api/session/'.$review.'/prompt'], $prompts);
+        $this->assertSame([false, false], $this->request->engineeringInvocations()->pluck('publishing')->all());
+        $this->assertCount(2, $result->engineeringInvocationIds);
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Helpers
     |--------------------------------------------------------------------------
     */
+
+    private const USED = ['input' => 1000, 'output' => 100, 'reasoning' => 0, 'cache' => ['read' => 0, 'write' => 0]];
+
+    /** @param  array<int, array<string, mixed>>  $messages */
+    private function concludedWith(array $messages): InvocationOutcome
+    {
+        $outcome = null;
+        $this->executeStrategy(function ($request, $workspace, StrategyExecution $execution) use (&$outcome) {
+            $outcome = $execution->invoke('factory-primary', self::PROMPT, conclude: true);
+
+            return $this->concluded();
+        }, ['/api/session/'.self::SESSION.'/message' => $this->conversation($messages)]);
+
+        return $outcome;
+    }
+
+    /**
+     * This invocation's own prompt and what followed it.
+     *
+     * @param  array<int, array<string, mixed>>  $messages
+     * @return array<string, mixed>
+     */
+    private function conversation(array $messages): array
+    {
+        return $this->answer([
+            ['id' => self::SUBMITTED_MESSAGE, 'type' => 'user', 'text' => self::PROMPT, 'time' => ['created' => self::PROMPTED_AT]],
+            ...$messages,
+        ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $report
+     * @param  array<string, mixed>  $overrides
+     * @return array<string, mixed>
+     */
+    private function finalMessage(array $report, array $overrides = []): array
+    {
+        return array_replace([
+            'id' => 'msg_final',
+            'type' => 'assistant',
+            'agent' => 'factory-primary',
+            'model' => ['providerID' => 'deepseek', 'id' => 'deepseek-flash'],
+            'finish' => 'stop',
+            'cost' => 0.01,
+            'tokens' => self::USED,
+            'content' => [
+                ['type' => 'tool', 'id' => 'call_1', 'name' => 'shell', 'state' => ['status' => 'completed', 'metadata' => ['exit' => 0]]],
+                ['type' => 'text', 'text' => 'Done. <factory-conclusion>'.json_encode($report).'</factory-conclusion>'],
+            ],
+            'time' => ['created' => self::PROMPTED_AT + 1, 'completed' => self::PROMPTED_AT + 2],
+        ], $overrides);
+    }
 
     /** @param  array<string, mixed>  $observation */
     private function executeStrategy(Closure $script, array $observation = [], string $terminate = 'graceful'): StrategyResult
