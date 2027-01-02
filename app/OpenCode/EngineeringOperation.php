@@ -2,6 +2,9 @@
 
 namespace App\OpenCode;
 
+use App\Execution\StrategyConstraintReached;
+use App\Execution\StrategyExecution;
+use App\Execution\WorkspaceOwnership;
 use App\Models\EngineeringInvocation as InvocationRecord;
 use App\Models\FactoryRequest;
 use App\Workspaces\PreparedWorkspace;
@@ -24,9 +27,11 @@ use Throwable;
  *
  * The order, and what each position is load-bearing for:
  *
- *  1. the workspace is eligible and not held — a container whose execution
- *     state nobody could establish does not get another instruction stacked on
- *     whatever is in it;
+ *  1. the workspace is eligible, not held and the caller's to use — a
+ *     container whose execution state nobody could establish does not get
+ *     another instruction stacked on whatever is in it, and a running
+ *     strategy's workspace takes work only from that strategy, within its
+ *     limits;
  *  2. the durable record is created — **before** anything external happens, so
  *     that a Factory killed at any later point leaves behind a row naming the
  *     workspace, the selection, the instruction and the native message
@@ -79,8 +84,8 @@ use Throwable;
  *
  * ## What it still is not
  *
- * Not a strategy, not a queue and not a job. It reads no Factory Request
- * status and writes none; it dispatches nothing; it evaluates no objective; it
+ * Not a strategy, not a queue and not a job. It writes no Factory Request
+ * status, and reads it only to establish whose workspace it is; it dispatches nothing; it evaluates no objective; it
  * interprets no event and calculates no cost. It is called with a request that
  * already has a prepared workspace, and it answers with an outcome.
  */
@@ -110,9 +115,11 @@ class EngineeringOperation
      * @param  string|null  $sessionId  An existing native session to continue; one is created when omitted.
      * @param  int|null  $deadlineMs  This execution's deadline, in place of the configured one.
      * @param  bool  $publish  Whether this invocation may push its workspace's branch and open a pull request. The caller's own decision, and never derived from a prompt.
+     * @param  StrategyExecution|null  $strategy  The strategy execution this is performed for; null for an administrative one.
      *
+     * @throws StrategyConstraintReached A strategy execution that may begin no more work. Nothing was begun either.
      * @throws OpenCodeException A refusal to begin at all: no prepared workspace, a held workspace, an unresolved
-     *                           invocation, an unauthorised selection, or a record that could not be written. None of
+     *                           invocation, somebody else's workspace, an unauthorised selection, or a record that could not be written. None of
      *                           them is an outcome, and in every one of them nothing has been installed, started or
      *                           submitted.
      */
@@ -125,6 +132,7 @@ class EngineeringOperation
         ?string $sessionId = null,
         ?int $deadlineMs = null,
         bool $publish = false,
+        ?StrategyExecution $strategy = null,
     ): InvocationOutcome {
         $startedAt = hrtime(true);
 
@@ -134,13 +142,19 @@ class EngineeringOperation
             throw OpenCodeException::noPreparedEnvironment((string) $request->getKey());
         }
 
-        // 1. Eligibility. Both of these refuse before anything exists, and
-        //    both of them are about the container rather than about this
-        //    request: a held workspace may have engineering work running in
-        //    it that nobody could account for, and an unresolved invocation
-        //    may have a Factory process still performing it.
+        $prepared = $strategy === null ? $prepared : $prepared->forStrategy($strategy->id);
+
+        // 1. Eligibility. These refuse before anything exists, and the first
+        //    three are about the container rather than about this request: a
+        //    running strategy's is nobody else's to use, a held one may have
+        //    engineering work running in it that nobody could account for, and
+        //    an unresolved invocation may have a Factory process still
+        //    performing it. Ownership is decided again when the record is
+        //    opened, where nothing can change it in between.
+        WorkspaceOwnership::refuse($prepared);
         $this->holds->refuse($prepared);
         $this->refuseWhenAlreadyInvoking($prepared);
+        $alreadyAdmitted = $strategy?->admit($publish) ?? 0;
 
         $selection = $this->invocation->authorise($agent, $model, $variant);
 
@@ -152,10 +166,13 @@ class EngineeringOperation
         //    the row names the instruction the runtime may end up holding even
         //    if this process never gets to send it.
         $messageId = SessionMessage::newIdentifier();
-        $record = $this->open($request, $prepared, $selection, $prompt, $messageId, $sessionId, $publish);
+        $record = $this->open(
+            $request, $prepared, $selection, $prompt, $messageId, $sessionId, $publish, $strategy?->id, $alreadyAdmitted,
+        );
 
         return $this->perform(
             $record, $prepared, $selection, $prompt, $messageId, $sessionId, $deadlineMs, $startedAt, $publishing,
+            $strategy,
         );
     }
 
@@ -208,9 +225,14 @@ class EngineeringOperation
         string $messageId,
         ?string $sessionId,
         bool $publish,
+        ?string $strategyExecutionId,
+        int $alreadyAdmitted,
     ): InvocationRecord {
         try {
-            return InvocationRecord::open($request, $prepared, $selection, $prompt, $messageId, $sessionId, $publish);
+            return InvocationRecord::open(
+                $request, $prepared, $selection, $prompt, $messageId, $sessionId, $publish, $strategyExecutionId,
+                $alreadyAdmitted,
+            );
         } catch (QueryException $e) {
             $active = InvocationRecord::activeIn($prepared->workspaceId());
 
@@ -261,6 +283,7 @@ class EngineeringOperation
         ?int $deadlineMs,
         int $startedAt,
         ?PublishingGrant $publishing,
+        ?StrategyExecution $strategy,
     ): InvocationOutcome {
         $notes = [];
         $running = null;
@@ -327,6 +350,10 @@ class EngineeringOperation
                     $verified->state,
                     (string) $verified->refusal(),
                 );
+            } elseif ($strategy?->permitsSubmission($publishing !== null) === false) {
+                $failure = StrategyConstraintReached::DURATION;
+                $reason = 'preparing the runtime left the strategy execution too little time for the work and for '
+                    .'stopping it properly, so no session was created and no prompt was submitted';
             } else {
                 // Before the session as well as before the prompt: the
                 // runtime replays nothing, so what is not being listened for
@@ -364,7 +391,10 @@ class EngineeringOperation
                 // 8 and 9. Supervision observes to the deadline and
                 //    interrupts what reaches it. Both outcomes come back side
                 //    by side and neither overwrites the other.
+                //    A strategy's deadline is worked out here, from what is
+                //    left once everything before it has taken its time.
                 if ($submission->accepted()) {
+                    $deadlineMs = $strategy?->deadlineMs($deadlineMs, $publishing !== null) ?? $deadlineMs;
                     $supervised = $timings->measure(PhaseTimings::SUPERVISION, fn () => $this->supervision->execute(
                         $prepared, $running, $submission, $deadlineMs, $collection->drain(...),
                     ));

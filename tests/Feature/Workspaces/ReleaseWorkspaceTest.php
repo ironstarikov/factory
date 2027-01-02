@@ -5,6 +5,7 @@ namespace Tests\Feature\Workspaces;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
 use App\Workspaces\WorkspaceManager;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Process;
 use Tests\Concerns\PreparesDevContainerFixtures;
@@ -20,7 +21,7 @@ use Tests\TestCase;
  */
 class ReleaseWorkspaceTest extends TestCase
 {
-    use PreparesDevContainerFixtures;
+    use PreparesDevContainerFixtures, RefreshDatabase;
 
     private Workspace $workspace;
 

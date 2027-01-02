@@ -1013,6 +1013,57 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Strategy execution
+    |--------------------------------------------------------------------------
+    |
+    | What one strategy execution may use. Settled when it begins and recorded
+    | on the request, so changing this changes only what begins afterwards.
+    | Nobody submitting a request has a say in it.
+    |
+    | The defaults are provisional. They were chosen to stop something that has
+    | gone wrong, and not from what strategies were measured to need.
+    |
+    */
+
+    'strategy' => [
+        'limits' => [
+            /*
+            | How long a whole execution may take, in seconds.
+            |
+            | Cooperative. It decides whether an invocation may begin and how
+            | long the runtime may then work, keeping back enough to stop it
+            | properly. It does not stop PHP that is running. A queue job that
+            | executes strategies needs a hard timeout of its own above this.
+            */
+            'maximum_duration' => env('FACTORY_STRATEGY_MAXIMUM_DURATION', 14400),
+
+            // Every invocation that was admitted counts, however it ended.
+            'maximum_invocations' => env('FACTORY_STRATEGY_MAXIMUM_INVOCATIONS', 10),
+
+            /*
+            | The estimated cost, in US dollars, from which no further
+            | invocation is admitted. Written as a decimal string.
+            |
+            | Not a cap: an invocation that is running is not stopped by it,
+            | and an estimate is not what a provider bills.
+            */
+            'expenditure_threshold' => env('FACTORY_STRATEGY_EXPENDITURE_THRESHOLD', '10.00'),
+        ],
+
+        /*
+        | Limits of one strategy's own, by its identifier. Any it leaves out
+        | are the ones above, for example:
+        |
+        |   'FixBug' => ['maximum_invocations' => 4],
+        */
+        'overrides' => [],
+
+        // The least working time worth beginning an invocation for, in seconds.
+        'minimum_work' => env('FACTORY_STRATEGY_MINIMUM_WORK', 60),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Internal pipeline handovers
     |--------------------------------------------------------------------------
     |

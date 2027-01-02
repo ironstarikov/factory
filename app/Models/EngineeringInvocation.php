@@ -3,9 +3,12 @@
 namespace App\Models;
 
 use App\Enums\EngineeringInvocationState;
+use App\Enums\FactoryRequestStatus;
 use App\OpenCode\CollectionOutcome;
 use App\OpenCode\EngineeringSelection;
+use App\OpenCode\InvocationOutcome;
 use App\OpenCode\InvocationSnapshot;
+use App\OpenCode\OpenCodeException;
 use App\OpenCode\PromptSubmission;
 use App\OpenCode\Publication;
 use App\OpenCode\ReconciliationOutcome;
@@ -142,9 +145,18 @@ class EngineeringInvocation extends Model
      * second unresolved invocation for the same workspace is refused by the
      * database rather than by a check that two processes could both pass.
      *
+     * Whose workspace it is gets decided in the same transaction. A running
+     * strategy's admits only its own execution, and only while the number of
+     * invocations it has made is still the number its limits were checked
+     * against.
+     *
      * @param  string  $messageId  The native message identifier this prompt will be submitted under.
      * @param  string|null  $sessionId  An existing native session this invocation will continue.
      * @param  bool  $publishing  Whether it was authorised to publish. Never changed afterwards.
+     * @param  string|null  $strategyExecutionId  The strategy execution it is performed for; null for an administrative one.
+     * @param  int  $alreadyAdmitted  How many that execution had made when it was permitted this one.
+     *
+     * @throws OpenCodeException When the workspace is not this caller's.
      */
     public static function open(
         FactoryRequest $request,
@@ -154,11 +166,14 @@ class EngineeringInvocation extends Model
         string $messageId,
         ?string $sessionId = null,
         bool $publishing = false,
+        ?string $strategyExecutionId = null,
+        int $alreadyAdmitted = 0,
     ): self {
         $invocation = new self;
 
         $invocation->forceFill([
             'factory_request_id' => $request->getKey(),
+            'strategy_execution_id' => $strategyExecutionId,
             'workspace_id' => $prepared->workspaceId(),
             'container_id' => $prepared->containerId,
             'active_workspace_id' => $prepared->workspaceId(),
@@ -179,7 +194,25 @@ class EngineeringInvocation extends Model
             'owner' => self::currentOwner(),
         ]);
 
-        $invocation->save();
+        $request->whileLocked(function (FactoryRequest $current) use ($invocation, $prepared, $strategyExecutionId, $alreadyAdmitted): void {
+            $executing = $current->status === FactoryRequestStatus::Executing;
+
+            if ($strategyExecutionId === null && $executing) {
+                throw OpenCodeException::workspaceOwnedByStrategy($prepared->workspaceId(), $current->id);
+            }
+
+            if ($strategyExecutionId !== null) {
+                if (! $executing || $current->strategy_execution_id !== $strategyExecutionId) {
+                    throw OpenCodeException::strategyExecutionNotCurrent($prepared->workspaceId());
+                }
+
+                if (static::query()->where('strategy_execution_id', $strategyExecutionId)->count() !== $alreadyAdmitted) {
+                    throw OpenCodeException::strategyAdmissionOvertaken($prepared->workspaceId());
+                }
+            }
+
+            $invocation->save();
+        });
 
         return $invocation;
     }
@@ -569,6 +602,37 @@ class EngineeringInvocation extends Model
     }
 
     /**
+     * Why it is not established that nothing of this invocation is left
+     * running or unaccounted for, as a stable slug; null when it is.
+     *
+     * Read from the record alone, and the durable half of what
+     * {@see InvocationOutcome} says to whoever performed it. A
+     * failed or interrupted invocation that was seen to stop is settled.
+     */
+    public function unsettled(): ?string
+    {
+        $residue = $this->publication['credential_residue']['state'] ?? null;
+
+        return match (true) {
+            ! $this->isResolved() => 'invocation_unresolved',
+            // Somebody dealt with the container. Nobody knows what was done in it.
+            $this->state === EngineeringInvocationState::Abandoned => 'invocation_abandoned',
+            $this->shutdown_confirmed !== true
+                && ($this->server_started_at !== null || $this->shutdown_at !== null) => 'shutdown_not_confirmed',
+            $this->submission_outcome === PromptSubmission::UNCERTAIN,
+            $this->submission_outcome === null && $this->submission_intended_at !== null => 'submission_uncertain',
+            $this->submission_outcome === PromptSubmission::ACCEPTED
+                && ($this->interruption['may_still_be_running']
+                    ?? $this->execution['may_still_be_running']
+                    ?? true) !== false => 'execution_not_established_stopped',
+            // Where the hold was recorded, the hold is what says so, and for as long as it is there.
+            $this->publication !== null && ! $this->held
+                && $residue !== Publication::RESIDUE_NONE_FOUND => 'credential_unaccounted_for',
+            default => null,
+        };
+    }
+
+    /**
      * Whether the Factory process that was performing this invocation is still
      * alive.
      *
@@ -657,6 +721,7 @@ class EngineeringInvocation extends Model
         return [
             'invocation_id' => (string) $this->getKey(),
             'factory_request_id' => (string) $this->factory_request_id,
+            'strategy_execution_id' => $this->strategy_execution_id ?? 'none, administrative',
             'workspace_id' => (string) $this->workspace_id,
             'container_id' => substr((string) $this->container_id, 0, 12),
             'state' => $this->state->value,

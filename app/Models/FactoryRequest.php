@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Enums\FactoryRequestStatus;
+use App\Execution\StrategyConstraints;
 use App\Execution\StrategyResult;
 use App\Intake\ImmutablePayloadException;
 use App\Qualification\InputTooLargeException;
@@ -11,6 +12,7 @@ use App\Qualification\QualificationDecision;
 use App\Qualification\UnavailableTargetException;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
+use Closure;
 use Database\Factories\FactoryRequestFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Concerns\HasUlids;
@@ -18,6 +20,8 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Query\Expression;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Throwable;
 
 /**
@@ -79,7 +83,9 @@ class FactoryRequest extends Model
             'execution_failure' => 'array',
             'strategy_started_at' => 'datetime',
             'strategy_finished_at' => 'datetime',
+            'strategy_constraints' => 'array',
             'strategy_result' => 'array',
+            'strategy_resources' => 'array',
         ];
     }
 
@@ -458,9 +464,40 @@ class FactoryRequest extends Model
     |
     | Two guarded writes: one claim, one result. The execution identifier is
     | the ownership token, exactly as the workspace identifier is for
-    | preparation, and it is never cleared.
+    | preparation, and it is never cleared. Between the two the request is
+    | `executing`, which is also what says its strategy owns the workspace.
     |
     */
+
+    /** The request whose strategy owns this workspace, whether or not its process is still alive. */
+    public static function executingIn(string $workspaceId): ?self
+    {
+        return static::query()
+            ->where('workspace_id', $workspaceId)
+            ->where('status', FactoryRequestStatus::Executing->value)
+            ->first();
+    }
+
+    /**
+     * Run something while nothing else may claim this request or admit an invocation to its workspace.
+     *
+     * The transaction begins with a write that changes nothing, rather than
+     * with `SELECT … FOR UPDATE`, which SQLite does not have. Everything read
+     * after it is current on SQLite, MySQL and PostgreSQL alike.
+     *
+     * @template T
+     *
+     * @param  Closure(self): T  $callback  Given this request as it now is.
+     * @return T
+     */
+    public function whileLocked(Closure $callback): mixed
+    {
+        return $this->getConnection()->transaction(function () use ($callback): mixed {
+            static::query()->whereKey($this->getKey())->toBase()->update(['id' => new Expression('id')]);
+
+            return $callback(static::query()->findOrFail($this->getKey()));
+        });
+    }
 
     /**
      * Atomically claim this prepared request for its one strategy execution.
@@ -469,21 +506,32 @@ class FactoryRequest extends Model
      * request put back to `prepared` by hand is still not executed twice. The
      * strategy is checked because the caller resolved an implementation from
      * this copy of it.
+     *
+     * So is that the repository still takes work, and that no engineering
+     * invocation in the workspace is unresolved. An identifier another request
+     * already has is not claimed with either.
      */
-    public function claimForStrategyExecution(string $executionId): bool
+    public function claimForStrategyExecution(string $executionId, ?StrategyConstraints $constraints = null): bool
     {
-        $claimed = static::query()
-            ->whereKey($this->getKey())
-            ->where('status', FactoryRequestStatus::Prepared->value)
-            ->where('strategy', $this->strategy)
-            ->whereNotNull('workspace_prepared_at')
-            ->whereNull('strategy_execution_id')
-            ->update([
-                'status' => FactoryRequestStatus::Executing->value,
-                'strategy_execution_id' => $executionId,
-                'strategy_started_at' => now(),
-                'updated_at' => now(),
-            ]) === 1;
+        try {
+            $claimed = $this->whileLocked(fn (self $current): bool => $current->repository?->isAvailableForWork() === true
+                && EngineeringInvocation::activeIn((string) $current->workspace_id) === null
+                && static::query()
+                    ->whereKey($this->getKey())
+                    ->where('status', FactoryRequestStatus::Prepared->value)
+                    ->where('strategy', $this->strategy)
+                    ->whereNotNull('workspace_prepared_at')
+                    ->whereNull('strategy_execution_id')
+                    ->update([
+                        'status' => FactoryRequestStatus::Executing->value,
+                        'strategy_execution_id' => $executionId,
+                        'strategy_started_at' => now(),
+                        'strategy_constraints' => $constraints === null ? null : $this->encodeJson($constraints->toArray()),
+                        'updated_at' => now(),
+                    ]) === 1);
+        } catch (UniqueConstraintViolationException) {
+            $claimed = false;
+        }
 
         $this->refresh();
 
@@ -496,9 +544,15 @@ class FactoryRequest extends Model
      * Requires this execution and a request that is still `executing`, so a
      * stale attempt cannot reach another's result and no terminal outcome is
      * ever replaced.
+     *
+     * @param  array<string, mixed>|null  $resources  What the execution used.
      */
-    public function recordStrategyResult(string $executionId, StrategyResult $result, int $durationMs): bool
-    {
+    public function recordStrategyResult(
+        string $executionId,
+        StrategyResult $result,
+        int $durationMs,
+        ?array $resources = null,
+    ): bool {
         $written = static::query()
             ->whereKey($this->getKey())
             ->where('status', FactoryRequestStatus::Executing->value)
@@ -506,6 +560,7 @@ class FactoryRequest extends Model
             ->update([
                 'status' => $result->outcome->requestStatus()->value,
                 'strategy_result' => $result->toJson(),
+                'strategy_resources' => $resources === null ? null : $this->encodeJson($resources),
                 'strategy_finished_at' => now(),
                 'strategy_duration_ms' => $durationMs,
                 'updated_at' => now(),

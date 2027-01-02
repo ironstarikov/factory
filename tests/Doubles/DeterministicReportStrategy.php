@@ -4,6 +4,7 @@ namespace Tests\Doubles;
 
 use App\Enums\StrategyOutcome;
 use App\Execution\Strategy;
+use App\Execution\StrategyExecution;
 use App\Execution\StrategyResult;
 use App\Models\FactoryRequest;
 use App\Workspaces\PreparedWorkspace;
@@ -14,7 +15,7 @@ class DeterministicReportStrategy implements Strategy
 {
     public function __construct(private readonly Filesystem $files) {}
 
-    public function execute(FactoryRequest $request, PreparedWorkspace $workspace): StrategyResult
+    public function execute(FactoryRequest $request, PreparedWorkspace $workspace, StrategyExecution $execution): StrategyResult
     {
         $names = array_map(
             static fn ($file): string => $file->getFilename(),

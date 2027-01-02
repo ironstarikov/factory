@@ -79,6 +79,7 @@ class PreparedWorkspaceTest extends TestCase
             'idLabels',
             'composeProject',
             'readiness',
+            'strategyExecutionId',
         ], array_keys(get_object_vars($this->prepared())));
     }
 

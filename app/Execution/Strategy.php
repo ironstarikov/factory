@@ -22,13 +22,20 @@ use App\Workspaces\PreparedWorkspace;
  *
  * - `prepared` records that an environment was once ready. Establish that it
  *   still is before relying on it.
- * - Report uncertainty as {@see StrategyOutcome::Interrupted}. When engineering
- *   work may still be running, or may have had effects nobody observed, that is
- *   the answer; an exception that escapes is recorded as an operational failure.
+ * - Invoke engineering work through the execution it is given. That is what
+ *   holds it to its limits; nothing has to be counted or timed here.
+ *   {@see StrategyConstraintReached} says that no more may begin.
+ * - Report uncertainty the Factory cannot see as
+ *   {@see StrategyOutcome::Interrupted}. An engineering invocation that is not
+ *   accounted for is recorded as that whatever is returned.
  * - Do not write the request's lifecycle. Return a result instead.
  * - The result is served to API callers; see {@see StrategyResult}.
  */
 interface Strategy
 {
-    public function execute(FactoryRequest $request, PreparedWorkspace $workspace): StrategyResult;
+    public function execute(
+        FactoryRequest $request,
+        PreparedWorkspace $workspace,
+        StrategyExecution $execution,
+    ): StrategyResult;
 }

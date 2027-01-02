@@ -313,7 +313,9 @@ A single entity holds both the submission and everything Step 0 learns about it.
 | `strategy_execution_id` | mutable | The one strategy execution that claimed the request (ULID, unique); null until then. Never cleared. |
 | `strategy_started_at`, `strategy_finished_at` | mutable | When the strategy was claimed, and when its outcome was recorded. |
 | `strategy_duration_ms` | mutable | Elapsed execution time, by a monotonic clock. |
+| `strategy_constraints` | mutable | The limits the execution began under. |
 | `strategy_result` | mutable | The structured result; null until the strategy ends. |
+| `strategy_resources` | mutable | What the execution used of those limits; null until the strategy ends. |
 | `created_at`, `updated_at` | — | Timestamps. |
 
 The immutable attributes are enforced at the model level: an attempt to change the recorded original raises `ImmutablePayloadException`. Qualification writes metadata alongside the original; it never rewrites it.
@@ -1286,14 +1288,17 @@ Administrative disabling is a gate on *beginning* work, not a kill switch: a rep
 The foundation an engineering strategy runs on. **No strategy is implemented yet, and nothing in the queued pipeline calls this**: `ExecuteFactoryRequest` still stops at `prepared`.
 
 ```php
-$result = app(StrategyExecutor::class)->execute($request);   // App\Execution
+$result = app(StrategyExecutor::class)->execute($request);                 // App\Execution
+$result = app(StrategyExecutor::class)->execute($request, $executionId);   // a ULID the caller chose
 ```
+
+An execution identifier lets a trusted caller name its attempt beforehand. It does not entitle a second attempt to anything: a request is executed once.
 
 ### Who owns what
 
 | Owner | Owns |
 | --- | --- |
-| The Factory | The request lifecycle, the workspace, the claim, persistence and the status endpoint. |
+| The Factory | The request lifecycle, the workspace, the claim, the limits, whether the work is accounted for, persistence and the status endpoint. |
 | The strategy | The methodology: what to do, in which order, how the objective is judged, what is delivered. |
 | An engineering invocation | One piece of work by OpenCode, with its own outcome, evidence, accounting and publishing record. |
 
@@ -1304,14 +1309,19 @@ There are no stages, no workflow definitions, no agent roles and no correction-l
 ```php
 interface Strategy
 {
-    public function execute(FactoryRequest $request, PreparedWorkspace $workspace): StrategyResult;
+    public function execute(
+        FactoryRequest $request,
+        PreparedWorkspace $workspace,
+        StrategyExecution $execution,
+    ): StrategyResult;
 }
 ```
 
 Implementations are resolved from the container, so collaborators are constructor dependencies. A strategy must:
 
 - establish that the environment is still running before relying on it — `prepared` is a historical record;
-- return `interrupted` when engineering work may still be running or had effects nobody observed, rather than let an exception escape, which is recorded as `failed`;
+- invoke engineering work with `$execution->invoke(…)`, which takes what `EngineeringOperation::invoke()` takes and returns the same outcome;
+- return `interrupted` for uncertainty the Factory cannot see. An engineering invocation that is not accounted for is [recorded as that anyway](#uncertain-work);
 - leave the request's lifecycle columns alone;
 - put nothing confidential in its result, because callers read it.
 
@@ -1324,10 +1334,11 @@ Qualification and preparation are unchanged: a request is still accepted and pre
 ### What execution does
 
 1. **Eligibility**, from a fresh read: `prepared`, an accepted decision and a reconstructable prepared workspace.
-2. **Resolution** of the persisted strategy.
-3. **Claim**: one conditional `UPDATE` to `executing`, recording a new `strategy_execution_id` and the start time. It requires that no execution identifier was ever recorded, so a request is claimed once in its life, even if someone sets its status back.
+2. **Resolution** of the persisted strategy, and of its [limits](#limits).
+3. **Claim**: one conditional `UPDATE` to `executing`, recording the `strategy_execution_id`, the start time and the limits. It requires that no execution identifier was ever recorded, so a request is claimed once in its life, even if someone sets its status back. It also requires that the repository is still enabled and that [nothing else is using the workspace](#workspace-ownership).
 4. **The strategy.**
-5. **The result**: one conditional `UPDATE` requiring that execution identifier and `executing`. A stale attempt cannot reach another's result, and a terminal outcome is never replaced.
+5. **Whether its work is accounted for**, read from what was recorded rather than from what the strategy says.
+6. **The result**: one conditional `UPDATE` requiring that execution identifier and `executing`. A stale attempt cannot reach another's result, and a terminal outcome is never replaced.
 
 Steps 1 to 3 raise `StrategyExecutionRefused` when they refuse, and change nothing. An exception escaping from the strategy is reported to the application log in full and recorded as `failed` with only its type. If the request moved while the strategy ran, `StrategyResultNotRecorded` carries the result and nothing is overwritten.
 
@@ -1339,7 +1350,75 @@ Call it outside a database transaction; an uncommitted claim protects nothing.
 FactoryRequest::where('status', 'executing')->get(['id', 'workspace_id', 'strategy_started_at']);
 ```
 
+The workspace stays owned until somebody decides. Establish that the process is gone, then record the truth, which releases nothing by itself:
+
+```php
+FactoryRequest::whereKey($id)->where('status', 'executing')->update(['status' => 'interrupted']);
+```
+
+After that the usual procedures apply: abandon an unresolved invocation, resolve a hold, stop a server, release the environment.
+
 The workspace, its branch and every invocation record are left alone whatever the outcome.
+
+### Limits
+
+Set by the administrator in `config/factory.php`, under `strategy`. Nobody submitting a request has a say in them.
+
+| Limit | Default | Variable |
+| --- | --- | --- |
+| `maximum_duration`, seconds | `14400` | `FACTORY_STRATEGY_MAXIMUM_DURATION` |
+| `maximum_invocations` | `10` | `FACTORY_STRATEGY_MAXIMUM_INVOCATIONS` |
+| `expenditure_threshold`, estimated USD | `10.00` | `FACTORY_STRATEGY_EXPENDITURE_THRESHOLD` |
+
+**The defaults are provisional**: they were chosen to stop something that has gone wrong, not measured. `strategy.overrides` gives one strategy limits of its own, by identifier. A missing, misspelt or non-positive limit refuses the execution before the claim (`invalid_constraints`), and `factory:doctor` reports it. The effective limits are recorded in `strategy_constraints`; changing the configuration does not change an execution that has begun.
+
+Every invocation is checked before its record exists. A refusal raises `StrategyConstraintReached`, whose `reason` is one of:
+
+| Reason | Meaning |
+| --- | --- |
+| `execution_allowance_exhausted` | Too little time is left to prepare an invocation, do some work and stop it properly. |
+| `invocation_limit_reached` | Every admitted invocation counts, including failed and interrupted ones. Administrative ones do not. |
+| `expenditure_threshold_reached` | The estimate so far is at or above the threshold. |
+| `expenditure_not_established` | What was spent so far is not wholly known. Unknown is not zero. |
+| `engineering_unresolved` | An earlier invocation of this execution is not accounted for. |
+
+A strategy that lets it escape is recorded `unsuccessful` with that reason. One that had already satisfied its objective may catch it and return `completed`.
+
+What each limit does, and does not do:
+
+| | Nature |
+| --- | --- |
+| Invocations | **Enforced**, in the transaction that opens the record. |
+| Duration | **Cooperative.** It decides what may begin, and shortens the runtime's deadline to what is left after keeping back time for interruption, evidence and shutdown. PHP that is running is not stopped, and a shutdown is never cut short, so an execution can outlast it; `duration_exceeded` records that. The reserve is the sum of the configured ceilings of those steps and not a guarantee. |
+| Expenditure | **An estimate, checked between invocations.** Not a cap: the first invocation always begins, and one that is running is not stopped. Calculated from the prices recorded with each invocation, so it is not what a provider bills. |
+
+**A continued session ends up as the last invocation.** Its usage outside model steps cannot be told apart from its history, so its estimate is always incomplete, and nothing is admitted after an incomplete estimate. The same happens when events were lost or a model has no declared price. A strategy that needs several invocations should use a new session for each, or keep the continuation for last.
+
+`strategy_resources` records what was used: the invocations, the estimated and the runtime-reported cost with their completeness, any known amount over the threshold, every refusal, and what was unresolved. Neither column is served over the API.
+
+### Workspace ownership
+
+A strategy owns its workspace from the claim until its outcome is recorded, **between its invocations as well as during them**. The `executing` request is the ownership record; there is no other.
+
+- It cannot begin while the workspace has an unresolved invocation, a hold, a server not confirmed stopped, or something working in it (`workspace_not_free`).
+- While it runs, administrative invocations, installation, configuration, starting or stopping a server, releasing the environment and deleting the workspace are refused. So is a strategy that calls `EngineeringOperation` itself instead of its execution.
+- Recording the outcome of an abandoned invocation and resolving a hold stay possible. Neither makes a strategy's work certain.
+- A dead process does not release it.
+
+Each check is made where the claim cannot happen at the same time: under the workspace's lock, or in the transaction that opens an invocation. The file locks work on one host, like the rest of the Factory. This is a rule inside the application and not a sandbox: code that uses Docker directly is not stopped by it.
+
+### Uncertain work
+
+When the strategy ends, however it ends, the execution is recorded `interrupted` with `engineering_unresolved` if any of its invocations is unresolved, was abandoned, may have been submitted or may still be running, if a server was not confirmed stopped, if a publishing credential is unaccounted for, or if the workspace is held. What the strategy returned is kept, and its own conclusion becomes a limitation. An invocation that failed or was interrupted and was seen to stop is not uncertain.
+
+Nothing is cleared, retried or recovered. Every invocation the execution made is in its result, whether or not the strategy named it.
+
+### Before this is connected to the queue
+
+- A queue job needs a hard timeout above `maximum_duration` plus the closing reserve, and `DB_QUEUE_RETRY_AFTER` above that. The execution job's 5400 seconds are below the default duration, and a killed job leaves a request `executing`.
+- It should pass its own execution identifier, and treat `StrategyExecutionRefused` on a redelivery as "already dealt with".
+- `authorised_providers` is checked by the invoke command and not by `EngineeringOperation`, so a strategy is not held to it.
+- Disabling a repository refuses an execution that has not begun and does not stop one that has.
 
 ### Strategy result
 
@@ -1361,7 +1440,7 @@ The outcome is a statement about the **objective**, and is independent of how an
 | `deliverables` | yes | What was produced, or where it is: a branch and commit, or a report's text. Any JSON. |
 | `limitations` | yes | What the work does not cover. |
 | `unresolved_requirements` | yes | What was asked for and not achieved. |
-| `engineering_invocation_ids` | no | The invocations the strategy performed. |
+| `engineering_invocation_ids` | no | Every invocation recorded for the execution, and any other the strategy named. |
 
 Evidence and deliverables have no common schema, and the whitelist works on fields: it cannot tell that a strategy wrote a host path into its own summary. Keeping those out is the strategy's obligation.
 
@@ -1573,6 +1652,7 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 **Done — strategy execution foundation:**
 
 - Define the contract an engineering strategy implements and the structured result it returns, resolve implementations explicitly, and claim, execute and record a strategy at most once per request; see [Strategy execution](#strategy-execution).
+- Hold an execution to an administrator's limits on time, invocations and estimated cost, give it sole use of its workspace, and record it as interrupted when its engineering work is not accounted for.
 - Verify it with test-only strategies, without AI, Docker or a network.
 
 **Not implemented:** every engineering strategy, and the queued pipeline that would execute one. A qualified request acquires a complete development environment and stops there; nothing reads the source, writes a file, runs a development command, publishes a branch or opens a pull request on a request's behalf.
@@ -2138,6 +2218,7 @@ work:
 | New submissions naming it | Refused at intake — `422`, nothing recorded. |
 | Requests already recorded against it | Kept, unchanged, still associated with it. |
 | A recorded request that has not been qualified yet | Fails qualification administratively, with no AI call. |
+| A prepared request whose strategy has not begun | Refused by the strategy executor, and stays `prepared`. |
 | Work already running | Not cancelled. |
 | A duplicate submission of an already recorded request | Still recognised and returned. |
 
@@ -2857,7 +2938,8 @@ same act for the same reasons — nothing distinguishes a request's workspace
 from one an operator prepared by hand, and in particular a request's workspace
 is **not** a temporary repository-verification workspace that something will
 clean up. Nothing releases these automatically; see
-[Workspace lifecycle](#workspace-lifecycle).
+[Workspace lifecycle](#workspace-lifecycle). It is refused while
+[a strategy owns the workspace](#workspace-ownership).
 
 What it removes, and only when ownership is **proven**:
 
@@ -6496,11 +6578,13 @@ One table, `engineering_invocations`, and a one-to-many association with
 across prompts or invoked again after an interruption is one request and
 several invocations, each keeping its own account; collapsing them onto the
 request row would mean the second overwriting the first's. **No Factory
-Request lifecycle status is read or written by any of this.**
+Request lifecycle status is written by any of this**, and it is read only to
+establish whether [a strategy owns the workspace](#workspace-ownership).
 
 What a row holds, and why each of them:
 
-- **Identity** — a ULID, the request, the workspace, the container.
+- **Identity** — a ULID, the request, the workspace, the container, and the
+  strategy execution it was admitted under, or none for an administrative one.
 - **Selection** — agent, provider, model, variant, and whether the model was
   named explicitly or inherited from the agent.
 - **The instruction** — verbatim, with its SHA-256 and its length. An

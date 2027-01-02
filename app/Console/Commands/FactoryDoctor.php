@@ -2,6 +2,9 @@
 
 namespace App\Console\Commands;
 
+use App\Enums\QualificationStrategy;
+use App\Execution\StrategyConstraints;
+use App\Execution\StrategyExecutionRefused;
 use App\OpenCode\DistributionTarget;
 use App\OpenCode\OpenCodeConfiguration;
 use App\OpenCode\OpenCodeException;
@@ -432,6 +435,7 @@ class FactoryDoctor extends Command
         $this->checkQueue();
         $this->checkQualificationTimeouts();
         $this->checkExecutionTimeouts();
+        $this->checkStrategyConstraints();
         $this->checkAiProvider();
     }
 
@@ -557,6 +561,27 @@ class FactoryDoctor extends Command
         }
 
         $this->reportPass('Execution timeouts', sprintf('%d + %d < %d < %d', $git, $provision, $job, $retryAfter));
+    }
+
+    /**
+     * That every strategy has limits it could be executed under.
+     *
+     * An execution refuses an unusable one before it begins. This is where an
+     * administrator who mistyped it finds out first.
+     */
+    private function checkStrategyConstraints(): void
+    {
+        try {
+            foreach (QualificationStrategy::cases() as $strategy) {
+                StrategyConstraints::for($strategy->value);
+            }
+        } catch (StrategyExecutionRefused $refusal) {
+            $this->reportFail('Strategy constraints', $refusal->getMessage());
+
+            return;
+        }
+
+        $this->reportPass('Strategy constraints', sprintf('usable for all %d strategies', count(QualificationStrategy::cases())));
     }
 
     private function checkAiProvider(): void

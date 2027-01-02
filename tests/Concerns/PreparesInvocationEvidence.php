@@ -37,6 +37,8 @@ trait PreparesInvocationEvidence
 
     private string $directory;
 
+    private string $evidenceId = self::ID;
+
     private EventJournal $journal;
 
     private PersistedEvidence $persisted;
@@ -48,7 +50,14 @@ trait PreparesInvocationEvidence
         config()->set('factory.opencode.collection.path', $this->directory);
         config()->set('factory.opencode.reconciliation.path', $this->directory.'/evidence');
 
-        $this->journal = EventJournal::create(self::ID);
+        $this->evidenceFor(self::ID);
+    }
+
+    /** Begin the evidence of another invocation, beside whatever is already there. */
+    private function evidenceFor(string $id): void
+    {
+        $this->evidenceId = $id;
+        $this->journal = EventJournal::create($id);
         $this->persisted = new PersistedEvidence;
         $this->persisted->available = true;
         $this->persisted->boundary = 1000;
@@ -130,7 +139,7 @@ trait PreparesInvocationEvidence
         $at = now()->startOfSecond()->toImmutable();
 
         $record = (new EngineeringInvocation)->forceFill($attributes + [
-            'id' => self::ID,
+            'id' => $this->evidenceId,
             'factory_request_id' => FactoryRequest::factory()->create()->getKey(),
             'workspace_id' => '01MB3CS5HC82WFW5JRPR01NTB4',
             'state' => EngineeringInvocationState::Resolved,
@@ -152,7 +161,7 @@ trait PreparesInvocationEvidence
     /** @param  array<string, mixed>  $attributes */
     private function reconciled(array $attributes = [], string $collection = CollectionOutcome::COMPLETE): EngineeringInvocation
     {
-        $outcome = (new EvidenceReconciliation)->reconcile(self::ID, new PromptSubmission(
+        $outcome = (new EvidenceReconciliation)->reconcile($this->evidenceId, new PromptSubmission(
             workspaceId: 'workspace',
             outcome: PromptSubmission::ACCEPTED,
             selection: (new ReflectionClass(EngineeringSelection::class))->newInstanceWithoutConstructor(),
@@ -179,9 +188,9 @@ trait PreparesInvocationEvidence
     private function kept(): array
     {
         return [
-            EngineeringInvocation::query()->findOrFail(self::ID)->getAttributes(),
+            EngineeringInvocation::query()->findOrFail($this->evidenceId)->getAttributes(),
             hash_file('sha256', $this->journal->path),
-            hash_file('sha256', EvidenceRecord::pathFor(self::ID)),
+            hash_file('sha256', EvidenceRecord::pathFor($this->evidenceId)),
         ];
     }
 }

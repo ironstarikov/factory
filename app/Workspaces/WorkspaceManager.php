@@ -2,6 +2,7 @@
 
 namespace App\Workspaces;
 
+use App\Execution\WorkspaceOwnership;
 use App\GitHub\GitHub;
 use App\GitHub\GitHubException;
 use App\Models\Repository;
@@ -212,15 +213,19 @@ class WorkspaceManager
      * checkout, the working branch, local commits, generated files and the
      * workspace directory itself all survive.
      *
+     * Refused while a strategy execution owns the workspace.
+     *
      * @throws WorkspaceException
      */
     public function release(PreparedWorkspace|Workspace|string $workspace): EnvironmentRelease
     {
-        return $this->devContainers->release(match (true) {
+        $id = match (true) {
             $workspace instanceof PreparedWorkspace => $workspace->workspaceId(),
             $workspace instanceof Workspace => $workspace->id,
             default => $workspace,
-        });
+        };
+
+        return WorkspaceOwnership::whenReleased($id, fn (): EnvironmentRelease => $this->devContainers->release($id));
     }
 
     /** Where sanitised diagnostics from the last failed provisioning were retained. */
@@ -560,12 +565,20 @@ class WorkspaceManager
      * environment first is the caller's business; this never stops a container
      * and never touches Docker.
      *
+     * Refused while a strategy execution owns the workspace.
+     *
      * @throws WorkspaceException
      */
     public function discard(Workspace|string $workspace): void
     {
         $id = $workspace instanceof Workspace ? $workspace->id : $workspace;
 
+        WorkspaceOwnership::whenReleased($id, fn () => $this->removeWorkspace($id));
+    }
+
+    /** @throws WorkspaceException */
+    private function removeWorkspace(string $id): void
+    {
         if (! Workspace::isWorkspaceId($id)) {
             throw WorkspaceException::unknownWorkspace($id);
         }

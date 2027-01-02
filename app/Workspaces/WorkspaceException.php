@@ -524,6 +524,25 @@ class WorkspaceException extends RuntimeException
         ));
     }
 
+    /** Refused whether its process is alive or not: nothing here can tell what a dead one left running. */
+    public static function ownedByStrategy(string $workspaceId): self
+    {
+        return self::because('owned_by_strategy', sprintf(
+            'Workspace [%s] belongs to a strategy execution that has no recorded outcome, or is being claimed or '
+                .'released by something else at this moment. Nothing was removed. If the process executing that '
+                .'strategy is gone, establish so and record the request as interrupted before releasing anything.',
+            $workspaceId,
+        ));
+    }
+
+    public static function ownershipNotEstablished(string $because): self
+    {
+        return self::becauseOfAHostPath('ownership_not_established', sprintf(
+            'Whether a strategy is about to use this workspace could not be established, so nothing was removed: %s',
+            $because,
+        ));
+    }
+
     public static function releaseFailed(string $because): self
     {
         return self::because('release_failed', sprintf(

@@ -459,6 +459,8 @@ class StrategyExecutionTest extends TestCase
             'status',
             'strategy_execution_id',
             'strategy_started_at',
+            'strategy_constraints',
+            'strategy_resources',
             'strategy_finished_at',
             'strategy_duration_ms',
             'strategy_result',

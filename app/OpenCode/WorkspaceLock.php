@@ -3,6 +3,7 @@
 namespace App\OpenCode;
 
 use Closure;
+use Throwable;
 
 /**
  * One workspace's local coordination lock.
@@ -25,7 +26,7 @@ final class WorkspaceLock
      * @template T
      *
      * @param  string  $directory  The Factory's own metadata directory beside the workspace.
-     * @param  Closure(): OpenCodeException  $busy  The failure to raise when another process holds it.
+     * @param  Closure(): Throwable  $busy  The failure to raise when another process holds it.
      * @param  Closure(): T  $callback
      * @return T
      *

@@ -2,6 +2,7 @@
 
 namespace App\OpenCode;
 
+use App\Execution\WorkspaceOwnership;
 use App\Workspaces\CommandResult;
 use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
@@ -182,6 +183,7 @@ class OpenCodeServer
                     // it, and a hold or a claim that appeared in between is the
                     // race this exists to lose safely.
                     $this->holds->refuse($prepared);
+                    WorkspaceOwnership::refuse($prepared);
                     $this->refuseExistingClaim($prepared);
 
                     $runtime = $this->installation->inspect($prepared);
@@ -765,6 +767,13 @@ class OpenCodeServer
                 dirname($this->recordPath($prepared)),
                 fn () => OpenCodeException::serverBusy($prepared->workspaceId()),
                 function () use ($prepared, $connection): ServerShutdown {
+                    // "Whatever this workspace records" is not an operator's
+                    // to stop while a strategy owns it. Whoever holds the
+                    // connection started that server, and may always stop it.
+                    if ($connection === null) {
+                        WorkspaceOwnership::refuse($prepared);
+                    }
+
                     $ownership = $this->readRecord($prepared);
 
                     if ($ownership === null) {

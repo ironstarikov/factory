@@ -22,6 +22,14 @@ class StrategyExecutionRefused extends RuntimeException
 
     public const NOT_CLAIMED = 'not_claimed';
 
+    public const INVALID_IDENTITY = 'invalid_identity';
+
+    public const INVALID_CONSTRAINTS = 'invalid_constraints';
+
+    public const REPOSITORY_UNAVAILABLE = 'repository_unavailable';
+
+    public const WORKSPACE_NOT_FREE = 'workspace_not_free';
+
     private function __construct(public readonly string $reason, string $message)
     {
         parent::__construct($message);
@@ -49,6 +57,32 @@ class StrategyExecutionRefused extends RuntimeException
         return new self(self::STRATEGY_NOT_IMPLEMENTED, sprintf(
             'The Factory recognises strategy [%s] and has no implementation that can execute it.',
             $strategy->value,
+        ));
+    }
+
+    public static function invalidIdentity(): self
+    {
+        return new self(self::INVALID_IDENTITY, 'A strategy execution is identified by a ULID, and was given something else.');
+    }
+
+    public static function invalidConstraints(string $because): self
+    {
+        return new self(self::INVALID_CONSTRAINTS, sprintf(
+            'The configured strategy execution constraints are not usable: %s.', $because,
+        ));
+    }
+
+    public static function repositoryUnavailable(FactoryRequest $request): self
+    {
+        return new self(self::REPOSITORY_UNAVAILABLE, sprintf(
+            'The repository of factory request [%s] is not currently available for work.', $request->id,
+        ));
+    }
+
+    public static function workspaceNotFree(FactoryRequest $request, string $because): self
+    {
+        return new self(self::WORKSPACE_NOT_FREE, sprintf(
+            'The workspace of factory request [%s] cannot be given to a strategy: %s.', $request->id, rtrim($because, '. '),
         ));
     }
 

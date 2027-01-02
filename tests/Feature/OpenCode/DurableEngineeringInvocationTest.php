@@ -5,6 +5,12 @@ namespace Tests\Feature\OpenCode;
 use App\Enums\EngineeringInvocationState;
 use App\Enums\FactoryRequestStatus;
 use App\Enums\QualificationStrategy;
+use App\Enums\StrategyOutcome;
+use App\Execution\MonotonicClock;
+use App\Execution\StrategyExecution;
+use App\Execution\StrategyExecutor;
+use App\Execution\StrategyResolver;
+use App\Execution\StrategyResult;
 use App\Models\EngineeringInvocation;
 use App\Models\FactoryRequest;
 use App\OpenCode\CollectionOutcome;
@@ -20,12 +26,15 @@ use App\OpenCode\NativeSessions;
 use App\OpenCode\OpenCodeConfiguration;
 use App\OpenCode\OpenCodeException;
 use App\OpenCode\OpenCodeInstallation;
+use App\OpenCode\OpenCodeServer;
 use App\OpenCode\OpenCodeTransport;
 use App\OpenCode\PromptSubmission;
 use App\OpenCode\ReconciliationOutcome;
 use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
+use App\Workspaces\WorkspaceException;
+use App\Workspaces\WorkspaceManager;
 use Closure;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -34,6 +43,8 @@ use Tests\Concerns\PreparesDevContainerFixtures;
 use Tests\Concerns\PreparesOpenCodeFixtures;
 use Tests\Doubles\ScriptedEventFeed;
 use Tests\Doubles\ScriptedEventTransport;
+use Tests\Doubles\ScriptedStrategy;
+use Tests\Doubles\SteppedClock;
 use Tests\TestCase;
 
 /**
@@ -918,9 +929,172 @@ class DurableEngineeringInvocationTest extends TestCase
 
     /*
     |--------------------------------------------------------------------------
+    | On behalf of a strategy
+    |--------------------------------------------------------------------------
+    */
+
+    public function test_a_strategy_invokes_work_as_itself_and_owns_the_workspace_when_nothing_is_running(): void
+    {
+        $outcome = null;
+        $between = [];
+
+        $result = $this->executeStrategy(function (FactoryRequest $request, PreparedWorkspace $workspace, StrategyExecution $execution) use (&$outcome, &$between) {
+            $outcome = $execution->invoke('factory-primary', self::PROMPT);
+
+            // Nothing is running now, and it is still nobody else's workspace.
+            foreach ([
+                'invoke' => fn () => app(EngineeringOperation::class)->invoke($request, 'factory-primary', self::PROMPT),
+                'install' => fn () => app(OpenCodeInstallation::class)->install($workspace),
+                'configure' => fn () => app(OpenCodeConfiguration::class)->configure($workspace),
+                'start' => fn () => app(OpenCodeServer::class)->start($workspace),
+                'stop' => fn () => app(OpenCodeServer::class)->stop($workspace),
+                'release' => fn () => app(WorkspaceManager::class)->release($workspace),
+            ] as $operation => $perform) {
+                try {
+                    $perform();
+                    $between[$operation] = 'performed';
+                } catch (OpenCodeException|WorkspaceException $e) {
+                    $between[$operation] = $e->type;
+                }
+            }
+
+            return $this->concluded();
+        });
+
+        $record = $this->recorded($outcome);
+        $this->assertTrue($outcome->successful(), $outcome->summary());
+        $this->assertSame($this->request->refresh()->strategy_execution_id, $record->strategy_execution_id);
+        $this->assertSame([
+            'invoke' => 'workspace_owned_by_strategy', 'install' => 'workspace_owned_by_strategy',
+            'configure' => 'workspace_owned_by_strategy', 'start' => 'workspace_owned_by_strategy',
+            'stop' => 'workspace_owned_by_strategy', 'release' => 'owned_by_strategy',
+        ], $between);
+        $this->assertSame(1, EngineeringInvocation::query()->count());
+        $this->assertSame(StrategyOutcome::Completed, $result->outcome);
+        $this->assertSame([$record->getKey()], $result->engineeringInvocationIds);
+
+        // Once it has ended, an administrator's work is as it always was.
+        $this->assertNull($this->recorded($this->invoke())->strategy_execution_id);
+        app(WorkspaceManager::class)->release($this->prepared);
+    }
+
+    public function test_time_that_preparation_used_up_is_not_spent_on_a_prompt(): void
+    {
+        $clock = $this->steppedClock();
+        $outcome = null;
+        // The runtime is asked about itself while it is being prepared.
+        $this->duringRequests = function () use ($clock): void {
+            $clock->advance(14_400_000);
+            $this->duringRequests = null;
+        };
+
+        $result = $this->executeStrategy(function ($request, $workspace, StrategyExecution $execution) use (&$outcome) {
+            $outcome = $execution->invoke('factory-primary', self::PROMPT);
+            $execution->invoke('factory-primary', self::PROMPT);
+        });
+
+        $record = $this->recorded($outcome);
+        $this->assertSame(0, $this->promptRequestCount());
+        $this->assertSame('execution_allowance_exhausted', $record->failure);
+        $this->assertNull($record->submission_intended_at);
+        $this->assertTrue($record->shutdown_confirmed);
+        $this->assertTrue($outcome->cleanlyStopped());
+
+        // It was admitted, so it counts, and there is no time for another.
+        $this->assertSame([$record->getKey()], $result->engineeringInvocationIds);
+        $this->assertSame(
+            [StrategyOutcome::Unsuccessful, 'execution_allowance_exhausted'], [$result->outcome, $result->terminationReason],
+        );
+    }
+
+    public function test_an_invocation_that_outlasts_what_is_left_is_interrupted_and_stopped_properly(): void
+    {
+        $clock = $this->steppedClock();
+        $outcome = null;
+        $this->duringRequests = function (string $method, string $path) use ($clock): void {
+            if (str_ends_with($path, '/prompt')) {
+                $clock->advance(14_400_000);
+            }
+        };
+
+        $result = $this->executeStrategy(
+            function ($request, $workspace, StrategyExecution $execution) use (&$outcome) {
+                // It asked for far longer than it has.
+                $outcome = $execution->invoke('factory-primary', self::PROMPT, deadlineMs: 3_600_000);
+                $execution->invoke('factory-primary', self::PROMPT);
+            },
+            ['/api/session/active' => [$this->answer([]), $this->answer([self::SESSION])]],
+        );
+
+        $record = $this->recorded($outcome);
+        $this->assertSame(ExecutionOutcome::TIMEOUT, $record->execution_state);
+        $this->assertFalse($record->interruption['may_still_be_running']);
+        $this->assertTrue($record->shutdown_confirmed);
+        // An interrupted invocation that was seen to stop leaves nothing uncertain.
+        $this->assertSame(StrategyOutcome::Unsuccessful, $result->outcome);
+        $this->assertSame('execution_allowance_exhausted', $result->terminationReason);
+    }
+
+    public function test_a_strategy_cannot_complete_over_a_server_that_was_not_confirmed_stopped(): void
+    {
+        $result = $this->executeStrategy(function ($request, $workspace, StrategyExecution $execution) {
+            $execution->invoke('factory-primary', self::PROMPT);
+
+            return $this->concluded();
+        }, terminate: 'alive');
+
+        $this->assertSame(StrategyOutcome::Interrupted, $result->outcome);
+        $this->assertSame('engineering_unresolved', $result->terminationReason);
+        $this->assertContains('shutdown_not_confirmed', $this->request->refresh()->strategy_resources['unresolved']);
+
+        // The strategy has ended, and what it left still bars further work.
+        $next = $this->invoke();
+        $this->assertNotNull($next->failure);
+        $this->assertNull($next->submission);
+    }
+
+    public function test_an_invocation_whose_cost_is_not_established_is_the_last_one(): void
+    {
+        $result = $this->executeStrategy(function ($request, $workspace, StrategyExecution $execution) {
+            // The fixture's runtime reports no usage.
+            $execution->invoke('factory-primary', self::PROMPT);
+            $execution->invoke('factory-primary', self::PROMPT);
+        });
+
+        $this->assertSame('expenditure_not_established', $result->terminationReason);
+        $this->assertSame(1, $this->promptRequestCount());
+        $this->assertSame(1, $this->request->engineeringInvocations()->count());
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Helpers
     |--------------------------------------------------------------------------
     */
+
+    /** @param  array<string, mixed>  $observation */
+    private function executeStrategy(Closure $script, array $observation = [], string $terminate = 'graceful'): StrategyResult
+    {
+        $this->serve($observation, $terminate);
+        $this->app->instance(ScriptedStrategy::class, new ScriptedStrategy($script));
+        $this->app->bind(StrategyResolver::class, fn ($app) => new StrategyResolver($app, [
+            QualificationStrategy::FixBug->value => ScriptedStrategy::class,
+        ]));
+
+        return app(StrategyExecutor::class)->execute($this->request);
+    }
+
+    private function concluded(): StrategyResult
+    {
+        return new StrategyResult(StrategyOutcome::Completed, 'Done.', 'objective_satisfied', ['The tests pass.']);
+    }
+
+    private function steppedClock(): SteppedClock
+    {
+        $this->app->instance(MonotonicClock::class, $clock = new SteppedClock);
+
+        return $clock;
+    }
 
     /**
      * Give the next invocation a live event stream, which ends when its
@@ -964,6 +1138,20 @@ class DurableEngineeringInvocationTest extends TestCase
         ?int $deadlineMs = null,
         string $terminate = 'graceful',
     ): InvocationOutcome {
+        $this->serve($observation, $terminate);
+
+        return app(EngineeringOperation::class)->invoke(
+            $this->request,
+            'factory-primary',
+            self::PROMPT,
+            sessionId: $sessionId,
+            deadlineMs: $deadlineMs,
+        );
+    }
+
+    /** @param  array<string, mixed>  $observation */
+    private function serve(array $observation, string $terminate): void
+    {
         $this->fakeContainer([
             'responses' => $this->runtime($observation),
             'terminate' => $terminate,
@@ -980,14 +1168,6 @@ class DurableEngineeringInvocationTest extends TestCase
                 }
             },
         ]);
-
-        return app(EngineeringOperation::class)->invoke(
-            $this->request,
-            'factory-primary',
-            self::PROMPT,
-            sessionId: $sessionId,
-            deadlineMs: $deadlineMs,
-        );
     }
 
     /** The durable record one outcome refers to. */

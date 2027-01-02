@@ -2,6 +2,7 @@
 
 namespace App\OpenCode;
 
+use App\Execution\WorkspaceOwnership;
 use App\Workspaces\CommandResult;
 use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
@@ -86,6 +87,8 @@ class OpenCodeInstallation
             $target = $platform->target();
 
             return $this->withLock($prepared, function () use ($prepared, $release, $target) {
+                WorkspaceOwnership::refuse($prepared);
+
                 $existing = $this->established($prepared, $target);
 
                 if ($existing !== null) {

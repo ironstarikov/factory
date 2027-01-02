@@ -14,6 +14,7 @@ use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
 use App\Workspaces\WorkspaceException;
 use Closure;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\Concerns\PreparesDevContainerFixtures;
 use Tests\Concerns\PreparesOpenCodeFixtures;
 use Tests\TestCase;
@@ -34,7 +35,7 @@ use Tests\TestCase;
  */
 class ServerLifecycleTest extends TestCase
 {
-    use PreparesDevContainerFixtures, PreparesOpenCodeFixtures;
+    use PreparesDevContainerFixtures, PreparesOpenCodeFixtures, RefreshDatabase;
 
     private const EXECUTABLE = '/opt/factory/bin/opencode';
 

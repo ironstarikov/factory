@@ -7,6 +7,7 @@ use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
 use App\Workspaces\WorkspaceException;
 use App\Workspaces\WorkspaceManager;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Process;
 use Tests\Concerns\PreparesDevContainerFixtures;
 use Tests\TestCase;
@@ -22,7 +23,7 @@ use Tests\TestCase;
  */
 class DevContainerReleaseTest extends TestCase
 {
-    use PreparesDevContainerFixtures;
+    use PreparesDevContainerFixtures, RefreshDatabase;
 
     private Workspace $workspace;
 

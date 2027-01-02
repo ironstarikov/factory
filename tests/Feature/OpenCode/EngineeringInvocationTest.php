@@ -17,6 +17,7 @@ use App\OpenCode\ServerReadiness;
 use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\Concerns\PreparesDevContainerFixtures;
 use Tests\Concerns\PreparesOpenCodeFixtures;
 use Tests\TestCase;
@@ -49,7 +50,7 @@ use Tests\TestCase;
  */
 class EngineeringInvocationTest extends TestCase
 {
-    use PreparesDevContainerFixtures, PreparesOpenCodeFixtures;
+    use PreparesDevContainerFixtures, PreparesOpenCodeFixtures, RefreshDatabase;
 
     private Workspace $workspace;
 

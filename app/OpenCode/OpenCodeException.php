@@ -1454,6 +1454,36 @@ class OpenCodeException extends RuntimeException
         ))->inWorkspace($workspaceId);
     }
 
+    public static function workspaceOwnedByStrategy(string $workspaceId, string $requestId): self
+    {
+        return self::because('workspace_owned_by_strategy', sprintf(
+            'Workspace [%s] belongs to the strategy execution of Factory Request [%s], which has no recorded outcome. '
+                .'It owns the workspace between its invocations as well as during them. Nothing was installed, '
+                .'started, stopped or submitted. If the process executing it is gone, establish so and record the '
+                .'request as interrupted first.',
+            $workspaceId,
+            $requestId,
+        ))->inWorkspace($workspaceId);
+    }
+
+    public static function strategyExecutionNotCurrent(string $workspaceId): self
+    {
+        return self::because('strategy_execution_not_current', sprintf(
+            'The strategy execution asking for engineering work in workspace [%s] does not own it, or no longer does. '
+                .'Nothing was started and nothing was submitted.',
+            $workspaceId,
+        ))->inWorkspace($workspaceId);
+    }
+
+    public static function strategyAdmissionOvertaken(string $workspaceId): self
+    {
+        return self::because('strategy_admission_overtaken', sprintf(
+            'Another engineering invocation was admitted in workspace [%s] while this one was being checked. Nothing '
+                .'was started and nothing was submitted.',
+            $workspaceId,
+        ))->inWorkspace($workspaceId);
+    }
+
     public static function invocationNotRecorded(string $workspaceId, string $because): self
     {
         return self::because('invocation_not_recorded', sprintf(

@@ -53,6 +53,39 @@ final readonly class StrategyResult
         $this->toJson();
     }
 
+    /**
+     * The same result, naming every invocation the execution is recorded to have made.
+     *
+     * @param  array<int, string>  $invocationIds
+     */
+    public function withInvocations(array $invocationIds): self
+    {
+        return new self(...[...get_object_vars($this), 'engineeringInvocationIds' => array_values(array_unique([
+            ...$invocationIds, ...$this->engineeringInvocationIds,
+        ]))]);
+    }
+
+    /**
+     * The same account of the work, without its conclusion, because
+     * engineering work it rests on is not accounted for.
+     */
+    public function asInterrupted(): self
+    {
+        if ($this->outcome === StrategyOutcome::Interrupted) {
+            return $this;
+        }
+
+        return new self(...[
+            ...get_object_vars($this),
+            'outcome' => StrategyOutcome::Interrupted,
+            'terminationReason' => StrategyConstraintReached::UNRESOLVED,
+            'limitations' => [...$this->limitations, sprintf(
+                'The strategy concluded [%s], and engineering work it began was not established to have ended.',
+                $this->outcome->value,
+            )],
+        ]);
+    }
+
     /** @return array<string, mixed> */
     public function toArray(): array
     {

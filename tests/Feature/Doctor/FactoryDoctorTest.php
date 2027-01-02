@@ -581,6 +581,17 @@ class FactoryDoctorTest extends TestCase
             ->assertFailed();
     }
 
+    public function test_strategy_constraints_nothing_could_be_executed_under_fail_their_check(): void
+    {
+        config()->set('factory.strategy.overrides', ['FixBug' => ['maximum_invocations' => 'several']]);
+
+        Process::fake($this->healthyHost());
+
+        $this->artisan('factory:doctor')
+            ->expectsOutputToContain('"maximum_invocations" is not a positive whole number')
+            ->assertFailed();
+    }
+
     /**
      * The execution job has to be able to contain the operations it runs.
      *

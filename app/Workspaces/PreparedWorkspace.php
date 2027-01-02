@@ -62,7 +62,15 @@ final readonly class PreparedWorkspace
          * @var array<int, string>
          */
         public array $readiness,
+        /** The strategy execution using this workspace, when the caller is one; see WorkspaceOwnership. */
+        public ?string $strategyExecutionId = null,
     ) {}
+
+    /** The same workspace, used on behalf of one strategy execution. */
+    public function forStrategy(string $strategyExecutionId): self
+    {
+        return new self(...[...get_object_vars($this), 'strategyExecutionId' => $strategyExecutionId]);
+    }
 
     public function workspaceId(): string
     {

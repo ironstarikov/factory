@@ -2,6 +2,7 @@
 
 namespace App\OpenCode;
 
+use App\Execution\WorkspaceOwnership;
 use App\Workspaces\CommandResult;
 use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
@@ -533,6 +534,7 @@ class OpenCodeConfiguration
                 dirname($this->recordPath($prepared)),
                 fn () => OpenCodeException::configurationBusy($prepared->workspaceId()),
                 function () use ($prepared, $configuration, $runtime): RuntimeConfiguration {
+                    WorkspaceOwnership::refuse($prepared);
                     $this->installation->confirmNoRuntimeRunning($prepared);
 
                     $existing = $this->established($prepared, $runtime, $configuration);

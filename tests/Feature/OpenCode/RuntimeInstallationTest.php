@@ -10,6 +10,7 @@ use App\Workspaces\DevContainers;
 use App\Workspaces\PreparedWorkspace;
 use App\Workspaces\Workspace;
 use App\Workspaces\WorkspaceException;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
@@ -29,7 +30,7 @@ use Tests\TestCase;
  */
 class RuntimeInstallationTest extends TestCase
 {
-    use PreparesDevContainerFixtures, PreparesOpenCodeFixtures;
+    use PreparesDevContainerFixtures, PreparesOpenCodeFixtures, RefreshDatabase;
 
     private Workspace $workspace;
 
