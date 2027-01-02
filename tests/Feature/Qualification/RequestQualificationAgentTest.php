@@ -4,6 +4,7 @@ namespace Tests\Feature\Qualification;
 
 use App\Enums\QualificationStrategy;
 use App\Models\FactoryRequest;
+use App\Providers\AppServiceProvider;
 use App\Qualification\RequestQualificationAgent;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\JsonSchema\JsonSchemaTypeFactory;
@@ -75,6 +76,43 @@ class RequestQualificationAgentTest extends TestCase
 
         // An empty model defers to the provider's cheapest text model.
         $this->assertNull((new RequestQualificationAgent)->model());
+    }
+
+    public function test_the_qualification_key_becomes_the_key_of_its_provider_alone(): void
+    {
+        config([
+            'factory.qualification.provider' => 'deepseek',
+            'factory.qualification.api_key' => 'for-qualification',
+            'ai.providers.deepseek.key' => 'usual',
+            'ai.providers.openai.key' => 'other',
+        ]);
+
+        (new AppServiceProvider($this->app))->boot();
+
+        $this->assertSame('for-qualification', config('ai.providers.deepseek.key'));
+        $this->assertSame('other', config('ai.providers.openai.key'));
+    }
+
+    public function test_without_a_qualification_key_the_provider_keeps_its_usual_one(): void
+    {
+        config([
+            'factory.qualification.provider' => 'deepseek',
+            'factory.qualification.api_key' => '',
+            'ai.providers.deepseek.key' => 'usual',
+        ]);
+
+        (new AppServiceProvider($this->app))->boot();
+
+        $this->assertSame('usual', config('ai.providers.deepseek.key'));
+    }
+
+    public function test_a_qualification_key_does_not_define_an_unknown_provider(): void
+    {
+        config(['factory.qualification.provider' => 'nowhere', 'factory.qualification.api_key' => 'for-qualification']);
+
+        (new AppServiceProvider($this->app))->boot();
+
+        $this->assertNull(config('ai.providers.nowhere'));
     }
 
     public function test_the_prompt_fences_the_submission_as_data(): void

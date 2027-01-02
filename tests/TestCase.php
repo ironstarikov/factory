@@ -16,7 +16,7 @@ abstract class TestCase extends BaseTestCase
      * into a credential, and stands in for the synthetic one a fixture provides.
      * A test that wants a credential supplies its own after this.
      *
-     * The same goes for which real providers may be paid, and for the timeouts
+     * The same goes for what qualifies, which real providers may be paid, and for the timeouts
      * without which no strategy is executed from the queue.
      */
     protected function refreshApplication(): void
@@ -38,6 +38,7 @@ abstract class TestCase extends BaseTestCase
         ]);
 
         if (! $this->callsRealProviders()) {
+            config()->set(['factory.qualification.provider' => 'openai', 'factory.qualification.model' => null]);
             Http::preventStrayRequests();
         }
     }

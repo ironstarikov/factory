@@ -1178,8 +1178,8 @@ Qualification:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | — | Credentials for the default provider. Required. |
 | `FACTORY_QUALIFICATION_PROVIDER` | `openai` | Any provider defined in `ai.providers`. |
+| `FACTORY_QUALIFICATION_API_KEY` | — | Key for that provider. Required, unless the provider's usual variable (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, …) is set. Never delivered into a container. May hold the same value as an [engineering key](#dedicated-engineering-credentials). |
 | `FACTORY_QUALIFICATION_MODEL` | empty | Explicit model; empty uses the provider's cheapest text model. |
 | `FACTORY_QUALIFICATION_QUEUE` | `default` | Queue the job is dispatched onto. |
 | `FACTORY_QUALIFICATION_TIMEOUT` | `60` | Seconds to wait for the provider. |
@@ -1779,7 +1779,7 @@ php artisan queue:work --queue=default      # intake and qualification
 php artisan queue:work --queue=execution    # workspace preparation
 ```
 
-Set `FACTORY_INTAKE_TOKEN` in `.env` before using the HTTP endpoint; without it the endpoint refuses every request. Set `OPENAI_API_KEY` before qualifying anything; without it qualification fails the request as a configuration error.
+Set `FACTORY_INTAKE_TOKEN` in `.env` before using the HTTP endpoint; without it the endpoint refuses every request. Set `FACTORY_QUALIFICATION_PROVIDER` and `FACTORY_QUALIFICATION_API_KEY` before qualifying anything; without it qualification fails the request as a configuration error.
 
 A worker must be running, on every queue in use, or committed handovers are never consumed — see [Queues and workers](#queues-and-workers). The `execution` queue is the one most easily forgotten, because it is not the connection's default. `QUEUE_CONNECTION` must stay a `database` connection on the application's own database; intake refuses to accept work on any other backend.
 

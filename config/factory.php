@@ -932,6 +932,11 @@ return [
     | the job fails the request immediately rather than retrying against a
     | provider that can never answer.
     |
+    | "api_key" is qualification's own key for that provider. Empty leaves the
+    | provider's usual one, such as OPENAI_API_KEY. It stays on this host: an
+    | engineering key is delivered into containers under a name of its own, and
+    | an operator may give both names the same value.
+    |
     | Leaving the model empty uses the cheapest text model the provider
     | offers, which is what this three-field classification needs.
     |
@@ -941,6 +946,8 @@ return [
         'provider' => env('FACTORY_QUALIFICATION_PROVIDER', 'openai'),
 
         'model' => env('FACTORY_QUALIFICATION_MODEL'),
+
+        'api_key' => env('FACTORY_QUALIFICATION_API_KEY'),
 
         // Queue that the qualification job is dispatched onto.
         'queue' => env('FACTORY_QUALIFICATION_QUEUE', 'default'),

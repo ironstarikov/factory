@@ -624,7 +624,8 @@ class FactoryDoctor extends Command
 
         if (blank($configuration['key'] ?? null)) {
             $this->reportFail('AI provider configuration', sprintf(
-                'No API key is configured for AI provider [%s]. Set its key in the environment of the Factory workers.',
+                'No API key is configured for AI provider [%s]. Set FACTORY_QUALIFICATION_API_KEY in the environment of the '
+                    .'Factory workers.',
                 $provider,
             ));
 

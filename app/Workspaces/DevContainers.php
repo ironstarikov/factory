@@ -115,6 +115,7 @@ class DevContainers
         'GH_CONFIG_DIR',
         'APP_KEY',
         'FACTORY_INTAKE_TOKEN',
+        'FACTORY_QUALIFICATION_API_KEY',
         'OPENAI_API_KEY',
         'ANTHROPIC_API_KEY',
         'AI_OPENAI_API_KEY',
