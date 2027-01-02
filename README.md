@@ -34,7 +34,8 @@ This project is in the initial design and development stage. The first implement
 | OpenCode 2 structured instrumentation | **Implemented** |
 | OpenCode 2 economic accounting | **Implemented** |
 | OpenCode 2 publishing capabilities | **Implemented** |
-| Planning, execution, evaluation, completion | Not implemented |
+| Strategy execution foundation | **Implemented** — no strategy is, and nothing invokes it automatically |
+| Engineering strategies (planning, execution, evaluation, completion) | Not implemented |
 
 Everything in this README that is not marked as implemented describes intended behaviour, not working functionality.
 
@@ -309,6 +310,10 @@ A single entity holds both the submission and everything Step 0 learns about it.
 | `workspace_environment` | mutable | Non-sensitive metadata describing the prepared environment; null until prepared. |
 | `workspace_prepared_at` | mutable | When preparation completed in full; null until then. |
 | `execution_failure` | mutable | Sanitised operational failure from preparation; null unless one happened. |
+| `strategy_execution_id` | mutable | The one strategy execution that claimed the request (ULID, unique); null until then. Never cleared. |
+| `strategy_started_at`, `strategy_finished_at` | mutable | When the strategy was claimed, and when its outcome was recorded. |
+| `strategy_duration_ms` | mutable | Elapsed execution time, by a monotonic clock. |
+| `strategy_result` | mutable | The structured result; null until the strategy ends. |
 | `created_at`, `updated_at` | — | Timestamps. |
 
 The immutable attributes are enforced at the model level: an attempt to change the recorded original raises `ImmutablePayloadException`. Qualification writes metadata alongside the original; it never rewrites it.
@@ -350,14 +355,20 @@ A branch moves. A request prepared against `main` yesterday records yesterday's 
 | `qualified` | qualification | A supported strategy was selected and the minimum input is present. |
 | `preparing` | execution | The Factory has claimed the request and is acquiring its development environment. |
 | `prepared` | execution | Source acquisition, environment provisioning and readiness verification all completed. |
+| `executing` | strategy | The request's strategy was claimed and has not recorded an outcome. |
+| `completed` | strategy | The strategy established that the objective was satisfied. |
+| `unsuccessful` | strategy | The strategy concluded without satisfying the objective. |
+| `interrupted` | strategy | The strategy reported that it was interrupted, or that its effects are uncertain. |
 | `denied` | qualification | The Factory does not support this request. |
-| `failed` | either | Operational failure — an AI provider error, or workspace preparation. Not evidence of denial. |
+| `failed` | any | Operational failure — an AI provider error, workspace preparation or strategy execution. Not evidence of denial. |
 
 The normal lifecycle is:
 
 ```
-received → qualifying → qualified → preparing → prepared
+received → qualifying → qualified → preparing → prepared → executing → completed
 ```
+
+The implemented pipeline drives a request as far as `prepared`. The statuses after it are reached only by calling [strategy execution](#strategy-execution) explicitly.
 
 Qualification may make only these transitions:
 
@@ -366,14 +377,21 @@ received   → qualifying
 qualifying → qualified | denied | failed
 ```
 
-Execution may make only these:
+Workspace preparation may make only these:
 
 ```
 qualified → preparing
 preparing → prepared | failed
 ```
 
-`qualified`, `preparing`, `prepared` and `denied` are all terminal **for qualification**: a request in any of them must never be qualified again. The claim guard enforces it independently by admitting only `received` and `qualifying`, so a request with a live workspace cannot be handed back to the step that decides whether to accept the work at all.
+Strategy execution may make only these:
+
+```
+prepared  → executing
+executing → completed | unsuccessful | failed | interrupted
+```
+
+`qualified`, `denied` and every preparation and strategy status are all terminal **for qualification**: a request in any of them must never be qualified again. The claim guard enforces it independently by admitting only `received` and `qualifying`, so a request with a live workspace cannot be handed back to the step that decides whether to accept the work at all.
 
 An AI provider error or invalid AI response is a processing failure (`failed`), not evidence that a request is unsupported (`denied`). Such a failure must never produce a qualified request.
 
@@ -381,7 +399,7 @@ An AI provider error or invalid AI response is a processing failure (`failed`), 
 
 **`prepared` means the Factory has an environment for this request.** Its source was acquired at an exact commit, its development environment was provisioned from the repository's own Dev Container definition, and that environment passed readiness verification.
 
-It says nothing whatsoever about the engineering objective the request asked for. No strategy has run, no plan exists, no file has been changed, no command has been executed on the request's behalf and nothing has been published. There is no status after `prepared`, and inventing one would claim work that has not happened; strategy-specific execution statuses belong to the milestone that introduces strategies.
+It says nothing whatsoever about the engineering objective the request asked for. No strategy has run, no plan exists, no file has been changed, no command has been executed on the request's behalf and nothing has been published. The statuses that do speak about the objective are the ones a [strategy](#strategy-execution) ends in.
 
 #### Preparation failure is not a denial
 
@@ -560,6 +578,10 @@ Acknowledging after the write is what makes redelivery possible in the first pla
 | `execution_received_at` | When execution claimed the request; null until then. |
 | `workspace_prepared_at` | When preparation completed in full; null until then. |
 | `execution_failure` | Sanitised operational failure from preparation; null unless one happened. |
+| `strategy_started_at` | When the request's strategy was claimed; null until then. |
+| `strategy_finished_at` | When its outcome was recorded; null until then. |
+| `strategy_duration_ms` | How long it ran; null until it ended. |
+| `strategy_result` | The [strategy result](#strategy-result), without its engineering invocation identifiers; null until it ended. |
 | `created_at` | When the request was received. |
 | `updated_at` | When it last changed. |
 
@@ -711,7 +733,7 @@ Polling a `preparing` request does not check on its environment either. Nothing 
 Four things it withholds deliberately:
 
 - **The original payload and context.** A caller already knows what it submitted, and echoing a megabyte of context on every status poll serves nobody. There is no option to include it; that would be a different endpoint with different authorisation needs.
-- **Internal identifiers** — the qualification claim ID and the queue submission ID. They are mechanics of how the Factory does the work, not facts about the request.
+- **Internal identifiers** — the qualification claim ID, the strategy execution ID, the engineering invocation IDs and the queue submission ID. They are mechanics of how the Factory does the work, not facts about the request.
 - **Everything about the repository but its ID.** The caller supplied that ID; the registry is a sysadmin's concern.
 - **Everything about the Factory host and the container.** `workspace_path` is an absolute host path; `workspace_environment` is the container identity, its mount point inside the container, the development user and the Dev Container identity labels; a failure's `container_id` and `diagnostics_path` are the same kind of thing. None of it is a fact about the caller's request, and all of it describes the installation. Raw subprocess output is never served anywhere, and is never in the record to begin with.
 
@@ -1061,7 +1083,7 @@ FactoryRequest::whereKey($id)
 ExecuteFactoryRequest::dispatch($id);
 ```
 
-Clearing `workspace_id` and `execution_received_at` is what makes the request claimable again; leaving the workspace behind while clearing them is what orphans it, which is why the release comes first. A `failed` preparation is reset the same way, with `where('status', 'failed')`.
+Clearing `workspace_id` and `execution_received_at` is what makes the request claimable again; leaving the workspace behind while clearing them is what orphans it, which is why the release comes first. A `failed` preparation is reset the same way, with `where('status', 'failed')->whereNull('strategy_execution_id')`: a strategy can also end `failed`, and a request whose strategy has run must not be handed back.
 
 ##### The smallest safe reset
 
@@ -1071,6 +1093,7 @@ Recovering a `failed` request means putting it back to `received` and clearing t
 // php artisan tinker — one request, chosen deliberately by an operator.
 FactoryRequest::whereKey($id)
     ->where('status', 'failed')
+    ->whereNull('workspace_id')   // failed in qualification, not later
     ->update([
         'status' => 'received',
         'qualification_claim_id' => null,
@@ -1081,7 +1104,7 @@ FactoryRequest::whereKey($id)
 QualifyFactoryRequest::dispatch($id);
 ```
 
-The `where('status', 'failed')` clause is the safety: a request that has since been qualified or denied is not reset by it. Delete the corresponding failed-job row with `php artisan queue:forget <uuid>` so the same work is not retried twice by hand.
+The two `where` clauses are the safety: a request that has since been qualified or denied is not reset by them, and neither is one that failed later, in preparation or in its strategy, and owns a workspace. Delete the corresponding failed-job row with `php artisan queue:forget <uuid>` so the same work is not retried twice by hand.
 
 This is deliberately a snippet and not a command. A `factory:requalify {id}` console command wrapping exactly these two statements — single request, `failed` only, no scheduling, no scanning — is the smallest addition worth making if resets become routine, and it is not part of this patch: today they are rare and manual, which is the point.
 
@@ -1136,7 +1159,7 @@ The one qualification setting that is **not** an environment variable is the ret
 php artisan test                                  # everything
 php artisan test --testsuite=Feature              # HTTP, queue, pipeline, execution
 php artisan test tests/Feature/Pipeline           # handovers, end to end and transactional
-php artisan test tests/Feature/Execution          # claiming, preparing and failing
+php artisan test tests/Feature/Execution          # claiming, preparing and failing; strategy execution
 php artisan test tests/Feature/Workspaces         # the Workspace Manager itself
 ```
 
@@ -1258,16 +1281,89 @@ No credential, no raw authentication output and no unrestricted subprocess outpu
 
 Administrative disabling is a gate on *beginning* work, not a kill switch: a repository disabled after a preparation has started does not terminate it, and nothing monitors the registration for one.
 
-## Execution outcomes and results
+## Strategy execution
 
-Execution is **not implemented**. This section records the intended distinction only.
+The foundation an engineering strategy runs on. **No strategy is implemented yet, and nothing in the queued pipeline calls this**: `ExecuteFactoryRequest` still stops at `prepared`.
 
-The Factory distinguishes between the execution outcome and the domain-specific result:
+```php
+$result = app(StrategyExecutor::class)->execute($request);   // App\Execution
+```
 
-- **Execution outcome:** Whether the work completed, failed or could not proceed.
-- **Work result:** The artifact or information produced by the operation, such as code changes, test results or review findings.
+### Who owns what
 
-For example, a pull request review can complete successfully while concluding that the changes should not be merged. The negative review verdict is a valid work result, not necessarily an execution failure.
+| Owner | Owns |
+| --- | --- |
+| The Factory | The request lifecycle, the workspace, the claim, persistence and the status endpoint. |
+| The strategy | The methodology: what to do, in which order, how the objective is judged, what is delivered. |
+| An engineering invocation | One piece of work by OpenCode, with its own outcome, evidence, accounting and publishing record. |
+
+There are no stages, no workflow definitions, no agent roles and no correction-loop mechanism. A strategy that wants any of those writes ordinary PHP. It may make several engineering invocations, continue native sessions, or make none at all.
+
+### The contract
+
+```php
+interface Strategy
+{
+    public function execute(FactoryRequest $request, PreparedWorkspace $workspace): StrategyResult;
+}
+```
+
+Implementations are resolved from the container, so collaborators are constructor dependencies. A strategy must:
+
+- establish that the environment is still running before relying on it — `prepared` is a historical record;
+- return `interrupted` when engineering work may still be running or had effects nobody observed, rather than let an exception escape, which is recorded as `failed`;
+- leave the request's lifecycle columns alone;
+- put nothing confidential in its result, because callers read it.
+
+### Resolution
+
+`QualificationStrategy` says what the Factory can **recognise**. `App\Execution\StrategyResolver` holds an explicit list of what it can **execute**, currently empty. A recognised strategy without an implementation is refused by name (`strategy_not_implemented`), an unknown identifier is refused as `unrecognised_strategy`, and neither falls back to anything. Resolution happens before the claim, so a refused request stays `prepared` and can be executed once an implementation exists.
+
+Qualification and preparation are unchanged: a request is still accepted and prepared for a strategy that cannot be executed yet.
+
+### What execution does
+
+1. **Eligibility**, from a fresh read: `prepared`, an accepted decision and a reconstructable prepared workspace.
+2. **Resolution** of the persisted strategy.
+3. **Claim**: one conditional `UPDATE` to `executing`, recording a new `strategy_execution_id` and the start time. It requires that no execution identifier was ever recorded, so a request is claimed once in its life, even if someone sets its status back.
+4. **The strategy.**
+5. **The result**: one conditional `UPDATE` requiring that execution identifier and `executing`. A stale attempt cannot reach another's result, and a terminal outcome is never replaced.
+
+Steps 1 to 3 raise `StrategyExecutionRefused` when they refuse, and change nothing. An exception escaping from the strategy is reported to the application log in full and recorded as `failed` with only its type. If the request moved while the strategy ran, `StrategyResultNotRecorded` carries the result and nothing is overwritten.
+
+Call it outside a database transaction; an uncommitted claim protects nothing.
+
+**A process killed while the strategy runs leaves the request `executing`**, with a start time and no result. Nothing expires, reclaims or retries it, because nobody knows what the engineering work did. Find them, and read their invocations before deciding anything:
+
+```php
+FactoryRequest::where('status', 'executing')->get(['id', 'workspace_id', 'strategy_started_at']);
+```
+
+The workspace, its branch and every invocation record are left alone whatever the outcome.
+
+### Strategy result
+
+The outcome is a statement about the **objective**, and is independent of how any invocation ended. A review that recommends against merging has completed; an investigation whose every invocation succeeded can still be unsuccessful.
+
+| Outcome | Meaning |
+| --- | --- |
+| `completed` | The objective was established as satisfied and the required deliverables exist. Refused without acceptance evidence. |
+| `unsuccessful` | The strategy concluded without satisfying the objective. |
+| `failed` | An operational failure prevented it from concluding. |
+| `interrupted` | It was interrupted, or what it did is uncertain. |
+
+| Field | Served over the API | Meaning |
+| --- | --- | --- |
+| `outcome` | yes | One of the four above. |
+| `summary` | yes | What happened, for a human. |
+| `termination_reason` | yes | Why it stopped where it did. |
+| `acceptance_evidence` | yes | What the judgement rests on. Any JSON. |
+| `deliverables` | yes | What was produced, or where it is: a branch and commit, or a report's text. Any JSON. |
+| `limitations` | yes | What the work does not cover. |
+| `unresolved_requirements` | yes | What was asked for and not achieved. |
+| `engineering_invocation_ids` | no | The invocations the strategy performed. |
+
+Evidence and deliverables have no common schema, and the whitelist works on fields: it cannot tell that a strategy wrote a host path into its own summary. Keeping those out is the strategy's obligation.
 
 ## Implementation scope
 
@@ -1474,7 +1570,12 @@ The first milestone is to demonstrate Request Qualification end to end in Larave
 - Provide one minimal administrative command, `factory:opencode:ready`, which owns a whole invocation — start, verify, stop — and accepts no port, password, container, host path, provider, credential, endpoint or timeout.
 - Verify all of the above with automated tests that need no Docker and no OpenCode binary, against a fixture answering in the real runtime's measured shapes, and exercise the real pinned executable in two real prepared containers — one Debian/glibc, one Alpine/musl without `curl` — with synthetic credentials only.
 
-**Not implemented:** planning, actual execution of any strategy, evaluation, completion, and every status after `prepared`. A qualified request acquires a complete development environment and stops there; nothing reads the source, writes a file, runs a development command, publishes a branch or opens a pull request on a request's behalf.
+**Done — strategy execution foundation:**
+
+- Define the contract an engineering strategy implements and the structured result it returns, resolve implementations explicitly, and claim, execute and record a strategy at most once per request; see [Strategy execution](#strategy-execution).
+- Verify it with test-only strategies, without AI, Docker or a network.
+
+**Not implemented:** every engineering strategy, and the queued pipeline that would execute one. A qualified request acquires a complete development environment and stops there; nothing reads the source, writes a file, runs a development command, publishes a branch or opens a pull request on a request's behalf.
 
 ## What we are not building yet
 

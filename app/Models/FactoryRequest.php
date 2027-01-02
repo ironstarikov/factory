@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Enums\FactoryRequestStatus;
+use App\Execution\StrategyResult;
 use App\Intake\ImmutablePayloadException;
 use App\Qualification\InputTooLargeException;
 use App\Qualification\QualificationConfigurationException;
@@ -76,6 +77,9 @@ class FactoryRequest extends Model
             'workspace_environment' => 'array',
             'workspace_prepared_at' => 'datetime',
             'execution_failure' => 'array',
+            'strategy_started_at' => 'datetime',
+            'strategy_finished_at' => 'datetime',
+            'strategy_result' => 'array',
         ];
     }
 
@@ -168,9 +172,9 @@ class FactoryRequest extends Model
     /**
      * Qualification has reached a decision that must not be revisited.
      *
-     * The two execution statuses are in this list as well, and have to be: a
-     * request that is `preparing` or `prepared` was accepted, and letting
-     * either re-enter qualification would hand a request with a live workspace
+     * Every status after `qualified` is in this list as well, and has to be: a
+     * request that is being prepared or executed was accepted, and letting it
+     * re-enter qualification would hand a request with a live workspace
      * back to the step that decides whether to accept it at all. The claim
      * guard in {@see self::claimForQualification()} enforces the same thing
      * independently, by admitting only `received` and `qualifying`.
@@ -181,6 +185,10 @@ class FactoryRequest extends Model
             FactoryRequestStatus::Qualified,
             FactoryRequestStatus::Preparing,
             FactoryRequestStatus::Prepared,
+            FactoryRequestStatus::Executing,
+            FactoryRequestStatus::Completed,
+            FactoryRequestStatus::Unsuccessful,
+            FactoryRequestStatus::Interrupted,
             FactoryRequestStatus::Denied,
         ], strict: true);
     }
@@ -435,6 +443,73 @@ class FactoryRequest extends Model
             ->where('status', FactoryRequestStatus::Preparing->value)
             ->where('workspace_id', $workspaceId)
             ->update($attributes + ['updated_at' => now()]) === 1;
+
+        if ($written) {
+            $this->refresh();
+        }
+
+        return $written;
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Strategy execution
+    |--------------------------------------------------------------------------
+    |
+    | Two guarded writes: one claim, one result. The execution identifier is
+    | the ownership token, exactly as the workspace identifier is for
+    | preparation, and it is never cleared.
+    |
+    */
+
+    /**
+     * Atomically claim this prepared request for its one strategy execution.
+     *
+     * The absent execution identifier is checked as well as the status, so a
+     * request put back to `prepared` by hand is still not executed twice. The
+     * strategy is checked because the caller resolved an implementation from
+     * this copy of it.
+     */
+    public function claimForStrategyExecution(string $executionId): bool
+    {
+        $claimed = static::query()
+            ->whereKey($this->getKey())
+            ->where('status', FactoryRequestStatus::Prepared->value)
+            ->where('strategy', $this->strategy)
+            ->whereNotNull('workspace_prepared_at')
+            ->whereNull('strategy_execution_id')
+            ->update([
+                'status' => FactoryRequestStatus::Executing->value,
+                'strategy_execution_id' => $executionId,
+                'strategy_started_at' => now(),
+                'updated_at' => now(),
+            ]) === 1;
+
+        $this->refresh();
+
+        return $claimed;
+    }
+
+    /**
+     * Record how the strategy ended, ending its execution.
+     *
+     * Requires this execution and a request that is still `executing`, so a
+     * stale attempt cannot reach another's result and no terminal outcome is
+     * ever replaced.
+     */
+    public function recordStrategyResult(string $executionId, StrategyResult $result, int $durationMs): bool
+    {
+        $written = static::query()
+            ->whereKey($this->getKey())
+            ->where('status', FactoryRequestStatus::Executing->value)
+            ->where('strategy_execution_id', $executionId)
+            ->update([
+                'status' => $result->outcome->requestStatus()->value,
+                'strategy_result' => $result->toJson(),
+                'strategy_finished_at' => now(),
+                'strategy_duration_ms' => $durationMs,
+                'updated_at' => now(),
+            ]) === 1;
 
         if ($written) {
             $this->refresh();

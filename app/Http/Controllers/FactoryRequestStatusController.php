@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Execution\ExecutionFailure;
+use App\Execution\StrategyResult;
 use App\Models\FactoryRequest;
 use Illuminate\Http\JsonResponse;
 use Symfony\Component\HttpFoundation\Response;
@@ -109,6 +110,15 @@ class FactoryRequestStatusController extends Controller
             // by a whitelist, so the container identity and diagnostics path
             // the record also carries for operators stay out of the response.
             'execution_failure' => ExecutionFailure::sanitised($request->execution_failure),
+
+            // The strategy's execution, all null until it is claimed. A start
+            // with no finish is either running or was interrupted, and nothing
+            // here goes and finds out which. The result is whitelisted, and the
+            // execution identifier is withheld like the qualification claim's.
+            'strategy_started_at' => $request->strategy_started_at?->toIso8601String(),
+            'strategy_finished_at' => $request->strategy_finished_at?->toIso8601String(),
+            'strategy_duration_ms' => $request->strategy_duration_ms,
+            'strategy_result' => StrategyResult::sanitised($request->strategy_result),
 
             'created_at' => $request->created_at?->toIso8601String(),
             'updated_at' => $request->updated_at?->toIso8601String(),

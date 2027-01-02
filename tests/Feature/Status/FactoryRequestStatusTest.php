@@ -217,6 +217,10 @@ class FactoryRequestStatusTest extends TestCase
             'execution_received_at',
             'workspace_prepared_at',
             'execution_failure',
+            'strategy_started_at',
+            'strategy_finished_at',
+            'strategy_duration_ms',
+            'strategy_result',
             'created_at',
             'updated_at',
         ], array_keys($response->json()));
@@ -336,7 +340,7 @@ class FactoryRequestStatusTest extends TestCase
     /**
      * Prepared says an environment was acquired. The response must not read as
      * though the requested engineering objective has been achieved — there is
-     * no result, no outcome and no completion field anywhere in it.
+     * no result, and no outcome claimed anywhere in it.
      */
     public function test_a_prepared_request_reports_no_engineering_result(): void
     {
@@ -348,6 +352,10 @@ class FactoryRequestStatusTest extends TestCase
 
         foreach (['result', 'outcome', 'completed_at', 'pull_request', 'changes'] as $absent) {
             $this->assertArrayNotHasKey($absent, $body);
+        }
+
+        foreach (['strategy_started_at', 'strategy_finished_at', 'strategy_duration_ms', 'strategy_result'] as $unset) {
+            $this->assertNull($body[$unset], $unset);
         }
     }
 
